@@ -1,0 +1,41 @@
+# Runs the self-test app in the iPhone simulator on GitHub's Macs. Results: the run's summary page, screenshots and logs as downloads.
+name: iPhone simulator
+on:
+  push:
+    branches: [main]
+    paths: ['lrhost/web/**', 'lrhost/ios/**', 'lrhost/serve.mjs', 'lrhost/pack.mjs', 'lrhost/test/stand-in.mjs', '.github/workflows/iphone.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: iphone-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  simulator:
+    strategy:
+      fail-fast: false
+      matrix:
+        mac: [macos-15, macos-26]
+    runs-on: ${{ matrix.mac }}
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        id: raw
+        with:
+          path: sample.raf
+          key: xt3-24abd27b
+      - name: Fetch a public-domain sample photo (raw.pixls.us, CC0)
+        if: steps.raw.outputs.cache-hit != 'true'
+        run: |
+          curl -sfL --retry 3 -o sample.raf 'https://raw.pixls.us/getfile.php/2784/nice/Fujifilm%20-%20X-T3%20-%2014bit%2014bit%20uncompressed%20(3:2).RAF'
+          echo '24abd27b4a200f3170ea1579672944b807d0eb35bf21422a3937bb644f27f2eb  sample.raf' | shasum -a 256 -c
+      - name: Build and run every step
+        run: lrhost/ios/sim.sh sample.raf out
+      - if: always()
+        run: cat out/summary.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: results-${{ matrix.mac }}
+          path: out

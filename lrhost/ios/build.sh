@@ -25,9 +25,5 @@ A=$W/Payload/Negatives.app;mkdir -p "$A"
 node --input-type=module -e "import{pack}from'$H/../pack.mjs';import fs from'node:fs';const p=pack('$H/../web');fs.writeFileSync('$A/web.pack',p.data);console.log('page',p.v)"
 cp -r "$H/../licenses" "$A/licenses"
 for s in 120 180;do n=$([ $s = 120 ]&&echo @2x||echo @3x);convert "$H/../web/icon.png" -background '#161616' -flatten -resize ${s}x$s "PNG24:$A/Icon60$n.png";done
-python3 -I - "$A/Info.plist" "$PC" "$(date +%Y%m%d.%H%M)" "$V" <<'P'
-import plistlib,sys
-t=sys.argv[4]
-plistlib.dump({'SelfTest':bool(t),'CFBundleIdentifier':'local.lrhost.negatives'+('.test' if t else ''),'CFBundleName':'Negatives'+t,'CFBundleDisplayName':'Negatives'+(' '+t if t else ''),'CFBundleExecutable':'Negatives','CFBundlePackageType':'APPL','CFBundleInfoDictionaryVersion':'6.0','CFBundleShortVersionString':'1.0','CFBundleVersion':sys.argv[3],'CFBundleSupportedPlatforms':['iPhoneOS'],'DTPlatformName':'iphoneos','DTSDKName':'iphoneos18.0','MinimumOSVersion':'16.0','LSRequiresIPhoneOS':True,'UIDeviceFamily':[1,2],'UIRequiredDeviceCapabilities':['arm64'],'UILaunchScreen':{},'UIUserInterfaceStyle':'Dark','UIStatusBarStyle':'UIStatusBarStyleLightContent','UIViewControllerBasedStatusBarAppearance':False,'UISupportedInterfaceOrientations':['UIInterfaceOrientationPortrait','UIInterfaceOrientationLandscapeLeft','UIInterfaceOrientationLandscapeRight'],'UIBackgroundModes':['audio'],'CADisableMinimumFrameDurationOnPhone':True,'NSAppTransportSecurity':{'NSAllowsArbitraryLoads':True,'NSAllowsLocalNetworking':True},'NSLocalNetworkUsageDescription':'To fetch your plug-in and keep its settings on your own mini PC.','CFBundleIcons':{'CFBundlePrimaryIcon':{'CFBundleIconFiles':['Icon60'],'CFBundleIconName':'Icon60'}},'MiniPC':sys.argv[2]},open(sys.argv[1],'wb'))
-P
+python3 -I "$H/plist.py" "$A/Info.plist" "$PC" "$(date +%Y%m%d.%H%M)" "$V"
 chmod 755 "$A/Negatives";mkdir -p "$(dirname "$OUT")";(cd "$W";rm -f new.ipa;zip -qr -X new.ipa Payload);mv "$W/new.ipa" "$OUT";[ -z "${KEEP:-}" ]||cp "$A/Negatives" "$W/"*.o "$KEEP/";ls -la "$OUT"
