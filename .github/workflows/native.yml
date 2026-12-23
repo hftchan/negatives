@@ -11,6 +11,12 @@ concurrency:
   group: native-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  types:
+    runs-on: macos-26
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - run: xcrun --sdk iphoneos swiftc -typecheck -swift-version 5 -parse-as-library -target arm64-apple-ios17.0 -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" -module-name Negatives -import-objc-header lrhost/native/c/native.h lrhost/native/engine/*.swift lrhost/native/app/*.swift 2>&1 | grep -E 'error' -A2 | cut -c1-500 | tee errors; [ ! -s errors ]
   simulator:
     strategy:
       fail-fast: false
