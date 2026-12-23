@@ -21,9 +21,9 @@ print('|'.join(str(s.get(k,'')) for k in('i','cur','shot','wait','done')))")
  [ "$i" = "$last" ]||{ last=$i;say "step $((${i:--1}+1)) $cur";};[ "$fin" = True ]&&break
  [ -z "$shot" ]||[ -f "$D/$shot.seen" ]||{ xcrun simctl io "$U" screenshot "$OUT/$shot.png" >/dev/null 2>&1;touch "$D/$shot.seen";}
  if [ "$wait" = background ]&&[ $bg = 0 ];then bg=1;sleep 2;go com.apple.Preferences >/dev/null;sleep 30;go $ID >/dev/null;say "back from another app";fi
- xcrun simctl spawn "$U" launchctl list 2>/dev/null|grep -q $ID||{ stops=$((stops+1));say "the app is gone ($stops)";[ $stops -gt 5 ]&&break;go $ID;}
+ xcrun simctl spawn "$U" launchctl list 2>/dev/null|grep $ID >/dev/null||{ stops=$((stops+1));say "the app is gone ($stops)";[ $stops -gt 5 ]&&break;go $ID;}
  sleep 0.5;done
-sleep 3;xcrun simctl io "$U" screenshot "$OUT/end.png" >/dev/null 2>&1;cp "$D/state.json" "$OUT/";cp ~/Library/Logs/DiagnosticReports/*Negatives* "$OUT/" 2>/dev/null
+sleep 3;xcrun simctl io "$U" screenshot "$OUT/end.png" >/dev/null 2>&1;cp "$D/state.json" "$D"/sample* "$OUT/";cp ~/Library/Logs/DiagnosticReports/*Negatives* "$OUT/" 2>/dev/null
 xcrun simctl spawn "$U" log show --last 15m --style compact --predicate 'process == "Negatives" AND messageType >= 16' 2>/dev/null|tail -200 >"$OUT/ios.log"
 python3 - "$OUT" $stops <<'P'
 import json,sys

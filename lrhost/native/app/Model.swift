@@ -83,7 +83,7 @@ enum Route: Hashable { case roll(Roll), editor(Roll) }
   private func closing(_ w: PlugWindow) { DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) { [self] in guard let i = windows.firstIndex(where: { $0 === w }) else { return }; if plugBusy { return closing(w) }; windows.remove(at: i); if windows.isEmpty { managing = false; Keeper.shared.work("plug", false); convertSet.forEach(redraw) } } }
   func ask(_ t: String, _ x: String, _ b: [(String, Bool, () -> Void)]) { asked += 1; let a = UIAlertController(title: t, message: x, preferredStyle: .alert); for (n, cancel, f) in b { a.addAction(UIAlertAction(title: n, style: cancel ? .cancel : .default) { _ in f() }) }; if let first = a.actions.first(where: { $0.style == .default }) { a.preferredAction = first }; Pickers.shared.show(a) }
   @MainActor func report() async -> Bool { let r = lastError + "\n" + UIDevice.current.systemVersion + "\n" + (await engine.report()), b = Data(r.utf8.suffix(90000)); return (try? await engine.net.run { Reply.post("/log", b).code == 200 }) ?? false } }
-extension Notification.Name { static let redraw = Notification.Name("redraw") }
+extension Notification.Name { static let redraw = Notification.Name("redraw"), tool = Notification.Name("tool") }
 extension Obj { func only(_ l: [String]) -> Obj { var o = Obj(); for k in l { o[k] = self[k] }; return o }
   /// quick check that nothing changed: same text
   func same(_ o: Obj) -> Bool { J.obj(self).text == J.obj(o).text } }
