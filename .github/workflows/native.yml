@@ -15,8 +15,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # macos-15 with its default tools gives the older look; GitHub often has no macos-26 free and then cancels that one
-        mac: [macos-26, macos-15]
+        mac: [macos-26]
     runs-on: ${{ matrix.mac }}
     timeout-minutes: 45
     steps:
@@ -58,7 +57,12 @@ jobs:
           name: native-${{ matrix.mac }}
           path: out
   ipa:
-    runs-on: macos-15
+    # GitHub often has no Mac free and then cancels: two kinds are asked, either file is good
+    strategy:
+      fail-fast: false
+      matrix:
+        mac: [macos-26, macos-15-intel]
+    runs-on: ${{ matrix.mac }}
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
@@ -84,7 +88,7 @@ jobs:
       - run: lrhost/native/build.sh iphoneos libs ask '' app && lrhost/native/build.sh iphoneos libs ask Test test
       - uses: actions/upload-artifact@v4
         with:
-          name: ipa
+          name: ipa-${{ matrix.mac }}
           path: |
             app/*.ipa
             test/*.ipa
