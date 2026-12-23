@@ -2,7 +2,7 @@
 import ImageIO
 import Photos
 import SwiftUI
-@Observable final class SelfTest { static let shared = SelfTest(); struct Row: Identifiable { let id: Int, step: String, ok: Bool?, took: Double, info: Obj }
+@MainActor @Observable final class SelfTest { static let shared = SelfTest(); struct Row: Identifiable { let id: Int, step: String, ok: Bool?, took: Double, info: Obj }
   var rows: [Row] = []; var now = ""; var done = false; var hide = false; var open = false; @ObservationIgnored private var state: Obj = [:]; @ObservationIgnored private let run = "native-" + String(Int(Date().timeIntervalSince1970)); private var m: Model { Model.shared }
   private let dir = Model.dir("d/out/test"); private var roll: Roll? { m.rolls.first { $0.id == "selftest" } }
 #if targetEnvironment(simulator)
@@ -18,7 +18,7 @@ import SwiftUI
   private func save() { try? Data(J.obj(state).text.utf8).write(to: URL(fileURLWithPath: dir + "/state.json"), options: .atomic) }
   private func memory() -> Int { var i = task_vm_info_data_t(), n = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / 4); let r = withUnsafeMutablePointer(to: &i) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(n)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &n) } }; return r == KERN_SUCCESS ? Int(i.phys_footprint >> 20) : 0 }
   // MARK: helpers
-  @discardableResult private func until(_ s: Double, _ f: () -> Bool) async -> Bool { let t = ms(); while !f() { if ms() - t > s * 1000 { return false }; try? await Task.sleep(nanoseconds: 20_000_000) }; return true }
+  @discardableResult private func until(_ s: Double, _ f: @MainActor () -> Bool) async -> Bool { let t = ms(); while !f() { if ms() - t > s * 1000 { return false }; try? await Task.sleep(nanoseconds: 20_000_000) }; return true }
   private func pause(_ s: Double) async { try? await Task.sleep(nanoseconds: UInt64(s * 1e9)) }
   /// in the simulator the script outside takes a picture of the whole screen
   private func shot(_ n: String) async { if !sim { return }; await pause(1.6); hide = true; let toast = m.toast; m.toast = nil; await pause(0.5); state["shot"] = .str(n); save(); await until(15) { FileManager.default.fileExists(atPath: dir + "/" + n + ".seen") }; state["shot"] = nil; hide = false; if toast != nil { m.toast = toast } }
@@ -26,10 +26,10 @@ import SwiftUI
   private func bytes(_ i: CGImage) -> [UInt8] { var a = [UInt8](repeating: 0, count: 64 * 64 * 4); let c = CGContext(data: &a, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 256, space: Space.sRGB.cg, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!; c.interpolationQuality = .high; c.draw(i, in: CGRect(x: 0, y: 0, width: 64, height: 64)); return a }
   private func diff(_ a: [UInt8], _ b: [UInt8]) -> (Double, Int) { var s = 0, x = 0, n = 0; for i in 0..<min(a.count, b.count) where i & 3 != 3 { let d = abs(Int(a[i]) - Int(b[i])); s += d; x = max(x, d); n += 1 }; return (Double(s) / Double(max(1, n)), x) }
   private func fresh(_ n: Int) throws -> Roll { let r = Roll("selftest", "Harbour, August"); m.rolls.insert(r, at: 0); return r }
-  private func fetch(_ n: String, _ to: String) async throws { let ok = await Task.detached { nr_net_file("/files/" + n, to) }.value; if ok != 1 { throw Fail("\(n) could not be fetched from the mini PC") } }
+  private func fetch(_ n: String, _ to: String) async throws { let ok = await Task.detached { () -> Int32 in nr_net_file("/files/" + n, to) }.value; if ok != 1 { throw Fail("\(n) could not be fetched from the mini PC") } }
   private func round1(_ v: Double) -> J { .num((v * 10).rounded() / 10) }
   // MARK: the steps
-  @ObservationIgnored private lazy var steps: [(String, () async throws -> (Bool?, Obj))] = [
+  @ObservationIgnored private lazy var steps: [(String, @MainActor () async throws -> (Bool?, Obj))] = [
     ("The app starts with the plug-in", { [self] in let t = ms(); await until(90) { m.phase == .ready || m.phase == .address || { if case .failed = m.phase { return true } else { return false } }() }; return (m.phase == .ready, ["phase": .str("\(m.phase)"), "ms": J(Int(ms() - t)), "ios": .str(UIDevice.current.systemVersion), "cores": J(ProcessInfo.processInfo.activeProcessorCount), "GB": round1(Double(ProcessInfo.processInfo.physicalMemory) / 1e9), "memoryLimitMB": J(Int(os_proc_available_memory() >> 20)), "gpu": .str(GPU.shared?.dev.name ?? "none")]) }),
     ("Nothing is imported at the start", { [self] in await pause(1); if m.rolls.isEmpty { await shot("1-empty") }; return (Pickers.shared.top?.presentedViewController == nil && m.path.isEmpty, ["rolls": J(m.rolls.count)]) }),
     ("Sample photos arrive", { [self] in let r = try fresh(0), d = Model.dir("d/raw/selftest"); try FileManager.default.createDirectory(atPath: d, withIntermediateDirectories: true); r.coming += 1; let t = ms(); for k in 1...2 { try await fetch("sample-negative-\(k).raf", d + "/DSCF0\(k)1.raf") }; let size = ((try? FileManager.default.attributesOfItem(atPath: d + "/DSCF011.raf"))?[.size] as? NSNumber)?.intValue ?? 0; r.coming -= 1; let ok = await until(5) { true }; return (ok && size > 1 << 20, ["ms": J(Int(ms() - t)), "MBeach": J(size >> 20)]) }),
