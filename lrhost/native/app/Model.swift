@@ -74,8 +74,9 @@ enum Route: Hashable { case roll(Roll), editor(Roll) }
     case .select(let i): if let p = byID[i], current != nil, current != p { current = p }
     case .open(let u): if let l = URL(string: u), l.scheme == "https" { ask("Open a web page?", u, [("Open", false, { UIApplication.shared.open(l) }), ("Cancel", true, {})]) }
     case .settings(let i, let s): if let p = byID[i] { took(p, s); keep(p); NotificationCenter.default.post(name: .redraw, object: nil) } else { early[i] = s }
-    case .window(let j): windows.append(PlugWindow(j, engine)); progress = ""; case .update(let l): window?.update(l)
-    case .closeWindow: if !windows.isEmpty { windows.removeLast() }; if windows.isEmpty { managing = false; Keeper.shared.work("plug", false); convertSet.forEach(redraw) }
+    case .window(let j): let w = PlugWindow(j, engine); if let l = windows.last, l.closed { windows[windows.count - 1] = w } else { windows.append(w) }; progress = ""; case .update(let l): windows.last { !$0.closed }?.update(l)
+    /* the plug-in often closes its window only to open it again with new controls: wait a moment, so nothing jumps */
+    case .closeWindow: guard let w = windows.last else { return }; w.closed = true; DispatchQueue.main.asyncAfter(deadline: .now() + (windows.count > 1 ? 0 : 0.35)) { [self] in guard let i = windows.firstIndex(where: { $0 === w }) else { return }; windows.remove(at: i); if windows.isEmpty { managing = false; if !plugBusy { Keeper.shared.work("plug", false) }; convertSet.forEach(redraw) } }
     case .ask(let j): let id = j["id"].string ?? "", l = j["labels"].array ?? [], b = j["buttons"].array ?? []; ask(j["title"].string ?? "", j["text"].string ?? "", zip(l, b).map { t, v in (t.string ?? "OK", v.string == "cancel", { self.engine.answer(id, v) }) })
     case .allow(let i, let h): ask("Let the plug-in use the internet?", "It wants to reach \(h). The request goes through your mini PC.", [("Allow", false, { self.engine.allowed(i, true) }), ("Not now", true, { self.engine.allowed(i, false) })]) } }
   @ObservationIgnored private(set) var asked = 0
