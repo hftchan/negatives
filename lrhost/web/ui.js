@@ -1,6 +1,6 @@
 import{makeGPU}from"./gpu.js";import{plan,lookId}from"./camraw.js";import{get as net}from"./net.js"
 /** the app says how many cores the phone has, and whether iOS had to stop the page (then everything runs one at a time) */
-const[CORES,GB,LOW,TEST,KILLS,LANES=LOW?1:2,HELP=LOW?2:4]=(location.hash.slice(1)||'4,0,0').split(',').map(Number)
+const[CORES,GB,LOW,TEST,KILLS,LANES=LOW?1:CORES>5?4:2,HELP=LOW?2:4]=(location.hash.slice(1)||'4,0,0').split(',').map(Number)
 const $=i=>document.getElementById(i),W=new Worker('worker.js',{type:'module',name:[LANES,HELP].join()}),wait=new Map();let kn=0
 const call=(op,a)=>new Promise((ok,no)=>{const k=++kn;wait.set(k,[ok,no]);W.postMessage({k,op,a})})
 const native=m=>window.webkit?.messageHandlers?.neg?.postMessage(m)
