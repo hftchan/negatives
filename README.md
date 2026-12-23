@@ -13,20 +13,24 @@ You need your own copy of Negative Lab Pro and a computer at home that serves it
 | Job | How |
 |---|---|
 | Edit photos | Lightroom for iOS |
-| Convert film negatives with Negative Lab Pro | The Negatives app (LiveContainer), or the same page in Safari. It writes a DNG that Lightroom opens |
+| Convert film negatives with Negative Lab Pro | The Negatives app (LiveContainer), or a page in Safari. It saves finished photos, or a DNG that Lightroom opens |
 | Development | T3 Code over Tailscale |
 | Full desktop Lightroom, if ever needed | Stream it from the laptop: `stream-host.ps1`, then Moonlight on the phone |
 
 ## How it works
 
-Lightroom plug-ins are Lua programs. `lrhost` runs your unmodified copy of the plug-in and supplies the parts of Lightroom it calls:
+Lightroom plug-ins are Lua programs. This project runs your unmodified copy of the plug-in and supplies the parts of Lightroom it calls. The app (`lrhost/native`) is a normal iPhone app, with no web page inside:
 
-- Lua, LibRaw and ImageMagick compiled to WebAssembly, spread over the processor cores
-- Lightroom's plug-in functions, rewritten (`web/lrsdk.lua`, `web/host.lua`)
-- a preview drawn on the GPU (`web/gpu.js`)
-- a DNG writer that stores the raw data, camera profile, settings and film look (`web/dng.js`)
+- `c/`: raw files (LibRaw), Lua, ImageMagick, JPEG XL and the picture maths, on all processor cores
+- `engine/`: Swift. Lightroom's side of the plug-in, camera profiles, film looks, the DNG writer. It also builds and runs on Linux, for tests
+- `app/`: SwiftUI screens and a Metal preview. The plug-in's window is rebuilt from the iPhone's own controls
+- `web/lrsdk.lua` and `web/host.lua`: Lightroom's plug-in functions, rewritten; shared with the page
 
-Lightroom does the final rendering. The preview is close to it, not identical.
+It exports JPEG, HEIC, PNG, TIFF, JPEG XL, AVIF and DNG, with quality, bit depth, colour space, size and sharpening, to Photos, Files or another app.
+
+`lrhost/web` is the same idea as a page for Safari, with the C parts compiled to WebAssembly and a WebGL preview.
+
+Colours are close to Lightroom's, not identical. For Lightroom's own rendering, export a DNG.
 
 ## Set up
 
@@ -40,27 +44,22 @@ The service is gone after a reboot: run the last line again. The app needs it th
 
 ### The app
 
-In these examples `100.1.2.3` stands for your own computer's Tailscale address. With `ask` instead of an address, as in the downloads above, the app asks for it once.
+Install [Negatives.ipa](https://github.com/hftchan/negatives/releases/latest/download/Negatives.ipa) in LiveContainer or with SideStore. It needs iOS 17. On the first start it asks for the address of your computer (its Tailscale address, such as `http://100.1.2.3:8790`), fetches your plug-in once, and from then on works without it. If picking photos does nothing, turn on Fix File Picker in LiveContainer's settings for the app.
+
+Building it needs a Mac with Xcode; GitHub's do (`.github/workflows/native.yml`):
 
 ```sh
-ios/build.sh http://100.1.2.3:8790   # writes ~/.local/share/lrhost/files/Negatives.ipa
+native/deps.sh iphoneos libs                 # the C libraries, about 10 minutes, once
+native/build.sh iphoneos libs ask '' out     # out/Negatives.ipa
 ```
 
-On the phone, with Tailscale on, open `http://100.1.2.3:8790/files/Negatives.ipa`, then in LiveContainer tap + and choose the file. If picking photos does nothing, turn on Fix File Picker in LiveContainer's settings for the app.
-
-It needs no Mac: the build uses clang and lld for Linux (kept in `~/.cache/lrhost-ios`). `ios/core.c` is a small web server inside the app, `ios/app.m` the window around it. The app contains none of the plug-in's files: it fetches your copy on the first start. Newer versions of the page are fetched the same way and used from the next start.
-
-The app reports how it runs on the phone (times, counts, seconds away; no photos or names) to the service's log: `journalctl --user -u lrhost | grep APP`. In an `away` line, `longestPause` near 1 means iOS let it keep working. If iOS stops the page for memory, the app reopens it and goes one photo at a time until it is closed.
+An earlier version, a web page inside a small app, can be built on Linux: `ios/build.sh http://100.1.2.3:8790`.
 
 ### The self-test app
 
-```sh
-TEST=1 ios/build.sh http://100.1.2.3:8790   # writes ~/.local/share/lrhost/files/NegativesTest.ipa
-```
+NegativesTest.ipa installs next to the real app and starts by itself. It goes through 26 steps: loading, preview against reference, zoom speed, the plug-in's window, every export format, saving to Photos, a roll of 36, and working in the background. It converts and then cancels, so it uses no trial conversion. It adds six test pictures to Photos. When it asks, go to the Home Screen for half a minute. If iOS stops it, open it again and it goes on.
 
-Installs next to the real app as "Negatives Test" and starts by itself. It runs 30 steps on the phone: loading with 1 to 6 photos at once, converting with 2 to 6 helpers, saving, restarting, working without the mini PC, heat, filling memory until iOS stops it, and working in the background. It notes each step before starting it, so after a crash it carries on with the next one. It uses its own copy of the plug-in settings and never presses Apply. Near the end it goes to the Home Screen by itself; open it again after a minute.
-
-Each run's log, results and screenshots arrive in `~/.local/share/lrhost/reports/<run>/`; the last screen can also share the log. The steps are in `web/selftest.js`, which the app fetches like the other pages, so changing them needs no new install. `test/selftest.cjs` runs the same steps on Linux with a pretend iPhone.
+Its report arrives in `~/.local/share/lrhost/reports/`. `native/sim.sh` runs the same steps in the iPhone simulator, with a stand-in for the plug-in (`native/test/standin.lua`), and takes a picture of every screen.
 
 ### Safari
 
@@ -76,13 +75,13 @@ Then open `https://<your machine>.<your tailnet>.ts.net:8444` and choose Share >
 
 ## Use
 
-Add photos → Crop to the picture → Border: tap the clear film edge → Convert → adjust → Apply → Save → import in Lightroom.
+Tap + and pick raw photos: they become a roll. Open a photo → Crop to the picture → Border: tap the clear film edge → Convert → adjust → Apply → Export.
 
-Each batch you add is a roll. Tap a roll's name to work on it, or All rolls to work on everything; the plug-in only sees the photos of the chosen roll. With Whole roll on, one tap on the border sets every photo of the roll. Rolls lists them all and can convert, save, rename or delete each one, also while others are loading. In the app, rolls and edits are still there after a restart.
+Crop and Border can be used for the whole roll at once. Hold the photo to see the negative. Rolls and edits stay in the app until you delete them.
 
 Roll Analysis stops with a question when exposures differ a lot. That is the plug-in's own check: use one roll per film.
 
-Enter the licence under ⋯ > Licence and plug-in settings. It counts as one of the licence's two computers.
+Enter the licence under Settings > Licence and Plug-in Settings. It counts as one of the licence's two computers.
 
 ## Limits
 
@@ -92,9 +91,9 @@ Enter the licence under ⋯ > Licence and plug-in settings. It counts as one of 
 
 ## Tests
 
-In `lrhost/test`, usage on the first line of each file. `server.mjs`, `split.mjs` and `ljpeg.mjs` need Node only. The `.cjs` files drive WebKit through Playwright (`PLAYWRIGHT` and `WEBKIT` paths).
-`core.mjs` checks the app's server and `app.cjs` the page as the app shows it, on Linux. The iPhone part (`app.m`) is only tested by the self-test app on a phone.
-`memory.cjs` runs the whole workflow and prints memory use. `webkit.cjs`, `webkit-roll.cjs` and `plugin.mjs` press Apply, which uses trial conversions; `NOAPPLY=1` stops the last two before that.
+The native engine: `native/test/main.swift` runs the real plug-in on Linux, `native/test/ref.mjs` makes reference pictures with the page's code.
+
+For the page: `lrhost/test`, usage on the first line of each file. `server.mjs`, `split.mjs` and `ljpeg.mjs` need Node only. The `.cjs` files drive WebKit through Playwright (`PLAYWRIGHT` and `WEBKIT` paths). `webkit.cjs`, `webkit-roll.cjs` and `plugin.mjs` press Apply, which uses trial conversions; `NOAPPLY=1` stops the last two before that.
 
 `build.sh` and `build-magick.sh` rebuild the WebAssembly files with the `emscripten/emsdk` Docker image.
 
@@ -104,4 +103,4 @@ In `lrhost/test`, usage on the first line of each file. `server.mjs`, `split.mjs
 
 ## Licences
 
-LibRaw, Lua, ImageMagick, Little CMS and LibTIFF are compiled into `lrhost/web`. Their licences and sources are in `lrhost/licenses`.
+LibRaw, Lua, ImageMagick, Little CMS and LibTIFF are compiled into the app and `lrhost/web`, and JPEG XL (with Brotli, Highway and skcms) into the app. Their licences and sources are in `lrhost/licenses`.
