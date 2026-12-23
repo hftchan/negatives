@@ -1,0 +1,7 @@
+// node test/ljpeg.mjs <out-dir> <raw>... : compressed DNGs decode (with LibRaw) to exactly the same sensor values as the original file
+import fs from'node:fs';import path from'node:path';import raw from'../web/raw.mjs';import*as D from'../web/dng.js';import{rawJobs}from'../web/rawjob.js'
+const R=await raw(),J=rawJobs(R),[,,out,...fsx]=process.argv,N='number';let bad=0
+const pix=b=>{const p=R._malloc(b.length);R.HEAPU8.set(b,p);const i=JSON.parse(R.ccall('raw_open','string',[N,N],[p,b.length]));R._free(p);if(i.error)throw Error(i.error);const q=R.ccall('raw_data',N)/2,o=new Uint16Array(i.width*i.height);for(let y=0;y<i.height;y++)o.set(R.HEAPU16.subarray(q+(y+i.top)*i.pitch+i.left,q+(y+i.top)*i.pitch+i.left+i.width),y*i.width);R.ccall('raw_close',null,[],[]);return o}
+for(const f of fsx){const src=fs.readFileSync(f),a=pix(src),{i,ex}=await J.open(new Blob([src]),100,50),t=performance.now(),zip=await J.pack(new Blob([src])),ms=performance.now()-t;if(!zip.tiles)throw Error('not compressed')
+const I=[1,0,0,0,1,0,0,0,1],p={camera:i.make+' '+i.model,CM:[I,I],tags:{}},v={w:8,h:8,a:new Uint8Array(192)},d=Buffer.concat(D.dng(zip,i,p,[.5,1,.6],{},v)),g=out+'/'+path.basename(f)+'.dng';fs.writeFileSync(g,d);const b=pix(d);let e=a.length===b.length?0:-1;for(let k=0;k<a.length&&e>=0;k++)if(a[k]!==b[k])e++;if(e)bad++
+console.log(e?'FAIL':'pass',path.basename(f),ex?.model,i.width+'x'+i.height,'different values',e,'|',(a.length*2/1e6).toFixed(1)+' MB ->',(d.length/1e6).toFixed(1)+' MB, read + compressed in',ms.toFixed()+' ms')}process.exit(bad?1:0)

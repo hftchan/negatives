@@ -1,0 +1,54 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><title>Negatives</title>
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"><meta name="apple-mobile-web-app-capable" content="yes"><meta name="mobile-web-app-capable" content="yes"><meta name="apple-mobile-web-app-title" content="Negatives"><meta name="apple-mobile-web-app-status-bar-style" content="black-translucent"><meta name="theme-color" content="#161616"><link rel="manifest" href="manifest.json"><link rel="apple-touch-icon" href="icon.png"><link rel="icon" href="icon.png">
+<style>
+:root{color-scheme:dark;--bg:#161616;--p:#212121;--l:#333;--t:#ececec;--d:#b0b0b0;--a:#e8b04b}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+body{-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}html,body{margin:0;height:100%;background:var(--bg);color:var(--t);font:15px/1.35 -apple-system,system-ui,sans-serif;overscroll-behavior:none}
+body{display:flex;flex-direction:column;padding:env(safe-area-inset-top) env(safe-area-inset-right) 0 env(safe-area-inset-left);height:100dvh}
+button,select,input{font:inherit;color:inherit}
+button,select{min-height:44px;background:var(--p);border:1px solid var(--l);border-radius:8px;padding:0 14px}
+button:disabled,select:disabled,input:disabled,.off{opacity:.38}
+button.main{background:var(--a);border-color:var(--a);color:#1a1200;font-weight:600}
+button.on{border-color:var(--a);color:var(--a)}
+:focus-visible{outline:2px solid var(--a);outline-offset:1px}
+#stage{position:relative;flex:1 1 0;min-height:180px;display:flex;align-items:center;justify-content:center;overflow:hidden;touch-action:none}
+#stage canvas{position:absolute;inset:0;width:100%;height:100%}
+#hint{position:absolute;left:12px;right:12px;bottom:10px;text-align:center;color:var(--t);text-shadow:0 1px 3px #000;pointer-events:none}
+#crop{position:absolute;border:2px solid var(--a);box-shadow:0 0 0 2000px #0009;display:none;cursor:move}#tools{position:absolute;top:10px;right:10px;display:none;gap:8px}#tools button{background:#212121e6}
+#crop i{position:absolute;width:44px;height:44px;margin:-22px}#crop i:after{content:"";position:absolute;inset:14px;border-radius:50%;background:var(--a)}
+#rolls,#photos{display:none;gap:6px;overflow-x:auto;padding:6px 12px 0;flex:none;scrollbar-width:none}#photos{height:70px;padding-bottom:6px}body.has #rolls,body.has #photos{display:flex}#rolls button{flex:none;font-size:14px;padding:0 12px;border-radius:22px;white-space:nowrap}
+.th{position:relative;flex:none;width:58px;height:58px;min-height:0;padding:0;overflow:hidden;background:#000;border-radius:6px;border:2px solid transparent;contain:strict}.th.on{border-color:var(--a)}.th canvas{width:100%;height:100%;object-fit:contain;display:block}.th.wait{background:var(--p)}.th.done:after{content:"";position:absolute;right:4px;bottom:4px;width:8px;height:8px;border-radius:50%;background:#5ec26a;box-shadow:0 0 0 2px #0008}
+#sheet{position:fixed;inset:0;z-index:5;background:var(--bg);display:none;flex-direction:column;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}#sheet.show{display:flex}#sheet header{display:flex;align-items:center;gap:8px;padding:10px 12px;border-bottom:1px solid var(--l)}#sheet h2{font-size:20px;margin:0;flex:1}#list{flex:1;overflow-y:auto;padding:0 12px 24px;-webkit-overflow-scrolling:touch}
+.roll{padding:14px 0;border-bottom:1px solid var(--l);content-visibility:auto;contain-intrinsic-size:auto 260px}.roll h3{margin:0;font-size:17px}.roll p{margin:2px 0 8px;color:var(--d);font-size:14px}.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(76px,1fr));gap:4px;margin-bottom:10px}.grid .th{width:auto;height:auto;aspect-ratio:1}.act{display:flex;gap:6px}.act button{flex:1 1 auto;padding:0 6px;font-size:15px}
+#work{position:absolute;left:0;right:0;top:0;height:3px;background:var(--a);transform-origin:0 0;transform:scaleX(0);opacity:0;transition:transform .25s,opacity .4s}
+#bar{display:flex;gap:6px;padding:8px 12px calc(8px + env(safe-area-inset-bottom));border-top:1px solid var(--l);overflow-x:auto}#bar button{flex:1 0 auto;padding:0 6px;font-size:15px}#bmore{flex:0 0 44px!important}
+#win{display:none;flex:0 0 56%;min-height:0;flex-direction:column;background:var(--bg);border-top:1px solid var(--l)}
+#win.show{display:flex}body.plug #bar,body.plug #photos,body.plug #rolls{display:none}
+#body{overflow-y:auto;padding:4px 12px 12px;flex:1;-webkit-overflow-scrolling:touch}
+#foot{display:flex;gap:8px;align-items:center;padding:8px 12px calc(8px + env(safe-area-inset-bottom));border-top:1px solid var(--l)}#foot .gap{flex:1}#foot button.main{white-space:nowrap;font-size:15px;padding:0 10px}#foot button:not(.main){padding:0 12px}
+.column,.view,.scrolled_view{display:flex;flex-direction:column;gap:2px;flex:1 1 auto;min-width:0}
+.row{display:flex;align-items:center;gap:8px;min-width:0;flex:1 1 auto}
+.group_box{background:var(--p);border-radius:10px;padding:8px 10px;margin:6px 0;display:flex;flex-direction:column;gap:2px}
+.group_box:has(>.push_button){position:sticky;bottom:-12px;padding-bottom:12px;z-index:1}.group_box .push_button{background:var(--a);border-color:var(--a);color:#1a1200;font-weight:600}.group_box>.t{color:var(--d);font-size:13px}
+.static_text{white-space:pre-line;color:var(--d);flex:0 1 auto;min-width:0}.row>.static_text:first-child{flex:0 0 92px;color:var(--t)}
+.static_text.tap{min-height:44px;min-width:36px;display:flex;align-items:center;justify-content:center;color:var(--a);cursor:pointer;flex:0 0 auto!important;background:none;border:0;padding:0 6px}
+.slider{flex:1 1 90px;min-width:60px;height:44px;accent-color:var(--a)}
+.edit_field,.password_field{font-size:16px;height:38px;width:64px;background:#111;border:1px solid var(--l);border-radius:6px;padding:0 6px;text-align:right}
+.edit_field.wide,.password_field{width:auto;flex:1 1 150px;min-width:0;text-align:left}.row:has(>.edit_field.text)>.push_button{flex:0 1 auto!important}.row:has(>.edit_field.text)>.picture{width:32px}
+.popup_menu,.combo_box,.simple_list{flex:1 1 auto;min-width:0;font-size:16px}
+.checkbox,.radio_button{display:flex;align-items:center;gap:8px;min-height:44px}.checkbox input,.radio_button input{width:22px;height:22px;accent-color:var(--a)}
+.separator{height:1px;background:var(--l);margin:3px 0;flex:1 1 auto}.spacer{height:2px}
+.tabs{display:flex;gap:2px;overflow-x:auto;position:sticky;top:0;background:var(--bg);padding:4px 0;z-index:1}.tabs button{flex:1 0 auto;border:0;border-bottom:2px solid transparent;border-radius:0;background:none;padding:0 10px;color:var(--d)}.tabs button.on{border-color:var(--a);color:var(--t)}
+.color_well{width:44px;height:36px;padding:0;border:1px solid var(--l);background:none}
+.picture{max-width:100%}
+[hidden]{display:none!important}
+#toast{pointer-events:auto;position:fixed;left:16px;right:16px;top:calc(12px + env(safe-area-inset-top));background:#000d;border-radius:10px;padding:12px 14px;display:none;z-index:9;white-space:pre-line}
+dialog{background:var(--p);color:var(--t);border:1px solid var(--l);border-radius:12px;max-width:min(92vw,420px)}dialog::backdrop{background:#000a}dialog p{color:var(--d);white-space:pre-line}dialog div{display:flex;gap:8px;flex-wrap:wrap}dialog div button{flex:1 1 auto;white-space:nowrap}body.plug:not(.has) #stage{display:none}body.plug:not(.has) #win{flex:1 1 100%}
+</style></head><body>
+<div id="stage"><canvas id="c" width="0" height="0"></canvas><div id="crop"><i style="left:0;top:0"></i><i style="left:100%;top:0"></i><i style="left:0;top:100%"></i><i style="left:100%;top:100%"></i></div><div id="tools"><button id="brot">Rotate</button><button id="ball">Whole roll</button></div><div id="work"></div><div id="hint" role="status">Starting…</div></div>
+<div id="rolls"></div><div id="photos"></div>
+<section id="win" aria-label="Plug-in window"><div id="body"></div><div id="foot"></div></section>
+<div id="bar"><button id="open" class="main" disabled>Rolls</button><button id="bcrop" disabled>Crop</button><button id="bwb" disabled>Border</button><button id="bnlp" disabled>Convert</button><button id="bsave" disabled>Save</button><button id="bmore" aria-label="More" disabled>⋯</button></div>
+<section id="sheet" aria-label="Rolls"><header><h2>Rolls</h2><button id="snew" class="main">New roll</button><button id="sclose">Close</button></header><div id="list"></div></section><input id="file" type="file" multiple hidden><div id="toast" role="alert"></div><dialog id="ask"></dialog>
+<script type="module" src="ui.js"></script></body></html>

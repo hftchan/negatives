@@ -1,0 +1,3 @@
+// The whole page as one file: "v <hash>\n", "<name> <size>\n"..., "\n", then the files. The app carries one and fetches newer ones from the mini PC.
+import fs from'node:fs';import path from'node:path';import{createHash}from'node:crypto'
+export function pack(web){const l=fs.readdirSync(web).filter(f=>/^[\w.-]+$/.test(f)&&f!=='sw.js').sort().map(f=>[f,fs.readFileSync(path.join(web,f))]),h=createHash('sha256');for(const[n,b]of l)h.update(n+'\0'+b.length+'\0').update(b);const v=h.digest('hex').slice(0,16);return{v,data:Buffer.concat([Buffer.from(`v ${v}\n`+l.map(([n,b])=>`${n} ${b.length}\n`).join('')+'\n'),...l.map(x=>x[1])])}}

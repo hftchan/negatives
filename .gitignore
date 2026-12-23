@@ -1,0 +1,15 @@
+# the plug-in, its profiles and your licence never belong here
+*.lrplugin/
+*.dcp
+*.exe
+*.dng
+*.ipa
+prefs.lua*
+config.json
+node_modules/
+# photos
+*.raf
+*.RAF
+*.nef
+*.cr3
+*.arw
