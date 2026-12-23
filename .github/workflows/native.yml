@@ -1,0 +1,69 @@
+# The native app: builds it, runs its self-test in the iPhone simulator, and makes the two IPA files.
+name: Native app
+on:
+  push:
+    branches: [native, main]
+    paths: ['lrhost/native/**', 'lrhost/web/*.lua', 'lrhost/ios/plist.py', 'lrhost/test/stand-in.mjs', 'lrhost/serve.mjs', '.github/workflows/native.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: native-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  simulator:
+    strategy:
+      fail-fast: false
+      matrix:
+        mac: [macos-26, macos-15]
+    runs-on: ${{ matrix.mac }}
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            libs/lib
+            libs/include
+          key: libs-iphonesimulator-${{ matrix.mac }}-${{ hashFiles('lrhost/native/deps.sh', 'lrhost/native/xtrans.py') }}
+      - uses: actions/cache@v4
+        id: raw
+        with:
+          path: sample.raf
+          key: xt3-24abd27b
+      - name: Fetch a public-domain sample photo (raw.pixls.us, CC0)
+        if: steps.raw.outputs.cache-hit != 'true'
+        run: |
+          curl -sfL --retry 3 -o sample.raf 'https://raw.pixls.us/getfile.php/2784/nice/Fujifilm%20-%20X-T3%20-%2014bit%2014bit%20uncompressed%20(3:2).RAF'
+          echo '24abd27b4a200f3170ea1579672944b807d0eb35bf21422a3937bb644f27f2eb  sample.raf' | shasum -a 256 -c
+      - name: Libraries
+        run: ls libs/lib/libjxl.a 2>/dev/null || lrhost/native/deps.sh iphonesimulator libs
+      - name: Build and run every step
+        run: lrhost/native/sim.sh libs sample.raf out
+      - if: always()
+        run: cat out/summary.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: native-${{ matrix.mac }}
+          path: out
+  ipa:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/cache@v4
+        with:
+          path: |
+            libs/lib
+            libs/include
+          key: libs-iphoneos-macos-26-${{ hashFiles('lrhost/native/deps.sh', 'lrhost/native/xtrans.py') }}
+      - name: Libraries
+        run: ls libs/lib/libjxl.a 2>/dev/null || lrhost/native/deps.sh iphoneos libs
+      - run: lrhost/native/build.sh iphoneos libs ask '' app && lrhost/native/build.sh iphoneos libs ask Test test
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ipa
+          path: |
+            app/*.ipa
+            test/*.ipa

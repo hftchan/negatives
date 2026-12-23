@@ -1,0 +1,54 @@
+// Everything the Swift side can call: raw files (LibRaw), picture maths, the plug-in's Lua, ImageMagick, JPEG XL and the kept copy of the mini PC's files.
+#pragma once
+#include <stddef.h>
+#include <stdint.h>
+#ifdef __cplusplus
+extern "C" {
+#endif
+/* ---- cores ---- */
+extern int nr_cores;                                        // how many threads one job may use
+void nr_parallel(int n, void (*f)(void *ctx, int i, int worker), void *ctx);
+/* ---- raw files: any number may be open at once ---- */
+typedef struct NRRaw NRRaw;
+NRRaw *nr_raw_open(const char *path, char *json, int cap);  // json: what the file is, or {"error":...} with NULL returned
+uint16_t *nr_raw_shrink(NRRaw *, const int crop[4], int maxlong, int *w, int *h);   // half-float RGBA, averaged; free()
+uint8_t *nr_raw_pack(NRRaw *, int tw, int th, uint32_t **tiles, int *ntiles, size_t *size);   // sensor data, losslessly compressed
+const uint16_t *nr_raw_full(NRRaw *, int best, int *w, int *h, float scale[3]);     // every pixel in colour: 4 x 16 bit, value * scale = camera colour; valid until close
+void nr_raw_close(NRRaw *);
+/* ---- picture maths ---- */
+#define NR_T 4098                                           // length of every 1D table (4096 steps, plus two)
+typedef struct { float n[3], M[9], e; const float *curve, *main, *rgb[3]; int H, S, V, srgb; const float *hsv; int N, gamma, gamut; float amount, to[9], from[9]; const float *lut; float sat; } NRPlan;
+void nr_half(const uint16_t *in, float *out, size_t n);
+void nr_cut(const uint16_t *im, int w, int h, int x0, int y0, int cw, int ch, int W, int H, float *out);
+void nr_render(const NRPlan *, const float *in, float *out, size_t n);              // camera colour -> encoded ProPhoto; in == out allowed
+void nr_space(const float *in, size_t n, const float M[9], int curve, int bits, int stride, void *out);  // curve: 0 sRGB, 1 2.2, 2 1.8; bits 8 or 16
+typedef struct { const uint16_t *px; int w, h; float scale[3]; int crop[4], rot, W, H; float sharpen; float M[9]; int curve, bits, stride; } NRDevelop;   // W, H: size of the turned result
+int nr_develop(const NRDevelop *, const NRPlan *, void *out, volatile float *done);
+uint16_t *nr_full_half(const uint16_t *px, int w, const float scale[3], const int crop[4]);   // part of nr_raw_full's picture as half-float RGBA; free()
+/* ---- the plug-in's Lua ---- */
+extern char nr_root[1100];                                  // /state, /plugin and /host live in this folder
+int nr_real(const char *path, char *out);                   // plug-in path -> real path; 0 when it is none of those
+typedef char *(*NRHost)(const char *op, const char *a, const char *b);  // result: malloc'd or NULL
+void nr_lua_open(NRHost);
+const char *nr_lua_eval(const char *src);                   // "+text" or "-error"
+void nr_lua_close(void);
+/* ---- ImageMagick, inside this program ---- */
+void nr_magick_start(void);
+int nr_magick(int argc, char **argv, char **error);         // 0 = fine; error is malloc'd text or NULL
+void nr_magick_forget(const char *key);
+uint8_t *nr_inflate(const uint8_t *b, size_t n, size_t *out);  // zlib
+/* ---- JPEG XL ---- */
+uint8_t *nr_jxl(const void *px, int w, int h, int bits, float distance, int lossless, int effort, const uint8_t *icc, size_t iccn, const uint8_t *exif, size_t exifn, size_t *n);
+/* ---- the mini PC and what is kept of it (see net.c) ---- */
+typedef struct { char *p; size_t n; int code; } NRReply;    // code 0: not reachable; free p
+int nr_net_start(const char *data, const char *server, int local);
+const char *nr_net_server(void); int nr_net_set(const char *address);
+NRReply nr_net_get(const char *path);                       // kept copy first, renewed quietly
+NRReply nr_net_state(void);
+int nr_net_later(const char *path, const char *key, const char *b, size_t n);
+NRReply nr_net_post(const char *path, const char *b, size_t n);
+int nr_net_file(const char *path, const char *to);          // straight to a file; 1 = done
+void nr_net_flush(void);
+#ifdef __cplusplus
+}
+#endif
