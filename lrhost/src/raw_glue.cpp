@@ -2,7 +2,9 @@
 #include <emscripten.h>
 #include <string.h>
 #include "libraw/libraw.h"
-static LibRaw R; static char info[4096];
+/** LibRaw, with a DNG's own picture area made visible */
+struct Raw : LibRaw { const ushort *area() { for (unsigned i = 0; i < libraw_internal_data.identify_data.tiff_nifds; i++) { auto &g = tiff_ifd[i].dng_levels.default_crop; if (g[2] && g[3] && tiff_ifd[i].t_width == imgdata.sizes.raw_width) return g; } return 0; } };
+static Raw R; static char info[4096];
 extern "C" {
 EMSCRIPTEN_KEEPALIVE const char *raw_open(void *buf, size_t n) {
   R.recycle(); int e = R.open_buffer(buf, n); if (!e) e = R.unpack();
@@ -13,9 +15,12 @@ EMSCRIPTEN_KEEPALIVE const char *raw_open(void *buf, size_t n) {
   for (int y = 0; y < P; y++) for (int x = 0; x < P; x++) { int f = p.filters == 9 ? p.xtrans[y][x] : R.COLOR(y, x); k += snprintf(cfa + k, sizeof cfa - k, "%s%d", k ? "," : "", f == 3 ? 1 : f); }
   char blk[1600]; k = 0; unsigned bw = c.cblack[5], bh = c.cblack[4];
   for (int y = 0; y < P; y++) for (int x = 0; x < P; x++) { int f = p.filters == 9 ? p.xtrans[y][x] : R.COLOR(y, x); unsigned b = c.black + c.cblack[f] + (bw && bh ? c.cblack[6 + (y % bh) * bw + x % bw] : 0); k += snprintf(blk + k, sizeof blk - k, "%s%u", k ? "," : "", b); }
+  /* The part meant to be seen, counted from the visible corner. LibRaw counts from the sensor's corner, and skips a DNG's own area when it reaches the edge. */
+  auto &q = s.raw_inset_crops[0]; const ushort *g = p.dng_version ? R.area() : 0; int in[4] = {q.cleft - s.left_margin, q.ctop - s.top_margin, q.cwidth, q.cheight};
+  if (g) for (int i = 0; i < 4; i++) in[i] = g[i];
   snprintf(info, sizeof info, "{\"make\":\"%s\",\"model\":\"%s\",\"width\":%d,\"height\":%d,\"left\":%d,\"top\":%d,\"pitch\":%d,\"period\":%d,\"cfa\":[%s],\"black\":[%s],\"white\":%u,\"wb\":[%g,%g,%g],\"flip\":%d,\"inset\":[%d,%d,%d,%d],\"iso\":%g,\"shutter\":%.9g,\"aperture\":%g,\"focal\":%g,\"time\":%lld,\"lens\":\"%s\"}",
     p.make, p.model, s.width, s.height, s.left_margin, s.top_margin, s.raw_pitch / 2, P, cfa, blk, c.maximum, c.cam_mul[0], c.cam_mul[1], c.cam_mul[2], s.flip,
-    s.raw_inset_crops[0].cleft, s.raw_inset_crops[0].ctop, s.raw_inset_crops[0].cwidth, s.raw_inset_crops[0].cheight,
+    in[0], in[1], in[2], in[3],
     R.imgdata.other.iso_speed, R.imgdata.other.shutter, R.imgdata.other.aperture, R.imgdata.other.focal_len, (long long)R.imgdata.other.timestamp, R.imgdata.lens.Lens);
   return info;
 }

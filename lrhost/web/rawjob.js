@@ -8,7 +8,7 @@ export function rawJobs(R){
 async function withRaw(file,f){const n=file.size??file.length,p=R._malloc(n);if(!p)throw Error('Not enough memory for this photo')
   if(file.url)for(let at=0;at<n;at+=8<<20){const b=await bytes(file.url,{headers:{range:`bytes=${at}-${Math.min(n,at+(8<<20))-1}`}});if(b.length!==Math.min(n-at,8<<20))throw Error('The photo could not be read completely');R.HEAPU8.set(b,p+at)}
   else if(file.slice&&file.arrayBuffer)for(let at=0;at<n;at+=8<<20)R.HEAPU8.set(new Uint8Array(await file.slice(at,at+(8<<20)).arrayBuffer()),p+at);else R.HEAPU8.set(file,p)   // straight into LibRaw's memory, never whole in ours
-  const i=JSON.parse(R.ccall('raw_open','string',['number','number'],[p,n])),ex=i.error?null:exifCamera(R.HEAPU8.subarray(p,p+n));R._free(p);if(i.error)throw Error(i.error);i.crop=i.inset[2]>0&&i.inset[2]<=i.width&&i.inset[0]+i.inset[2]<=i.width?i.inset:[0,0,i.width,i.height];try{return f(i,ex)}finally{R.ccall('raw_close',null,[],[])}}
+  const i=JSON.parse(R.ccall('raw_open','string',['number','number'],[p,n])),ex=i.error?null:exifCamera(R.HEAPU8.subarray(p,p+n));R._free(p);if(i.error)throw Error(i.error);const[cl,ct,cw,ch]=i.inset;i.crop=cl>=0&&ct>=0&&cw>0&&ch>0&&cl+cw<=i.width&&ct+ch<=i.height?i.inset:[0,0,i.width,i.height];try{return f(i,ex)}finally{R.ccall('raw_close',null,[],[])}}
 const sensor=i=>{const q=R.ccall('raw_data','number')/2;return R.HEAPU16.subarray(q,q+i.pitch*(i.height+i.top))}
 /** sensor data, losslessly compressed: about half the size. Done one row of tiles at a time, so only one row is ever held twice */
 function packed(i,tw=512,th=512){const n=Math.ceil(i.width/tw),cap=(i.width+tw)*th*2+65536,c=R._malloc(4*n),o=R._malloc(cap),tiles=[],parts=[];if(!o||!c)return null
