@@ -111,13 +111,14 @@ import SwiftUI
       guard let gp = GPUPipeline.shared, let q = m.plan(p) else { return (nil, ["note": "no Metal"]) }
       let st = try await m.engine.photoState(i)
       let crop = st.info.crop
-      let res: (g1: Double, g3: Double, gDev: Double, c1: Double, c3: Double, cDev: Double, meanD: Double, maxD: Int) = try await m.engine.raw.run {
+      let eng = m.engine!
+      let res: (g1: Double, g3: Double, gDev: Double, c1: Double, c3: Double, cDev: Double, meanD: Double, maxD: Int) = try await eng.raw.run {
         // GPU 1-pass & 3-pass demosaic + full-res 24MP develop
         let tg1 = ms()
-        let dm1 = try m.engine.withRawSensor(st.src.file) { s, _ in gp.demosaicTexture(s, best: false, mipmapped: false) }
+        let dm1 = try eng.withRawSensor(st.src.file) { s, _ in gp.demosaicTexture(s, best: false, mipmapped: false) }
         let g1 = ms() - tg1
         let tg3 = ms()
-        guard let dm3 = try m.engine.withRawSensor(st.src.file, { s, _ in gp.demosaicTexture(s, best: true, mipmapped: false) }) else { throw Fail("GPU demosaic failed") }
+        guard let dm3 = try eng.withRawSensor(st.src.file, { s, _ in gp.demosaicTexture(s, best: true, mipmapped: false) }) else { throw Fail("GPU demosaic failed") }
         let g3 = ms() - tg3
         let tgDev = ms()
         guard let gBmp = gp.developBitmap(tex: dm3.tex, texScale: dm3.scale, plan: q, crop: crop, long: nil, rot: 0, space: .p3, bits: 8, channels: 4, sharpen: 0.5) else { throw Fail("GPU develop failed") }
@@ -125,7 +126,7 @@ import SwiftUI
         _ = dm1
         // CPU 1-pass, 3-pass demosaic + full-res 24MP develop reference
         var c1 = 0.0, c3 = 0.0, cDev = 0.0
-        let cBmp: Data = try m.engine.withRaw(st.src.file) { h, _ in
+        let cBmp: Data = try eng.withRaw(st.src.file) { h, _ in
           var w: Int32 = 0, k: Int32 = 0, sc: [Float] = [0, 0, 0]
           let tc1 = ms(); _ = nr_raw_full(h.h, 0, &w, &k, &sc); c1 = ms() - tc1
           let tc3 = ms(); guard let px = nr_raw_full(h.h, 1, &w, &k, &sc) else { throw Fail("CPU demosaic failed") }; c3 = ms() - tc3
@@ -176,7 +177,8 @@ import SwiftUI
       return (true, info)
     }),
     ("Lab 5: 100% Local Offline Mode & Universal DCP Pack", { [self] in
-      let packCount = await Task.detached { m.engine.loadDCPPack() }.value
+      let eng = m.engine!
+      let packCount = await Task.detached { eng.loadDCPPack() }.value
       nr_net_offline(1)
       defer { nr_net_offline(0) }
       let tState = ms()

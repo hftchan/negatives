@@ -163,11 +163,11 @@ final class Canvas: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate { priv
       let q = list[idx + d]
       guard let qi = q.eid, g.size(q.id) == 0, asked[q.id] == nil else { continue }
       asked[q.id] = 1
-      Task.detached(priority: .utility) { [weak self] in
-        if let m = try? await e.small(qi), let t = g.texture(m) {
+      Task { @MainActor [weak self] in
+        if let m = try? await e.small(qi), let t = await Task.detached(priority: .utility, operation: { g.texture(m) }).value {
           g.take(q.id, t)
         }
-        await MainActor.run { self?.asked[q.id] = nil }
+        self?.asked[q.id] = nil
       }
     }
   }
