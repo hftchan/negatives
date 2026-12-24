@@ -73,7 +73,7 @@ NRReply nr_net_state(void) { char f[P]; keepname(f, "/state"); Buf r = {0};
   pthread_mutex_lock(&mq); r.p = slurp(f, &r.n); pthread_mutex_unlock(&mq);
   if (r.p) { r.code = 200; if (!core_offline) bg(sync_state_bg, 0); return r; }
   if (core_offline) return r;
-  if (!flush()) { r = ask("GET", "/state", 0, 0, 6000); if (r.code == 200) { spit(f, r.p, r.n); return r; } free(r.p); r.p = 0; r.code = 0; }
+  if (!flush()) { for (int tries = 0; tries < 2; tries++) { r = ask("GET", "/state", 0, 0, 6000); if (r.code == 200) { spit(f, r.p, r.n); return r; } free(r.p); r.p = 0; if (r.code) { r.code = 0; break; } usleep(500000); } }
   return r; }
 int nr_net_later(const char *path, const char *key, const char *b, size_t n) { char f[P]; Str o = {0}; add(&o, path, strlen(path)); add(&o, "\n", 1); add(&o, b, n); snprintf(f, P, "%s/q/%016llx", D, fnv(key)); pthread_mutex_lock(&mq); int bad = spit(f, o.p, o.n);
   if (!bad && !strcmp(path, "/state")) { keepname(f, "/state"); char *old = slurp(f, 0), *m = old ? strstr(old, "\"machine\":\"") : 0, *e = m ? strchr(m + 11, '"') : 0; if (e) { o.n = 0; add(&o, "{", 1); add(&o, m, e + 1 - m); add(&o, ",\"prefs\":\"", 10); addj(&o, b, n); add(&o, "\"}", 2); bad = spit(f, o.p, o.n); } free(old); }

@@ -195,10 +195,10 @@ final class Canvas: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate { priv
           let m = try await e.small(i)
           tex = await Task.detached { g.texture(m) }.value
         } else if need == 2 {
-          tex = (try? await e.raw.run(urgent: true) { guard let gp = GPUPipeline.shared else { return nil }; return try e.withRawSensor(p.src.file) { s, _ in gp.shrinkTexture(s, maxLong: Int(Engine.BIG)) } }) ?? nil
+          tex = (try? await e.raw.run(urgent: true) { () -> MTLTexture? in guard let gp = GPUPipeline.shared else { return nil }; return try e.withRawSensor(p.src.file) { s, _ in gp.shrinkTexture(s, maxLong: Int(Engine.BIG)) } }) ?? nil
           if tex == nil { let m = try await e.pixels(p.src); tex = await Task.detached { g.texture(m) }.value }
         } else {
-          if let res = (try? await e.raw.run(urgent: true) { guard let gp = GPUPipeline.shared else { return nil }; return try e.withRawSensor(p.src.file) { s, info -> (MTLTexture, SIMD3<Float>, CGRect)? in
+          if let res = (try? await e.raw.run(urgent: true) { () -> (MTLTexture, SIMD3<Float>, CGRect)? in guard let gp = GPUPipeline.shared else { return nil }; return try e.withRawSensor(p.src.file) { s, info -> (MTLTexture, SIMD3<Float>, CGRect)? in
             guard let dm = gp.demosaicTexture(s, best: false, mipmapped: true) else { return nil }
             let ic = CGRect(x: Double(info.crop[0]) / Double(info.w), y: Double(info.crop[1]) / Double(info.h), width: Double(info.crop[2]) / Double(info.w), height: Double(info.crop[3]) / Double(info.h))
             return (dm.tex, dm.scale, ic)
