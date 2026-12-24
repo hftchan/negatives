@@ -14,6 +14,7 @@ NRRaw *nr_raw_open(const char *path, char *json, int cap);  // json: what the fi
 uint16_t *nr_raw_shrink(NRRaw *, const int crop[4], int maxlong, int *w, int *h);   // half-float RGBA, averaged; free()
 uint8_t *nr_raw_pack(NRRaw *, int tw, int th, uint32_t **tiles, int *ntiles, size_t *size);   // sensor data, losslessly compressed
 const uint16_t *nr_raw_full(NRRaw *, int best, int *w, int *h, float scale[3]);     // every pixel in colour: 4 x 16 bit, value * scale = camera colour; valid until close
+int nr_xtrans(const uint16_t *raw, int pitch, int w, int h, const unsigned char cfa[6][6], const unsigned black[6][6], const float mul[3], const float cam[3][3], int passes, uint16_t *out);   // X-Trans sensor values to 4 x 16 bit; 0: not possible
 void nr_raw_close(NRRaw *);
 /* ---- picture maths ---- */
 #define NR_T 4098                                           // length of every 1D table (4096 steps, plus two)

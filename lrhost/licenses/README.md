@@ -9,3 +9,5 @@ Other people's software compiled into `web/*.wasm`, and so into the apps:
 | LibTIFF | 4.6.0 | https://download.osgeo.org/libtiff/tiff-4.6.0.tar.gz | `build-magick.sh` |
 
 The Emscripten runtime (MIT) is included by the compiler: https://github.com/emscripten-core/emscripten/blob/main/LICENSE
+
+`native/c/xtrans.c` follows LibRaw's `src/demosaic/xtrans_demosaic.cpp` (Frank Markesteijn's algorithm), rewritten to be faster. It is used under the same LGPL 2.1.
