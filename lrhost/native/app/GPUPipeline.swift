@@ -335,7 +335,7 @@ kernel void xt_lab_slope_tg_k(
   device const ushort *planes [[buffer(1)]],
   device half *drv [[buffer(2)]],
   uint3 tgid [[threadgroup_position_in_grid]],
-  uint2 tid [[thread_position_in_threadgroup]])
+  uint3 tid [[thread_position_in_threadgroup]])
 {
   threadgroup half tL[324];
   threadgroup half tA[324];
