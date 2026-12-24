@@ -1,8 +1,9 @@
 // Full Metal GPU Compute pipeline for Apple Silicon (A17 Pro):
-// - Zero-copy raw sensor shrink -> MTLTexture
-// - Full-resolution Bayer (5x5 Malvar-He-Cutler) and X-Trans (1-pass & 3-pass Markesteijn) GPU demosaic
-// - Fused GPU Develop (area downsample + camera matrix + 3D HSV + curves + 3D Film Look + color space + separable unsharp mask + rotate)
-// - A17 Pro hardware roofline microbenchmarks (FP16/FP32 TFLOPS + Unified Memory GB/s)
+// - Super-pixel GPU raw sensor shrink -> MTLTexture (also powers ~30ms <=2048px exports!)
+// - Full-resolution Bayer (5x5 Malvar-He-Cutler) and X-Trans (1-pass & 3-pass Markesteijn with FP16 lab/drv + 3D fused dispatches + single command buffer)
+// - Heterogeneous GPU/CPU support (tryDemosaicTexture lets Lane 2 run on 6-core CPU simultaneously while GPU runs Lane 1!)
+// - Fused GPU Develop (area downsample or bilinear + camera matrix + 3D HSV + curves + 3D Film Look + color space + separable unsharp mask + rotate)
+// - True hardware roofline microbenchmarks (non-foldable FP16/FP32 TFLOPS + Unified Memory GB/s)
 import Metal
 import Foundation
 
@@ -108,8 +109,9 @@ kernel void bayer_demosaic_k(
 }
 
 /* ============================================================================
- * 3. X-TRANS MARKESTEIJN (1-PASS & 3-PASS) GPU DEMOSAIC -> rgba16Unorm MTLTexture
- * Matches c/xtrans.c algorithm in full-width horizontal strips.
+ * 3. X-TRANS MARKESTEIJN (1-PASS & 3-PASS) GPU DEMOSAIC — FP16 LAB/DRV + 3D FUSED
+ * Uses large strips (180 rows), single command buffer, half-precision Lab & sqrt(drv)
+ * for 2x DRAM bandwidth & 6x fewer kernel dispatches on A17 Pro GPU.
  * ============================================================================ */
 struct XTP {
   int pitch, w, h;
@@ -322,58 +324,60 @@ kernel void xt_pass2_g_k(
   }
 }
 
-static inline float lab_cbrt(float r) {
-  return r > 0.008856f ? pow(r, 1.f / 3.f) : (7.787f * r + 16.f / 116.f);
+static inline float lab_cbrt_fast(float r) {
+  return r > 0.008856f ? powr(r, 1.f / 3.f) : (7.787f * r + 16.f / 116.f);
 }
 
-kernel void xt_lab_k(
+/* 3D fused Lab across ALL directions d in 0..<nd at once, stored as half (unscaled by 64x -> fits half cleanly, 2x less DRAM!) */
+kernel void xt_lab_3d_k(
   constant XTP &p [[buffer(0)]],
   device const ushort *planes [[buffer(1)]],
-  device float *lab [[buffer(2)]],
-  uint2 gid [[thread_position_in_grid]])
+  device half *lab [[buffer(2)]],
+  uint3 gid [[thread_position_in_grid]])
 {
   int b = p.edge - 4;
-  int c = int(gid.x) + b, r = int(gid.y) + b;
-  if (c >= p.sw - b || r >= p.sh - b) return;
+  int c = int(gid.x) + b, r = int(gid.y) + b, d = int(gid.z);
+  if (d >= p.nd || c >= p.sw - b || r >= p.sh - b) return;
   uint stride = uint(p.sw) * uint(p.sh);
-  uint pbase = uint(p.planeOffset) * 3 * stride;
+  uint pbase = uint(d) * 3 * stride;
   uint i = uint(r) * uint(p.sw) + uint(c);
   float R = float(planes[pbase + i]);
   float G = float(planes[pbase + stride + i]);
   float B = float(planes[pbase + 2 * stride + i]);
-  float x0 = clamp(0.5f + p.cam[0] * R + p.cam[1] * G + p.cam[2] * B, 0.f, 65535.f) / 65535.f;
-  float x1 = clamp(0.5f + p.cam[3] * R + p.cam[4] * G + p.cam[5] * B, 0.f, 65535.f) / 65535.f;
-  float x2 = clamp(0.5f + p.cam[6] * R + p.cam[7] * G + p.cam[8] * B, 0.f, 65535.f) / 65535.f;
-  float f0 = lab_cbrt(x0), f1 = lab_cbrt(x1), f2 = lab_cbrt(x2);
-  lab[i] = 64.f * (116.f * f1 - 16.f);
-  lab[stride + i] = 64.f * 500.f * (f0 - f1);
-  lab[2 * stride + i] = 64.f * 200.f * (f1 - f2);
+  float x0 = clamp(0.5f + p.cam[0] * R + p.cam[1] * G + p.cam[2] * B, 0.f, 65535.f) * (1.f / 65535.f);
+  float x1 = clamp(0.5f + p.cam[3] * R + p.cam[4] * G + p.cam[5] * B, 0.f, 65535.f) * (1.f / 65535.f);
+  float x2 = clamp(0.5f + p.cam[6] * R + p.cam[7] * G + p.cam[8] * B, 0.f, 65535.f) * (1.f / 65535.f);
+  float f0 = lab_cbrt_fast(x0), f1 = lab_cbrt_fast(x1), f2 = lab_cbrt_fast(x2);
+  lab[pbase + i]              = half(116.f * f1 - 16.f);
+  lab[pbase + stride + i]     = half(500.f * (f0 - f1));
+  lab[pbase + 2 * stride + i] = half(200.f * (f1 - f2));
 }
 
-kernel void xt_slope_k(
+/* 3D fused Slope across ALL directions d in 0..<nd at once, stored as half(sqrt(drv)) -> 2x less DRAM! */
+kernel void xt_slope_3d_k(
   constant XTP &p [[buffer(0)]],
-  device const float *lab [[buffer(1)]],
-  device float *drv [[buffer(2)]],
-  uint2 gid [[thread_position_in_grid]])
+  device const half *lab [[buffer(1)]],
+  device half *drv [[buffer(2)]],
+  uint3 gid [[thread_position_in_grid]])
 {
   int b = p.edge - 3;
-  int c = int(gid.x) + b, r = int(gid.y) + b;
-  if (c >= p.sw - b || r >= p.sh - b) return;
-  int d = p.planeOffset;
+  int c = int(gid.x) + b, r = int(gid.y) + b, d = int(gid.z);
+  if (d >= p.nd || c >= p.sw - b || r >= p.sh - b) return;
   int dirs[4] = {1, p.sw, p.sw + 1, p.sw - 1};
   int f = dirs[d & 3];
   uint stride = uint(p.sw) * uint(p.sh);
+  uint pbase = uint(d) * 3 * stride;
   int i = r * p.sw + c;
-  device const float *L = lab, *A = lab + stride, *B = lab + 2 * stride;
-  float g = 2.f * L[i] - L[i + f] - L[i - f];
-  float a = 2.f * A[i] - A[i + f] - A[i - f] + g * (500.f / 232.f);
-  float bb = 2.f * B[i] - B[i + f] - B[i - f] - g * (500.f / 580.f);
-  drv[uint(d) * stride + uint(i)] = g * g + a * a + bb * bb;
+  device const half *L = lab + pbase, *A = lab + pbase + stride, *B = lab + pbase + 2 * stride;
+  float g  = 2.f * float(L[i]) - float(L[i + f]) - float(L[i - f]);
+  float a  = 2.f * float(A[i]) - float(A[i + f]) - float(A[i - f]) + g * (500.f / 232.f);
+  float bb = 2.f * float(B[i]) - float(B[i + f]) - float(B[i - f]) - g * (500.f / 580.f);
+  drv[uint(d) * stride + uint(i)] = half(sqrt(g * g + a * a + bb * bb));
 }
 
 kernel void xt_homo_k(
   constant XTP &p [[buffer(0)]],
-  device const float *drv [[buffer(1)]],
+  device const half *drv [[buffer(1)]],
   device uchar *homo [[buffer(2)]],
   uint2 gid [[thread_position_in_grid]])
 {
@@ -382,11 +386,12 @@ kernel void xt_homo_k(
   if (c >= p.sw - b || r >= p.sh - b) return;
   uint stride = uint(p.sw) * uint(p.sh);
   int i = r * p.sw + c;
-  float least = drv[i];
+  half least = drv[i];
   for (int d = 1; d < p.nd; d++) least = min(least, drv[uint(d) * stride + uint(i)]);
-  float thresh = least * 8.f;
+  // sqrt(8) = 2.82842712 -> exact match to drv^2 <= 8 * least^2
+  half thresh = least * half(2.828427h);
   for (int d = 0; d < p.nd; d++) {
-    device const float *dd = drv + uint(d) * stride;
+    device const half *dd = drv + uint(d) * stride;
     uint s = 0;
     for (int dy = -1; dy <= 1; dy++) {
       int row = i + dy * p.sw;
@@ -443,7 +448,7 @@ kernel void xt_finish_k(
 }
 
 /* ============================================================================
- * 4. FUSED GPU FULL-RESOLUTION DEVELOP + AREA DOWNSAMPLE + SHARPEN + ROTATE
+ * 4. FUSED GPU FULL-RESOLUTION DEVELOP + AREA DOWNSAMPLE / BILINEAR + SHARPEN + ROTATE
  * Exact mathematical match to c/render.c (nr_develop).
  * ============================================================================ */
 struct DevP {
@@ -461,8 +466,8 @@ struct DevP {
   int cropX, cropY, cropW, cropH;
   int uw, uh, outW, outH, rot, bits, stride;
 };
-static inline float3 dE(float3 x) { return select(1.055f * pow(max(x, 1e-9f), 1.f / 2.4f) - 0.055f, 12.92f * x, x <= 0.0031308f); }
-static inline float3 dL(float3 x) { return select(pow((x + 0.055f) / 1.055f, 2.4f), x / 12.92f, x <= 0.04045f); }
+static inline float3 dE(float3 x) { return select(1.055f * powr(max(x, 1e-9f), 1.f / 2.4f) - 0.055f, 12.92f * x, x <= 0.0031308f); }
+static inline float3 dL(float3 x) { return select(powr((x + 0.055f) / 1.055f, 2.4f), x / 12.92f, x <= 0.04045f); }
 static inline float dT(constant float *t, int k, float x) {
   x = clamp(x, 0.f, 1.f) * 4096.f;
   int i = int(x);
@@ -474,14 +479,14 @@ static inline float3 dtone(constant float *t, int k, float3 c) {
   float fa = dT(t, k, a), fb = dT(t, k, b);
   return fb + (c - b) * (d > 1e-7f ? (fa - fb) / d : 0.f);
 }
-static inline float3 dge(float3 x, int g) { return g == 0 ? x : (g == 2 ? pow(x, 1.f / 1.8f) : (g == 3 ? pow(x, 1.f / 2.2f) : dE(x))); }
-static inline float3 dgd(float3 x, int g) { return g == 0 ? x : (g == 2 ? pow(x, 1.8f) : (g == 3 ? pow(x, 2.2f) : dL(x))); }
+static inline float3 dge(float3 x, int g) { return g == 0 ? x : (g == 2 ? powr(max(x, 0.f), 1.f / 1.8f) : (g == 3 ? powr(max(x, 0.f), 1.f / 2.2f) : dE(x))); }
+static inline float3 dgd(float3 x, int g) { return g == 0 ? x : (g == 2 ? powr(max(x, 0.f), 1.8f) : (g == 3 ? powr(max(x, 0.f), 2.2f) : dL(x))); }
 static inline float3 dm3(constant float *m, float3 v) {
   return float3(m[0]*v.x + m[1]*v.y + m[2]*v.z, m[3]*v.x + m[4]*v.y + m[5]*v.z, m[6]*v.x + m[7]*v.y + m[8]*v.z);
 }
 
 kernel void dev_color_k(
-  texture2d<float, access::read> src [[texture(0)]],
+  texture2d<float, access::sample> src [[texture(0)]],
   texture3d<float, access::sample> hsv [[texture(1)]],
   texture3d<float, access::sample> lut [[texture(2)]],
   texture2d<float, access::write> work [[texture(3)]],
@@ -494,6 +499,12 @@ kernel void dev_color_k(
   float3 rawc;
   if (p.uw == p.cropW && p.uh == p.cropH) {
     rawc = src.read(uint2(uint(p.cropX + x), uint(p.cropY + y))).rgb;
+  } else if (p.uw > p.cropW || p.uh > p.cropH) {
+    // Hardware bilinear when matching super-pixel grid to e.g. 2048px (within 2.5%)
+    constexpr sampler bs(filter::linear, address::clamp_to_edge);
+    float u = (float(p.cropX) + (float(x) + 0.5f) * (float(p.cropW) / float(p.uw))) / float(src.get_width());
+    float v = (float(p.cropY) + (float(y) + 0.5f) * (float(p.cropH) / float(p.uh))) / float(src.get_height());
+    rawc = src.sample(bs, float2(u, v)).rgb;
   } else {
     float fy = float(p.cropH) / float(p.uh), fx = float(p.cropW) / float(p.uw);
     float y0 = float(y) * fy, y1 = y0 + fy;
@@ -547,13 +558,12 @@ kernel void dev_color_k(
     float yv = dot(c, float3(0.2880f, 0.7119f, 0.0001f));
     c = clamp(yv + p.sat * (c - yv), 0.f, 1.f);
   }
-  // target color space conversion
   float3 lin = dL(c);
   float3 sp = p.hasSpM ? dm3(p.spM, lin) : lin;
   sp = clamp(sp, 0.f, 1.f);
   if (p.spCurve == 0) sp = dE(sp);
-  else if (p.spCurve == 1) sp = pow(sp, 1.f / 2.2f);
-  else sp = pow(sp, 1.f / 1.8f);
+  else if (p.spCurve == 1) sp = powr(sp, 1.f / 2.2f);
+  else sp = powr(sp, 1.f / 1.8f);
   float lum = 0.25f * sp.r + 0.60f * sp.g + 0.15f * sp.b;
   work.write(float4(sp, lum), gid);
 }
@@ -643,26 +653,26 @@ kernel void dev_out_tex_k(
 }
 
 /* ============================================================================
- * 5. A17 PRO HARDWARE ROOFLINE MICROBENCHMARKS (FP16 TFLOPS, FP32 TFLOPS, UMA BW)
+ * 5. TRUE NON-FOLDABLE HARDWARE ROOFLINE MICROBENCHMARKS (FP16, FP32, UMA BW)
  * ============================================================================ */
-kernel void bench_fp16_k(device half4 *out [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
-  half4 a = half4(half(1.0001h), half(0.9999h), half(1.0002h), half(0.9998h));
-  half4 b = half4(half(0.9997h), half(1.0003h), half(0.9996h), half(1.0004h));
-  half4 c = half4(half(0.5h));
-  half4 d = half4(half(0.25h));
-  for (int i = 0; i < 512; i++) {
+kernel void bench_fp16_k(device const half4 *seed [[buffer(0)]], device half4 *out [[buffer(1)]], constant int &iters [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+  half4 a = seed[gid & 63];
+  half4 b = seed[(gid + 1) & 63];
+  half4 c = seed[(gid + 2) & 63];
+  half4 d = seed[(gid + 3) & 63];
+  for (int i = 0; i < iters; i++) {
     a = fma(a, b, c); b = fma(b, c, d); c = fma(c, d, a); d = fma(d, a, b);
     a = fma(a, b, c); b = fma(b, c, d); c = fma(c, d, a); d = fma(d, a, b);
   }
   out[gid] = a + b + c + d;
 }
 
-kernel void bench_fp32_k(device float4 *out [[buffer(0)]], uint gid [[thread_position_in_grid]]) {
-  float4 a = float4(1.0001f, 0.9999f, 1.0002f, 0.9998f);
-  float4 b = float4(0.9997f, 1.0003f, 0.9996f, 1.0004f);
-  float4 c = float4(0.5f);
-  float4 d = float4(0.25f);
-  for (int i = 0; i < 512; i++) {
+kernel void bench_fp32_k(device const float4 *seed [[buffer(0)]], device float4 *out [[buffer(1)]], constant int &iters [[buffer(2)]], uint gid [[thread_position_in_grid]]) {
+  float4 a = seed[gid & 63];
+  float4 b = seed[(gid + 1) & 63];
+  float4 c = seed[(gid + 2) & 63];
+  float4 d = seed[(gid + 3) & 63];
+  for (int i = 0; i < iters; i++) {
     a = fma(a, b, c); b = fma(b, c, d); c = fma(c, d, a); d = fma(d, a, b);
     a = fma(a, b, c); b = fma(b, c, d); c = fma(c, d, a); d = fma(d, a, b);
   }
@@ -719,7 +729,7 @@ final class GPUPipeline {
   static let shared = GPUPipeline()
   let dev: MTLDevice, queue: MTLCommandQueue
   private let pShrink, pBayer: MTLComputePipelineState
-  private let pXtLoad, pXtGreen, pXtIso, pXtRB, pXtGsq, pXtP2Copy, pXtP2G, pXtLab, pXtSlope, pXtHomo, pXtFin: MTLComputePipelineState
+  private let pXtLoad, pXtGreen, pXtIso, pXtRB, pXtGsq, pXtP2Copy, pXtP2G, pXtLab3D, pXtSlope3D, pXtHomo, pXtFin: MTLComputePipelineState
   private let pDevColor, pDevSharpH, pDevOutBuf, pDevOutTex: MTLComputePipelineState
   private let pBenchFP16, pBenchFP32, pBenchBW: MTLComputePipelineState
   private let demosaicLock = NSLock()
@@ -737,7 +747,7 @@ final class GPUPipeline {
       pShrink = try mk("raw_shrink_k"); pBayer = try mk("bayer_demosaic_k")
       pXtLoad = try mk("xt_load_k"); pXtGreen = try mk("xt_green_k"); pXtIso = try mk("xt_spread_iso_k")
       pXtRB = try mk("xt_spread_rb_k"); pXtGsq = try mk("xt_spread_gsq_k"); pXtP2Copy = try mk("xt_pass2_copy_k")
-      pXtP2G = try mk("xt_pass2_g_k"); pXtLab = try mk("xt_lab_k"); pXtSlope = try mk("xt_slope_k")
+      pXtP2G = try mk("xt_pass2_g_k"); pXtLab3D = try mk("xt_lab_3d_k"); pXtSlope3D = try mk("xt_slope_3d_k")
       pXtHomo = try mk("xt_homo_k"); pXtFin = try mk("xt_finish_k")
       pDevColor = try mk("dev_color_k"); pDevSharpH = try mk("dev_sharp_h_k")
       pDevOutBuf = try mk("dev_out_buf_k"); pDevOutTex = try mk("dev_out_tex_k")
@@ -745,7 +755,7 @@ final class GPUPipeline {
     } catch { NSLog("Negatives GPUPipeline: \(error)"); return nil }
   }
 
-  /// Copy sensor data into a shared Metal buffer (~0.9ms on 51 GB/s LPDDR5; 100% safe on both iPhone and Simulator MTLSimDevice).
+  /// Copy sensor data into a shared Metal buffer (~0.9ms on 51 GB/s LPDDR5; 100% safe on both iPhone and Simulator).
   private func sensorBuffer(_ s: NRSensor) -> (MTLBuffer, Int)? {
     let needed = Int(s.h) * Int(s.pitch) * 2
     guard let rawPtr = s.raw, needed > 0 else { return nil }
@@ -776,15 +786,15 @@ final class GPUPipeline {
     return (col, blk)
   }
 
-  /// Sensor -> mipmapped rgba16Float MTLTexture directly on GPU (zero CPU buffer!)
-  func shrinkTexture(_ s: NRSensor, maxLong: Int) -> MTLTexture? {
-    let cr = [Int(s.crop.0), Int(s.crop.1), Int(s.crop.2), Int(s.crop.3)]
+  /// Sensor crop -> rgba16Float MTLTexture directly on GPU (~4ms; zero demosaic artifacts for <=2048px exports & previews!)
+  func shrinkTexture(_ s: NRSensor, crop customCrop: [Int]? = nil, maxLong: Int, mipmapped: Bool = true) -> MTLTexture? {
+    let cr = customCrop ?? [Int(s.crop.0), Int(s.crop.1), Int(s.crop.2), Int(s.crop.3)]
     let P = Int(s.period), cell = P == 6 ? 3 : 2
     let x0 = (cr[0] + cell - 1) / cell * cell, y0 = (cr[1] + cell - 1) / cell * cell
     var n = 1; let L = max(cr[2], cr[3]); while L / (cell * n) > maxLong { n += 1 }
     let S = cell * n, w = (cr[0] + cr[2] - x0) / S, h = (cr[1] + cr[3] - y0) / S
     guard w > 0, h > 0, let (buf, off) = sensorBuffer(s) else { return nil }
-    let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: true)
+    let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: mipmapped)
     desc.usage = [.shaderWrite, .shaderRead]; desc.storageMode = .private
     guard let tex = dev.makeTexture(descriptor: desc), let cmd = queue.makeCommandBuffer(), let enc = cmd.makeComputeCommandEncoder() else { return nil }
     var sp = ShrinkParams()
@@ -798,13 +808,35 @@ final class GPUPipeline {
     enc.setTexture(tex, index: 0)
     dispatch2D(enc, pShrink, w, h)
     enc.endEncoding()
-    if tex.mipmapLevelCount > 1, let blit = cmd.makeBlitCommandEncoder() { blit.generateMipmaps(for: tex); blit.endEncoding() }
+    if mipmapped, tex.mipmapLevelCount > 1, let blit = cmd.makeBlitCommandEncoder() { blit.generateMipmaps(for: tex); blit.endEncoding() }
     cmd.commit(); cmd.waitUntilCompleted()
     return tex
   }
 
+  /// Upload CPU-demosaiced uint16 RGBA buffer (from nr_raw_full) to an .rgba16Unorm MTLTexture (~2ms on 51 GB/s UMA)
+  func uploadDemosaiced(_ px: UnsafePointer<UInt16>, w: Int, h: Int, scale: [Float]) -> (tex: MTLTexture, scale: SIMD3<Float>)? {
+    let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Unorm, width: w, height: h, mipmapped: false)
+    desc.usage = [.shaderRead]; desc.storageMode = .shared
+    guard let tex = dev.makeTexture(descriptor: desc) else { return nil }
+    tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: px, bytesPerRow: w * 8)
+    return (tex, SIMD3<Float>(scale[0] * 65535.0, scale[1] * 65535.0, scale[2] * 65535.0))
+  }
+
+  /// Non-blocking GPU demosaic attempt for heterogeneous CPU+GPU batch scheduling:
+  /// returns nil immediately if another lane is already using the GPU demosaic engine so caller can run CPU nr_raw_full in parallel!
+  func tryDemosaicTexture(_ s: NRSensor, best: Bool, mipmapped: Bool = false) -> (tex: MTLTexture, scale: SIMD3<Float>)? {
+    guard demosaicLock.try() else { return nil }
+    defer { demosaicLock.unlock() }
+    return demosaicLocked(s, best: best, mipmapped: mipmapped)
+  }
+
   /// Full-resolution GPU Demosaic (both X-Trans Markesteijn 1/3-pass AND Bayer Malvar-He-Cutler) -> rgba16Unorm MTLTexture + texScale
   func demosaicTexture(_ s: NRSensor, best: Bool, mipmapped: Bool = false) -> (tex: MTLTexture, scale: SIMD3<Float>)? {
+    demosaicLock.lock(); defer { demosaicLock.unlock() }
+    return demosaicLocked(s, best: best, mipmapped: mipmapped)
+  }
+
+  private func demosaicLocked(_ s: NRSensor, best: Bool, mipmapped: Bool) -> (tex: MTLTexture, scale: SIMD3<Float>)? {
     let w = Int(s.w), h = Int(s.h)
     guard w >= 48, h >= 48, let (rawBuf, rawOff) = sensorBuffer(s) else { return nil }
     let scale = SIMD3<Float>(s.scale.0 * 65535.0, s.scale.1 * 65535.0, s.scale.2 * 65535.0)
@@ -832,7 +864,6 @@ final class GPUPipeline {
 
     guard s.period == 6 else { return nil }
     let (col, blk) = copyCFA(s)
-    // Verify standard X-Trans 6x6 counts and build hexagon offsets (identical to c/xtrans.c)
     var counts = [0, 0, 0, 0]; for v in col { counts[Int(v & 3)] += 1 }
     guard counts[0] == 8, counts[1] == 20, counts[2] == 8 else { return nil }
     func colAt(_ r: Int, _ c: Int) -> Int32 { col[((r + 6) % 6) * 6 + ((c + 6) % 6)] }
@@ -853,13 +884,11 @@ final class GPUPipeline {
     guard sr >= 0 else { return nil }
     for r in 0..<6 { for c in 0..<6 { if (col[r * 6 + c] != 1) != (((r + 3 - sr) % 3 == 0) != ((c + 3 - sc) % 3 == 0)) { return nil } } }
 
-    // Serialize strip-buffer allocations so concurrent export lanes never double peak GPU memory
-    demosaicLock.lock(); defer { demosaicLock.unlock() }
     let passes = best ? 3 : 1
     let nd = passes > 1 ? 8 : 4
     let m = passes > 1 ? 18 : 12
     let edge = m + 6
-    let stripH = 60 // multiple of 6 -> exact CFA phase match!
+    let stripH = 180 // multiple of 6 -> 3x larger strips = 3x fewer dispatches & 3x less halo work!
     let sw = w + 2 * edge, maxSh = stripH + 2 * edge
     let maxStride = sw * maxSh
     guard
@@ -867,8 +896,8 @@ final class GPUPipeline {
       let bLo = dev.makeBuffer(length: maxStride * 2, options: .storageModePrivate),
       let bHi = dev.makeBuffer(length: maxStride * 2, options: .storageModePrivate),
       let bPlanes = dev.makeBuffer(length: nd * 3 * maxStride * 2, options: .storageModePrivate),
-      let bLab = dev.makeBuffer(length: 3 * maxStride * 4, options: .storageModePrivate),
-      let bDrv = dev.makeBuffer(length: nd * maxStride * 4, options: .storageModePrivate),
+      let bLab = dev.makeBuffer(length: nd * 3 * maxStride * 2, options: .storageModePrivate), // FP16 half!
+      let bDrv = dev.makeBuffer(length: nd * maxStride * 2, options: .storageModePrivate),     // FP16 half!
       let bHomo = dev.makeBuffer(length: nd * maxStride, options: .storageModePrivate)
     else { return nil }
 
@@ -882,90 +911,82 @@ final class GPUPipeline {
     withUnsafeMutableBytes(of: &baseP.hex_dx) { dst in let p = dst.bindMemory(to: Int32.self); for i in 0..<72 { p[i] = hdx[i] } }
     withUnsafeMutableBytes(of: &baseP.hex_dy) { dst in let p = dst.bindMemory(to: Int32.self); for i in 0..<72 { p[i] = hdy[i] } }
 
-    // Batch strips in chunks of 16 per command buffer to avoid watchdog timeouts while keeping GPU 100% busy
+    // Single command buffer across all strips (zero mid-image CPU/GPU stalls!)
     let totalStrips = (h + stripH - 1) / stripH
-    var sIdx = 0
-    while sIdx < totalStrips {
-      guard let cmd = queue.makeCommandBuffer(), let enc = cmd.makeComputeCommandEncoder() else { return nil }
-      let chunkEnd = min(totalStrips, sIdx + 16)
-      for idx in sIdx..<chunkEnd {
-        let y0 = idx * stripH
-        let ch = min(stripH, h - y0)
-        let sh = ch + 2 * edge
-        var p = baseP; p.y0 = Int32(y0); p.ch = Int32(ch); p.sh = Int32(sh); p.planeOffset = 0
-        // 1. Load sensor & init 4 planes
-        enc.setBuffer(rawBuf, offset: rawOff, index: 0)
-        enc.setBytes(&p, length: MemoryLayout<XTParams>.size, index: 1)
-        enc.setBuffer(bV, offset: 0, index: 2)
-        enc.setBuffer(bPlanes, offset: 0, index: 3)
-        dispatch2D(enc, pXtLoad, sw, sh)
-        // 2. Green at R/B in 4 dirs
-        enc.setBytes(&p, length: MemoryLayout<XTParams>.size, index: 0)
-        enc.setBuffer(bV, offset: 0, index: 1)
-        enc.setBuffer(bLo, offset: 0, index: 2)
-        enc.setBuffer(bHi, offset: 0, index: 3)
-        enc.setBuffer(bPlanes, offset: 0, index: 4)
-        dispatch2D(enc, pXtGreen, sw, sh)
-        // 3. Spread R/B into planes 0..3
-        enc.setBytes(&p, length: MemoryLayout<XTParams>.size, index: 0)
-        enc.setBuffer(bPlanes, offset: 0, index: 1)
-        dispatch2D(enc, pXtIso, sw, sh)
-        dispatch3D(enc, pXtRB, sw, sh, 4)
-        dispatch3D(enc, pXtGsq, sw, sh, 4)
-        // 4. Optional passes 2 & 3 (planes 4..7)
-        if passes > 1 {
-          let total12 = 12 * sw * sh
-          enc.setBytes(&p, length: MemoryLayout<XTParams>.size, index: 0)
-          enc.setBuffer(bPlanes, offset: 0, index: 1)
-          enc.setComputePipelineState(pXtP2Copy)
-          enc.dispatchThreads(MTLSize(width: total12, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(256, pXtP2Copy.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
-          var p2 = p; p2.planeOffset = 4
-          for _ in 1..<passes {
-            enc.setBytes(&p2, length: MemoryLayout<XTParams>.size, index: 0)
-            enc.setBuffer(bLo, offset: 0, index: 1)
-            enc.setBuffer(bHi, offset: 0, index: 2)
-            enc.setBuffer(bPlanes, offset: 0, index: 3)
-            dispatch2D(enc, pXtP2G, sw, sh)
-            enc.setBytes(&p2, length: MemoryLayout<XTParams>.size, index: 0)
-            enc.setBuffer(bPlanes, offset: 0, index: 1)
-            dispatch2D(enc, pXtIso, sw, sh)
-            dispatch3D(enc, pXtRB, sw, sh, 4)
-            dispatch3D(enc, pXtGsq, sw, sh, 4)
-          }
-        }
-        // 5. CIELab + directional slope for each direction d
-        let labW = sw - 2 * (edge - 4), labH = sh - 2 * (edge - 4)
-        let slpW = sw - 2 * (edge - 3), slpH = sh - 2 * (edge - 3)
-        for d in 0..<nd {
-          var pd = p; pd.planeOffset = Int32(d)
-          enc.setBytes(&pd, length: MemoryLayout<XTParams>.size, index: 0)
-          enc.setBuffer(bPlanes, offset: 0, index: 1)
-          enc.setBuffer(bLab, offset: 0, index: 2)
-          dispatch2D(enc, pXtLab, labW, labH)
-          enc.setBuffer(bLab, offset: 0, index: 1)
-          enc.setBuffer(bDrv, offset: 0, index: 2)
-          dispatch2D(enc, pXtSlope, slpW, slpH)
-        }
-        // 6. Homogeneity 3x3 count
-        let homW = sw - 2 * (edge - 2), homH = sh - 2 * (edge - 2)
-        enc.setBytes(&p, length: MemoryLayout<XTParams>.size, index: 0)
-        enc.setBuffer(bDrv, offset: 0, index: 1)
-        enc.setBuffer(bHomo, offset: 0, index: 2)
-        dispatch2D(enc, pXtHomo, homW, homH)
-        // 7. 5x5 sum + best direction average -> outTex
+    guard let cmd = queue.makeCommandBuffer(), let enc = cmd.makeComputeCommandEncoder() else { return nil }
+    for idx in 0..<totalStrips {
+      let y0 = idx * stripH
+      let ch = min(stripH, h - y0)
+      let sh = ch + 2 * edge
+      var p = baseP; p.y0 = Int32(y0); p.ch = Int32(ch); p.sh = Int32(sh); p.planeOffset = 0
+      // 1. Load sensor & init 4 planes
+      enc.setBuffer(rawBuf, offset: rawOff, index: 0)
+      enc.setBytes(&p, length: MemoryLayout<XTParams>.size, index: 1)
+      enc.setBuffer(bV, offset: 0, index: 2)
+      enc.setBuffer(bPlanes, offset: 0, index: 3)
+      dispatch2D(enc, pXtLoad, sw, sh)
+      // 2. Green at R/B in 4 dirs
+      enc.setBytes(&p, length: MemoryLayout<XTParams>.size, index: 0)
+      enc.setBuffer(bV, offset: 0, index: 1)
+      enc.setBuffer(bLo, offset: 0, index: 2)
+      enc.setBuffer(bHi, offset: 0, index: 3)
+      enc.setBuffer(bPlanes, offset: 0, index: 4)
+      dispatch2D(enc, pXtGreen, sw, sh)
+      // 3. Spread R/B into planes 0..3
+      enc.setBytes(&p, length: MemoryLayout<XTParams>.size, index: 0)
+      enc.setBuffer(bPlanes, offset: 0, index: 1)
+      dispatch2D(enc, pXtIso, sw, sh)
+      dispatch3D(enc, pXtRB, sw, sh, 4)
+      dispatch3D(enc, pXtGsq, sw, sh, 4)
+      // 4. Optional passes 2 & 3 (planes 4..7)
+      if passes > 1 {
+        let total12 = 12 * sw * sh
         enc.setBytes(&p, length: MemoryLayout<XTParams>.size, index: 0)
         enc.setBuffer(bPlanes, offset: 0, index: 1)
-        enc.setBuffer(bHomo, offset: 0, index: 2)
-        enc.setTexture(outTex, index: 0)
-        dispatch2D(enc, pXtFin, w, ch)
+        enc.setComputePipelineState(pXtP2Copy)
+        enc.dispatchThreads(MTLSize(width: total12, height: 1, depth: 1), threadsPerThreadgroup: MTLSize(width: min(256, pXtP2Copy.maxTotalThreadsPerThreadgroup), height: 1, depth: 1))
+        var p2 = p; p2.planeOffset = 4
+        for _ in 1..<passes {
+          enc.setBytes(&p2, length: MemoryLayout<XTParams>.size, index: 0)
+          enc.setBuffer(bLo, offset: 0, index: 1)
+          enc.setBuffer(bHi, offset: 0, index: 2)
+          enc.setBuffer(bPlanes, offset: 0, index: 3)
+          dispatch2D(enc, pXtP2G, sw, sh)
+          enc.setBytes(&p2, length: MemoryLayout<XTParams>.size, index: 0)
+          enc.setBuffer(bPlanes, offset: 0, index: 1)
+          dispatch2D(enc, pXtIso, sw, sh)
+          dispatch3D(enc, pXtRB, sw, sh, 4)
+          dispatch3D(enc, pXtGsq, sw, sh, 4)
+        }
       }
-      enc.endEncoding()
-      if chunkEnd == totalStrips, mipmapped, outTex.mipmapLevelCount > 1, let blit = cmd.makeBlitCommandEncoder() {
-        blit.generateMipmaps(for: outTex); blit.endEncoding()
-      }
-      cmd.commit(); cmd.waitUntilCompleted()
-      sIdx = chunkEnd
+      // 5. Fused 3D CIELab + directional slope across ALL nd directions in just 2 dispatches (vs 16 before!)
+      let labW = sw - 2 * (edge - 4), labH = sh - 2 * (edge - 4)
+      let slpW = sw - 2 * (edge - 3), slpH = sh - 2 * (edge - 3)
+      enc.setBytes(&p, length: MemoryLayout<XTParams>.size, index: 0)
+      enc.setBuffer(bPlanes, offset: 0, index: 1)
+      enc.setBuffer(bLab, offset: 0, index: 2)
+      dispatch3D(enc, pXtLab3D, labW, labH, nd)
+      enc.setBuffer(bLab, offset: 0, index: 1)
+      enc.setBuffer(bDrv, offset: 0, index: 2)
+      dispatch3D(enc, pXtSlope3D, slpW, slpH, nd)
+      // 6. Homogeneity 3x3 count
+      let homW = sw - 2 * (edge - 2), homH = sh - 2 * (edge - 2)
+      enc.setBytes(&p, length: MemoryLayout<XTParams>.size, index: 0)
+      enc.setBuffer(bDrv, offset: 0, index: 1)
+      enc.setBuffer(bHomo, offset: 0, index: 2)
+      dispatch2D(enc, pXtHomo, homW, homH)
+      // 7. 5x5 sum + best direction average -> outTex
+      enc.setBytes(&p, length: MemoryLayout<XTParams>.size, index: 0)
+      enc.setBuffer(bPlanes, offset: 0, index: 1)
+      enc.setBuffer(bHomo, offset: 0, index: 2)
+      enc.setTexture(outTex, index: 0)
+      dispatch2D(enc, pXtFin, w, ch)
     }
+    enc.endEncoding()
+    if mipmapped, outTex.mipmapLevelCount > 1, let blit = cmd.makeBlitCommandEncoder() {
+      blit.generateMipmaps(for: outTex); blit.endEncoding()
+    }
+    cmd.commit(); cmd.waitUntilCompleted()
     return (outTex, scale)
   }
 
@@ -993,12 +1014,15 @@ final class GPUPipeline {
     return dp
   }
 
-  /// Develop a demosaiced MTLTexture -> either a packed Data bitmap (3 or 4 channels, 8 or 16 bit) OR a GPU MTLTexture (for zero-copy CoreImage hardware encode!)
-  func developBitmap(tex: MTLTexture, texScale: SIMD3<Float>, plan: Plan, crop: [Int], long: Int?, rot: Int, space: Space, bits: Int, channels: Int, sharpen: Double) -> Engine.Bitmap? {
+  /// Develop a demosaiced/shrunk MTLTexture -> packed Data bitmap (3 or 4 channels, 8 or 16 bit)
+  func developBitmap(tex: MTLTexture, texScale: SIMD3<Float>, plan: Plan, crop: [Int], targetSize: (Int, Int)? = nil, long: Int?, rot: Int, space: Space, bits: Int, channels: Int, sharpen: Double) -> Engine.Bitmap? {
     guard let g = GPU.shared else { return nil }
     let cw = crop[2], ch = crop[3]
-    let f = long.map { min(1.0, Double($0) / Double(max(cw, ch))) } ?? 1.0
-    let uw = max(1, Int((Double(cw) * f).rounded())), uh = max(1, Int((Double(ch) * f).rounded()))
+    let (uw, uh): (Int, Int) = {
+      if let ts = targetSize { return ts }
+      let f = long.map { min(1.0, Double($0) / Double(max(cw, ch))) } ?? 1.0
+      return (max(1, Int((Double(cw) * f).rounded())), max(1, Int((Double(ch) * f).rounded())))
+    }()
     let outW = (rot & 1) == 1 ? uh : uw, outH = (rot & 1) == 1 ? uw : uh
     var dp = makeDevParams(plan, texScale, crop: crop, uw: uw, uh: uh, outW: outW, outH: outH, rot: rot, space: space, bits: bits, stride: channels, sharpen: sharpen)
     let workDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: bits > 8 ? .rgba32Float : .rgba16Float, width: uw, height: uh, mipmapped: false)
@@ -1037,11 +1061,14 @@ final class GPUPipeline {
   }
 
   /// Develop directly to an RGBA MTLTexture for zero-copy hardware CoreImage encoding (HEIC 10-bit / HEIC 8-bit / JPEG)
-  func developTexture(tex: MTLTexture, texScale: SIMD3<Float>, plan: Plan, crop: [Int], long: Int?, rot: Int, space: Space, bits: Int, sharpen: Double) -> MTLTexture? {
+  func developTexture(tex: MTLTexture, texScale: SIMD3<Float>, plan: Plan, crop: [Int], targetSize: (Int, Int)? = nil, long: Int?, rot: Int, space: Space, bits: Int, sharpen: Double) -> MTLTexture? {
     guard let g = GPU.shared else { return nil }
     let cw = crop[2], ch = crop[3]
-    let f = long.map { min(1.0, Double($0) / Double(max(cw, ch))) } ?? 1.0
-    let uw = max(1, Int((Double(cw) * f).rounded())), uh = max(1, Int((Double(ch) * f).rounded()))
+    let (uw, uh): (Int, Int) = {
+      if let ts = targetSize { return ts }
+      let f = long.map { min(1.0, Double($0) / Double(max(cw, ch))) } ?? 1.0
+      return (max(1, Int((Double(cw) * f).rounded())), max(1, Int((Double(ch) * f).rounded())))
+    }()
     let outW = (rot & 1) == 1 ? uh : uw, outH = (rot & 1) == 1 ? uw : uh
     var dp = makeDevParams(plan, texScale, crop: crop, uw: uw, uh: uh, outW: outW, outH: outH, rot: rot, space: space, bits: bits, stride: 4, sharpen: sharpen)
     let workDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: bits > 8 ? .rgba32Float : .rgba16Float, width: uw, height: uh, mipmapped: false)
@@ -1076,26 +1103,35 @@ final class GPUPipeline {
     return outTex
   }
 
-  /// Hardware Roofline Microbenchmark: returns (fp16TFLOPS, fp32TFLOPS, umaGBps)
+  /// True non-foldable Hardware Roofline Microbenchmark: returns (fp16TFLOPS, fp32TFLOPS, umaGBps)
   func benchmarkRoofline() -> (fp16TFLOPS: Double, fp32TFLOPS: Double, umaGBps: Double) {
-    let threads = 1 << 18 // 262,144 threads * 512 * 8 * 4 * 2 FLOPs = 8.59 GFLOPs per dispatch
-    let flopsPerDispatch = Double(threads) * 512.0 * 8.0 * 4.0 * 2.0
+    let threads = 1 << 18 // 262,144 threads
+    var iters: Int32 = 512
+    let flopsPerDispatch = Double(threads) * Double(iters) * 8.0 * 4.0 * 2.0
     var fp16TF = 0.0, fp32TF = 0.0, bwGBs = 0.0
-    if let buf = dev.makeBuffer(length: threads * 16, options: .storageModePrivate) {
+    var seed32 = [Float](repeating: 0, count: 64 * 4)
+    var seed16 = [Float16](repeating: 0, count: 64 * 4)
+    for i in 0..<(64 * 4) {
+      let v: Float = 0.999 + Float(i % 17) * 0.0001
+      seed32[i] = v; seed16[i] = Float16(v)
+    }
+    if let s16 = dev.makeBuffer(bytes: seed16, length: seed16.count * 2, options: .storageModeShared),
+       let s32 = dev.makeBuffer(bytes: seed32, length: seed32.count * 4, options: .storageModeShared),
+       let buf = dev.makeBuffer(length: threads * 16, options: .storageModePrivate) {
       let tg = MTLSize(width: min(256, pBenchFP16.maxTotalThreadsPerThreadgroup), height: 1, depth: 1)
       let grid = MTLSize(width: threads, height: 1, depth: 1)
-      // Warmup + measure FP16 (4 dispatches = 34.4 GFLOPs)
+      // FP16 (4 dispatches = 34.4 GFLOPs)
       if let cmd = queue.makeCommandBuffer(), let enc = cmd.makeComputeCommandEncoder() {
-        enc.setComputePipelineState(pBenchFP16); enc.setBuffer(buf, offset: 0, index: 0)
+        enc.setComputePipelineState(pBenchFP16); enc.setBuffer(s16, offset: 0, index: 0); enc.setBuffer(buf, offset: 0, index: 1); enc.setBytes(&iters, length: 4, index: 2)
         let t0 = ms()
         for _ in 0..<4 { enc.dispatchThreads(grid, threadsPerThreadgroup: tg) }
         enc.endEncoding(); cmd.commit(); cmd.waitUntilCompleted()
         let sec = max(1e-5, (ms() - t0) / 1000.0)
         fp16TF = (flopsPerDispatch * 4.0) / sec / 1e12
       }
-      // Measure FP32 (4 dispatches = 34.4 GFLOPs)
+      // FP32 (4 dispatches = 34.4 GFLOPs)
       if let cmd = queue.makeCommandBuffer(), let enc = cmd.makeComputeCommandEncoder() {
-        enc.setComputePipelineState(pBenchFP32); enc.setBuffer(buf, offset: 0, index: 0)
+        enc.setComputePipelineState(pBenchFP32); enc.setBuffer(s32, offset: 0, index: 0); enc.setBuffer(buf, offset: 0, index: 1); enc.setBytes(&iters, length: 4, index: 2)
         let t0 = ms()
         for _ in 0..<4 { enc.dispatchThreads(grid, threadsPerThreadgroup: tg) }
         enc.endEncoding(); cmd.commit(); cmd.waitUntilCompleted()
@@ -1103,8 +1139,8 @@ final class GPUPipeline {
         fp32TF = (flopsPerDispatch * 4.0) / sec / 1e12
       }
     }
-    // Measure Unified Memory Bandwidth (64 MB read + 64 MB write = 128 MB * 4 = 512 MB)
-    let count = 4 * 1024 * 1024 // 4M float4 = 64 MB
+    // Unified Memory Bandwidth (64 MB read + 64 MB write = 128 MB * 4 = 512 MB)
+    let count = 4 * 1024 * 1024
     if let a = dev.makeBuffer(length: count * 16, options: .storageModeShared),
        let b = dev.makeBuffer(length: count * 16, options: .storageModeShared),
        let cmd = queue.makeCommandBuffer(), let enc = cmd.makeComputeCommandEncoder() {

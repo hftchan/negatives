@@ -41,7 +41,14 @@ import SwiftUI
     ("The app starts with the plug-in", { [self] in let t = ms(); await until(90) { m.phase == .ready || m.phase == .address || { if case .failed = m.phase { return true } else { return false } }() }; return (m.phase == .ready, ["phase": .str("\(m.phase)"), "ms": J(Int(ms() - t)), "ios": .str(UIDevice.current.systemVersion), "cores": J(ProcessInfo.processInfo.activeProcessorCount), "GB": round1(Double(ProcessInfo.processInfo.physicalMemory) / 1e9), "memoryLimitMB": J(Int(os_proc_available_memory() >> 20)), "gpu": .str(GPU.shared?.dev.name ?? "none")]) }),
     ("Nothing is imported at the start", { [self] in await pause(1); if m.rolls.isEmpty { await shot("1-empty") }; return (Pickers.shared.top?.presentedViewController == nil && m.path.isEmpty, ["rolls": J(m.rolls.count)]) }),
     ("Sample photos arrive", { [self] in let r = try fresh(0), d = Model.dir("d/raw/selftest"); try FileManager.default.createDirectory(atPath: d, withIntermediateDirectories: true); r.coming += 1; let t = ms(); for k in 1...2 { try await fetch("sample-negative-\(k).raf", d + "/DSCF0\(k)1.raf") }; let size = ((try? FileManager.default.attributesOfItem(atPath: d + "/DSCF011.raf"))?[.size] as? NSNumber)?.intValue ?? 0; r.coming -= 1; let ok = await until(5) { true }; return (ok && size > 1 << 20, ["ms": J(Int(ms() - t)), "MBeach": J(size >> 20)]) }),
-    ("Photos are read", { [self] in guard let r = roll else { throw Fail("no roll") }; let t = ms(); m.arrived(r, last: true); await until(90) { r.coming == 0 && !r.photos.isEmpty && r.photos.allSatisfy { $0.shot != nil || $0.failed != nil } }; let e = ms() - t; await until(5) { r.photos.allSatisfy { $0.thumb != nil } }; let bad = r.photos.compactMap(\.failed); return (r.photos.count == 2 && bad.isEmpty, ["msTwo": J(Int(e)), "failed": .str(bad.joined(separator: ", ")), "camera": .str(r.photos.first?.shot?.info.model ?? "")]) }),
+    ("Photos are read", { [self] in
+      var r = roll
+      if r == nil { r = try fresh(0) }
+      guard let r else { throw Fail("no roll") }
+      let d = Model.dir("d/raw/selftest"); try FileManager.default.createDirectory(atPath: d, withIntermediateDirectories: true)
+      // If Step 3 was interrupted by iOS, make sure both sample photos exist completely before reading
+      for k in 1...2 { let f = d + "/DSCF0\(k)1.raf"; let sz = ((try? FileManager.default.attributesOfItem(atPath: f))?[.size] as? NSNumber)?.intValue ?? 0; if sz < 1 << 20 { try await fetch("sample-negative-\(k).raf", f) } }
+      let t = ms(); m.arrived(r, last: true); await until(90) { r.coming == 0 && !r.photos.isEmpty && r.photos.allSatisfy { $0.shot != nil || $0.failed != nil } }; let e = ms() - t; await until(5) { r.photos.allSatisfy { $0.thumb != nil } }; let bad = r.photos.compactMap(\.failed); return (r.photos.count == 2 && bad.isEmpty, ["msTwo": J(Int(e)), "failed": .str(bad.joined(separator: ", ")), "camera": .str(r.photos.first?.shot?.info.model ?? "")]) }),
     ("Graphics chip and processor draw the same", { [self] in let p = try need(); guard let g = GPU.shared, let q = m.plan(p), let i = p.eid else { throw Fail("no Metal") }; let pic = try await m.engine.small(i), t = ms(), a = g.read(pic, q, pic.w, pic.h), tg = ms() - t, t2 = ms(), b = render(pic, q, [0, 0, 1, 1], size: nil, space: .sRGB, stride: 4), d = diff(a, [UInt8](b.a)); return (!a.isEmpty && d.0 < 1 && d.1 < 40, ["mean": .num((d.0 * 1000).rounded() / 1000), "max": J(d.1), "gpuMs": round1(tg), "cpuMs": round1(ms() - t2), "size": .str("\(pic.w)x\(pic.h)")]) }),
     ("The photo opens and is sharp", { [self] in let p = try need(), t = ms(); m.path = [.roll(p.roll)]; await pause(0.8); m.edit(p); await until(20) { (GPU.shared?.size(p.id) ?? 0) > 0 }; let first = ms() - t - 800; await until(30) { (GPU.shared?.size(p.id) ?? 0) >= 1900 }; let n = GPU.shared?.size(p.id) ?? 0; return (n >= 1900, ["firstMs": J(Int(first)), "sharpMs": J(Int(ms() - t - 800)), "pixels": J(n)]) }),
     ("Zoom and movement are smooth (120Hz)", { [self] in let p = try need(), v = Viewport.shared; GPU.shared?.resetFrameStats(); let f0 = GPU.shared?.frames ?? 0, t = ms(); var ticks = 0; await withCheckedContinuation { (k: CheckedContinuation<Void, Never>) in let l = Link { ticks += 1; let e = (ms() - t) / 2000; v.zoom(p, CGPoint(x: v.size.width * (0.5 + 0.3 * sin(e * 9)), y: v.size.height / 2), (1 + sin(e * 12)) * 2 / v.z + 0.01); NotificationCenter.default.post(name: .redraw, object: nil); if e < 1 { return true }; k.resume(); return false }; l.start() }; let dt = ms() - t, fps = Double((GPU.shared?.frames ?? 0) - f0) / dt * 1000; let iv = (GPU.shared?.frameIntervals ?? []).sorted(); let p50 = iv.isEmpty ? 0 : iv[iv.count / 2], p95 = iv.isEmpty ? 0 : iv[Int(Double(iv.count - 1) * 0.95)], p99 = iv.isEmpty ? 0 : iv[Int(Double(iv.count - 1) * 0.99)], dropped = iv.filter { $0 > 10.5 }.count; v.reset(); return (fps > (sim ? 5 : 90), ["fps": round1(fps), "screenTicks": J(ticks), "p50Ms": round1(p50), "p95Ms": round1(p95), "p99Ms": round1(p99), "dropped": J(dropped)]) }),
@@ -66,18 +73,7 @@ import SwiftUI
     ("Lab 1: A17 Pro GPU Roofline & UMA Bandwidth", { [self] in
       guard let gp = GPUPipeline.shared else { return (nil, ["note": "no Metal"]) }
       let roof = await Task.detached { gp.benchmarkRoofline() }.value
-      let cpuBW = await Task.detached { () -> Double in
-        let sz = 32 << 20
-        guard let a = malloc(sz), let b = malloc(sz) else { return 0 }
-        defer { free(a); free(b) }
-        memset(a, 1, sz); memset(b, 0, sz)
-        let ap = a.assumingMemoryBound(to: UInt8.self), bp = b.assumingMemoryBound(to: UInt8.self)
-        var sink: UInt8 = 0
-        let t0 = ms()
-        for k in 0..<8 { ap[k * 4096] = UInt8(k & 255); memcpy(b, a, sz); sink ^= bp[sz - 1 - k * 4096] }
-        let sec = max(1e-5, (ms() - t0) / 1000.0)
-        return sink == 255 && sec < 0 ? 0 : Double(sz * 2 * 8) / sec / 1e9
-      }.value
+      let cpuBW = await Task.detached { nr_bench_memcpy(32 << 20, 8) }.value
       return (roof.umaGBps > 0, ["fp16TFLOPS": round2(roof.fp16TFLOPS), "fp32TFLOPS": round2(roof.fp32TFLOPS), "gpuGBps": round1(roof.umaGBps), "cpuGBps": round1(cpuBW)])
     }),
     ("Lab 2: CPU Core Scaling (P-cores vs E-cores)", { [self] in
@@ -176,7 +172,15 @@ import SwiftUI
         let per = Int((ms() - t0) / Double(max(1, l.count)))
         info["lanes\(lanes)"] = .str("\(per)ms/photo (\(j.failed.count) err)")
       }
-      return (true, info)
+      // Also test full-size 24MP heterogeneous GPU+CPU dual-engine batch (2 lanes vs 1 lane)
+      let fN = sim ? 2 : 4
+      let fl = Array(r.photos.filter { $0.shot != nil }.prefix(fN))
+      var fx = ExportOptions(); fx.format = .jpeg; fx.long = 0
+      let j1 = ExportJob(fl, fx, .files), tf1 = ms(); await m.produce(j1, lanes: 1); let p1 = Int((ms() - tf1) / Double(max(1, fl.count)))
+      let j2 = ExportJob(fl, fx, .files), tf2 = ms(); await m.produce(j2, lanes: 2); let p2 = Int((ms() - tf2) / Double(max(1, fl.count)))
+      info["full24MP_1lane"] = .str("\(p1)ms/photo")
+      info["full24MP_hetero2lane"] = .str("\(p2)ms/photo (\(String(format: "%.2f", Double(p1) / max(1.0, Double(p2))))x)")
+      return (j1.failed.isEmpty && j2.failed.isEmpty, info)
     }),
     ("Lab 5: 100% Local Offline Mode & Universal DCP Pack", { [self] in
       let eng = m.engine!

@@ -37,6 +37,24 @@ void nr_parallel_n(int n, int max_workers, void (*f)(void *ctx, int i, int worke
 }
 void nr_parallel(int n, void (*f)(void *ctx, int i, int worker), void *ctx) { nr_parallel_n(n, nr_cores, f, ctx); }
 
+#include <time.h>
+double nr_bench_memcpy(size_t bytes, int iters) {
+  uint8_t *a = malloc(bytes), *b = malloc(bytes);
+  if (!a || !b) { free(a); free(b); return 0.0; }
+  memset(a, 0x5A, bytes); memset(b, 0, bytes);
+  struct timespec t0, t1;
+  clock_gettime(CLOCK_MONOTONIC, &t0);
+  for (int i = 0; i < iters; i++) {
+    a[i & 4095] = (uint8_t)i;
+    memcpy(b, a, bytes);
+    __asm__ volatile("" : : "r"(a), "r"(b) : "memory");
+  }
+  clock_gettime(CLOCK_MONOTONIC, &t1);
+  double sec = (t1.tv_sec - t0.tv_sec) + (t1.tv_nsec - t0.tv_nsec) * 1e-9;
+  free(a); free(b);
+  return sec > 1e-6 ? ((double)bytes * 2.0 * iters) / sec / 1e9 : 0.0;
+}
+
 #define TN 4096
 static float HALF[65536], ENC[NR_T], DEC[NR_T], G22[NR_T], G18[NR_T], D22[NR_T], D18[NR_T]; static pthread_once_t once = PTHREAD_ONCE_INIT;
 static double enc(double x) { return x <= .0031308 ? 12.92 * x : 1.055 * pow(x, 1 / 2.4) - .055; }

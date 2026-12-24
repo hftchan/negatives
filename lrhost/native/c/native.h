@@ -9,6 +9,7 @@ extern "C" {
 extern int nr_cores;                                        // how many threads one job may use
 void nr_parallel(int n, void (*f)(void *ctx, int i, int worker), void *ctx);
 void nr_parallel_n(int n, int max_workers, void (*f)(void *ctx, int i, int worker), void *ctx);
+double nr_bench_memcpy(size_t bytes, int iters);            // true non-elided CPU memory bandwidth (GB/s)
 /* ---- raw files: any number may be open at once ---- */
 typedef struct NRRaw NRRaw;
 typedef struct {
