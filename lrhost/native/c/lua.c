@@ -16,5 +16,5 @@ int nr_rename(const char *a, const char *b) { char r[2200], s[2200]; return nr_r
 int nr_system(const char *c) { (void)c; return -1; }
 static int l_js(lua_State *S) { char *r = host(luaL_checkstring(S, 1), luaL_optstring(S, 2, NULL), luaL_optstring(S, 3, NULL)); if (!r) lua_pushnil(S); else { lua_pushstring(S, r); free(r); } return 1; }
 void nr_lua_open(NRHost h) { host = h; L = luaL_newstate(); luaL_openlibs(L); lua_register(L, "js", l_js); }
-const char *nr_lua_eval(const char *src) { int bad = luaL_loadstring(L, src) || lua_pcall(L, 0, 1, 0); size_t n; const char *s = lua_tolstring(L, -1, &n); if (!s) { s = ""; n = 0; } free(out); out = malloc(n + 2); out[0] = bad ? '-' : '+'; memcpy(out + 1, s, n); out[n + 1] = 0; lua_settop(L, 0); return out; }
+const char *nr_lua_eval(const char *src) { if (!L) return "-lua not open"; int bad = luaL_loadstring(L, src) || lua_pcall(L, 0, 1, 0); size_t n; const char *s = lua_tolstring(L, -1, &n); if (!s) { s = ""; n = 0; } free(out); out = malloc(n + 2); out[0] = bad ? '-' : '+'; memcpy(out + 1, s, n); out[n + 1] = 0; lua_settop(L, 0); return out; }
 void nr_lua_close(void) { if (L) lua_close(L); L = 0; }

@@ -22,12 +22,12 @@ final class Engine { static let BIG: Int32 = 2200, SMALL: Int32 = 1100, THUMB: I
   private let dcps = Locked([String: Profile]()), asks = Locked([Int: (Bool) -> Void]())
   private let rawLRU = Locked([CachedRaw]())
   private let dcpPack = Locked<(loaded: Bool, blobs: SharedDCPBlobs?, cams: [String: [J]])>((false, nil, [:]))
-  private(set) var log = Locked([String]()); private var steps = 0, busyMs = 0.0
+  private(set) var log = Locked([String]()); private var steps = 0, busyMs = 0.0, luaOpen = false
   /// data: the app's own folder; nr_net_start has been called for it
   init(data: String, cores: Int, event: @escaping (Event) -> Void) { self.data = data; root = data + "/root"; self.event = event; nr_cores = Int32(cores); raw = Workers("raw", min(max(cores, 2), 6)); magick = Magick(min(max(cores, 3), 6), tmp: data + "/tmp") }
   func note(_ s: String) { log.use { $0.append(s); if $0.count > 400 { $0.removeFirst(100) } } }
   private func emit(_ e: Event) { DispatchQueue.main.async { self.event(e) } }
-  private func on<T>(_ f: @escaping () throws -> T) async throws -> T { try await lua.run { defer { self.lua.after(0, "step") { self.step() } }; return try f() } }
+  private func on<T>(_ f: @escaping () throws -> T) async throws -> T { try await lua.run { defer { if self.luaOpen { self.lua.after(0, "step") { self.step() } } }; return try f() } }
   private func real(_ p: String) -> String? { var b = [CChar](repeating: 0, count: 2200); return nr_real(p, &b) != 0 ? String(cString: b) : nil }
   private func eval(_ s: String) throws -> String { let r = String(cString: nr_lua_eval(s)); if r.hasPrefix("-") { throw Fail(String(r.dropFirst())) }; return String(r.dropFirst()) }
   private func step() { let t = ms(), w = Double((try? eval("return tostring(LR.step())")) ?? "") ?? -1; steps += 1; busyMs += ms() - t; if w >= 0 { lua.after(w, "step") { self.step() } } }
@@ -45,7 +45,7 @@ final class Engine { static let BIG: Int32 = 2200, SMALL: Int32 = 1100, THUMB: I
       }
       /* what the plug-in saved here since: newer than the mini PC's copy */ let own = data + "/own"; for f in tree(own) { let d = try Data(contentsOf: URL(fileURLWithPath: own + "/" + f)); if f.hasSuffix("#gone") { if let r = real("/state/" + f.dropLast(5)) { try? F.removeItem(atPath: r) } } else { try put("/state/" + f, d) } }
       try put("/host/host.lua", host); try put("/host/lrsdk.lua", sdk); for d in ["/state/user/files/temp", "/state/home"] { try F.createDirectory(atPath: real(d)!, withIntermediateDirectories: true) }; presets = (try? J(parse: Reply.get("/presets").data).lua) ?? "{}"; icc = (try? Data(contentsOf: URL(fileURLWithPath: real("/plugin/profiles/ProPhoto.icc")!))) ?? Data()
-      nr_lua_open(hostCall); _ = try eval("return assert(loadfile('/host/host.lua'))()"); seen = scan(); _ = try eval("LR.init()")
+      nr_lua_open(hostCall); luaOpen = true; _ = try eval("return assert(loadfile('/host/host.lua'))()"); seen = scan(); _ = try eval("LR.init()")
       // Quietly load universal /dcp-pack if already cached locally (0ms network)
       if nr_net_cached("/dcp-pack") != 0 { net.add { _ = self.loadDCPPack() } } } }
   func loadDCPPack() -> Int {

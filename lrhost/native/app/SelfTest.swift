@@ -70,11 +70,13 @@ import SwiftUI
         let sz = 32 << 20
         guard let a = malloc(sz), let b = malloc(sz) else { return 0 }
         defer { free(a); free(b) }
-        memset(a, 1, sz)
+        memset(a, 1, sz); memset(b, 0, sz)
+        let ap = a.assumingMemoryBound(to: UInt8.self), bp = b.assumingMemoryBound(to: UInt8.self)
+        var sink: UInt8 = 0
         let t0 = ms()
-        for _ in 0..<8 { memcpy(b, a, sz) }
+        for k in 0..<8 { ap[k * 4096] = UInt8(k & 255); memcpy(b, a, sz); sink ^= bp[sz - 1 - k * 4096] }
         let sec = max(1e-5, (ms() - t0) / 1000.0)
-        return Double(sz * 2 * 8) / sec / 1e9
+        return sink == 255 && sec < 0 ? 0 : Double(sz * 2 * 8) / sec / 1e9
       }.value
       return (roof.umaGBps > 0, ["fp16TFLOPS": round2(roof.fp16TFLOPS), "fp32TFLOPS": round2(roof.fp32TFLOPS), "gpuGBps": round1(roof.umaGBps), "cpuGBps": round1(cpuBW)])
     }),
