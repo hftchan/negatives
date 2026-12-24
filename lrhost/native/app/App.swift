@@ -23,6 +23,7 @@ struct Toasts: ViewModifier { @Environment(Model.self) private var m
 struct RootView: View { @Environment(Model.self) private var m
   var body: some View { @Bindable var m = m
     NavigationStack(path: $m.path) { LibraryView().navigationDestination(for: Route.self) { r in switch r { case .roll(let r): RollView(roll: r); case .editor(let r): EditorView(roll: r) } } }
+      /* a touch during the self-test would change its results */ .allowsHitTesting(!Model.testing || SelfTest.shared.done || m.phase != .ready)
       .sheet(isPresented: Binding(get: { !m.sheets.isEmpty }, set: { _ in })) { WindowSheet().environment(m).presentationDetents([.medium, .large]).interactiveDismissDisabled() }
       .sheet(isPresented: Binding(get: { m.choosing != nil && m.sheets.isEmpty }, set: { if !$0, m.sheets.isEmpty { m.choosing = nil } })) { ExportView(photos: m.choosing ?? []).environment(m) }
       .toasts().overlay(alignment: .bottom) { if Model.testing { SelfTestPill() } } } }
