@@ -726,12 +726,13 @@ final class GPUPipeline {
 
   private init?() {
     guard let g = GPU.shared else { return nil }
-    dev = g.dev; queue = g.queue
+    let d = g.dev
+    dev = d; queue = g.queue
     do {
-      let lib = try dev.makeLibrary(source: computeSource, options: nil)
+      let lib = try d.makeLibrary(source: computeSource, options: nil)
       func mk(_ name: String) throws -> MTLComputePipelineState {
         guard let fn = lib.makeFunction(name: name) else { throw Fail("missing Metal kernel " + name) }
-        return try dev.makeComputePipelineState(function: fn)
+        return try d.makeComputePipelineState(function: fn)
       }
       pShrink = try mk("raw_shrink_k"); pBayer = try mk("bayer_demosaic_k")
       pXtLoad = try mk("xt_load_k"); pXtGreen = try mk("xt_green_k"); pXtIso = try mk("xt_spread_iso_k")
