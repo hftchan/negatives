@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 // node serve.mjs config.json : serves the page and YOUR copy of the plug-in to your own devices. Binds to one address only.
-import http from'node:http';import fs from'node:fs';import path from'node:path';import{randomUUID}from'node:crypto';import{pack}from'./pack.mjs'
+import http from'node:http';import fs from'node:fs';import path from'node:path';import zlib from'node:zlib';import{randomUUID,createHash}from'node:crypto';import{pack}from'./pack.mjs'
 const cfg=JSON.parse(fs.readFileSync(process.argv[2]||'config.json')),web=new URL('./web/',import.meta.url).pathname,TY={html:'text/html; charset=utf-8',js:'text/javascript',mjs:'text/javascript',wasm:'application/wasm',lua:'text/plain',json:'application/json',png:'image/png'}
 if(!cfg.host||cfg.host==='0.0.0.0')throw Error('Set "host" to a private address (127.0.0.1 or this machine\'s Tailscale address)')
 const mid=cfg.state+'.machine';if(!fs.existsSync(mid))fs.writeFileSync(mid,randomUUID());const machine=fs.readFileSync(mid,'utf8')
@@ -18,10 +18,25 @@ const PJ=JSON.stringify(presets),LK=JSON.stringify(keys);console.log(presets.len
 /** a public host name: no addresses, no names of this network */
 const PUB=/^(?!.*\.(local|internal|lan|home|arpa|ts\.net)$)([a-z0-9-]+\.)+[a-z]{2,}$/
 const norm=s=>s.toLowerCase().replace(/[^a-z0-9]/g,'')
+// Deduplicated universal pack of ALL camera profiles (.dcp): shared large tags (HSV LUT + ToneCurve) stored once -> 1.1 GB becomes ~500 KB!
+let dcpPackBuf=null
+function buildDcpPack(){if(dcpPackBuf)return dcpPackBuf;const files=cfg.dcp&&fs.existsSync(cfg.dcp)?fs.readdirSync(cfg.dcp).filter(f=>/\.dcp$/i.test(f)).sort():[]
+  const SZ=[0,1,1,2,4,8,1,1,2,4,8,4,8],blobMap=new Map(),blobs=[],cams={}
+  for(const f of files){const d=fs.readFileSync(path.join(cfg.dcp,f));if(d.length<12)continue;const n=d.readUInt16LE(8);if(d.length<10+12*n)continue
+    const tags=[];for(let i=0;i<n;i++){const o=10+12*i,t=d.readUInt16LE(o),y=d.readUInt16LE(o+2),c=d.readUInt32LE(o+4);if(y>=13)continue
+      const z=SZ[y]*c,p=z>4?d.readUInt32LE(o+8):o+8;if(p+z>d.length)continue;const b=d.subarray(p,p+z)
+      if(z>128){const h=createHash('sha256').update(b).digest('hex');let idx=blobMap.get(h);if(idx===undefined){idx=blobs.length;blobMap.set(h,idx);blobs.push(Buffer.from(b))}tags.push([t,y,c,idx])}
+      else tags.push([t,y,c,b.toString('base64')])}
+    const m=/^Negative Lab - (.+) v2\.3\.dcp$/i.exec(f);cams[norm(m?m[1]:f)]=tags}
+  const meta=Buffer.from(JSON.stringify({blobs:blobs.map(b=>b.length),cams})),hdr=Buffer.alloc(4);hdr.writeUInt32LE(meta.length)
+  dcpPackBuf=zlib.deflateSync(Buffer.concat([hdr,meta,...blobs]),{level:6})
+  console.log(`dcp-pack: ${Object.keys(cams).length} cameras, ${blobs.length} shared blobs, ${(dcpPackBuf.length/1024).toFixed(0)} KB compressed`)
+  return dcpPackBuf}
 http.createServer(async(q,s)=>{const send=(c,b,t='text/plain')=>{s.writeHead(c,{'content-type':t,'content-length':Buffer.byteLength(b),'cache-control':'no-cache'});s.end(b)}
   try{const u=URL.parse(q.url.replace(/^\/+/,'/'),'http://x');if(!u)return send(400,'bad address')
     if(q.method==='POST'&&q.headers.origin&&new URL(q.headers.origin).host!==q.headers.host)return send(403,'other site')
     if(u.pathname==='/bundle')return send(200,bundle(),'application/octet-stream')
+    if(u.pathname==='/dcp-pack')return send(200,buildDcpPack(),'application/octet-stream')
     if(u.pathname==='/state'){if(q.method==='POST'){const b=await body(q,4e6),t=cfg.state+'.tmp';if(b[0]!==123)return send(400,'bad state');fs.writeFileSync(t,b);fs.renameSync(t,cfg.state);return send(200,'ok')}return send(200,JSON.stringify({machine,prefs:fs.existsSync(cfg.state)?fs.readFileSync(cfg.state,'utf8'):'{}'}),TY.json)}
     if(u.pathname==='/webpack'){const p=pack(web);return p.v===u.searchParams.get('have')?send(204,''):send(200,p.data,'application/octet-stream')}
     if(u.pathname==='/presets')return send(200,PJ,TY.json)

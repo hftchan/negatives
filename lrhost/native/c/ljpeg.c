@@ -17,10 +17,10 @@ static void huff(const uint32_t *f0, uint8_t *bitsn, uint8_t *vals, uint16_t *co
   int n = 0; for (int s = 1; s < 40; s++) for (int k = 0; k < 17; k++) if (size[k] == s) vals[n++] = k;
   int c = 0, q = 0; memset(len, 0, 17); for (int s = 1; s <= 16; s++) { for (int k = 0; k < cnt[s]; k++, q++) { code[vals[q]] = c++; len[vals[q]] = s; } c <<= 1; }
 }
-/* src: first pixel; pitch in pixels; w must be even. dx: distance to the nearest left pixel used for prediction within a component is always one component sample. Returns bytes written. */
-static int lj_tile(const uint16_t *src, int pitch, int w, int h, int fw, int fh, uint8_t *out, int cap) {
+/* src: first pixel; pitch in pixels; w must be even. Uses caller-supplied scratch buffer t (w*h uint16_t). Returns bytes written. */
+static int lj_tile(const uint16_t *src, int pitch, int w, int h, int fw, int fh, uint8_t *out, int cap, uint16_t *t) {
   /* fw x fh: pixels that exist; the rest of the tile repeats the edge */
-  uint16_t *t = malloc((size_t)w * h * 2); if (!t) return -1; for (int y = 0; y < h; y++) { const uint16_t *s = src + (size_t)(y < fh ? y : (fh - 1 - ((fh - 1 - y) & 1 ? 1 : 0))) * pitch; int n = fw < w ? fw : w; memcpy(t + (size_t)y * w, s, n * 2); for (int x = n; x < w; x++) t[(size_t)y * w + x] = t[(size_t)y * w + x - 2]; }
+  for (int y = 0; y < h; y++) { const uint16_t *s = src + (size_t)(y < fh ? y : (fh - 1 - ((fh - 1 - y) & 1 ? 1 : 0))) * pitch; int n = fw < w ? fw : w; memcpy(t + (size_t)y * w, s, n * 2); for (int x = n; x < w; x++) t[(size_t)y * w + x] = t[(size_t)y * w + x - 2]; }
   uint32_t f[2][17] = {{0}}; int half = w / 2;
 #define PRED(c, x, y) ((x) ? r[2 * (x) + (c) - 2] : (y) ? r[(c) - w] : 32768)
   for (int y = 0; y < h; y++) { const uint16_t *r = t + (size_t)y * w; for (int x = 0; x < half; x++) for (int c = 0; c < 2; c++) f[c][cat((int16_t)(r[2 * x + c] - PRED(c, x, y)))]++; }
@@ -29,11 +29,12 @@ static int lj_tile(const uint16_t *src, int pitch, int w, int h, int fw, int fh,
   for (int c = 0; c < 2; c++) { int n = 0; for (int i = 0; i < 16; i++) n += bn[c][i]; p = u16be(p, 0xFFC4); p = u16be(p, 19 + n); *p++ = c; memcpy(p, bn[c], 16); p += 16; memcpy(p, vl[c], n); p += n; }
   p = u16be(p, 0xFFDA); p = u16be(p, 10); *p++ = 2; for (int c = 0; c < 2; c++) { *p++ = c; *p++ = c << 4; } *p++ = 1; *p++ = 0; *p++ = 0;
   W b = {p, out + cap, 0, 0};
-  for (int y = 0; y < h; y++) { const uint16_t *r = t + (size_t)y * w; if (b.p + w * 8 > b.end) { free(t); return -2; }
+  for (int y = 0; y < h; y++) { const uint16_t *r = t + (size_t)y * w; if (b.p + w * 8 > b.end) return -2;
     for (int x = 0; x < half; x++) for (int c = 0; c < 2; c++) { int d = (int16_t)(r[2 * x + c] - PRED(c, x, y)), k = cat(d); bits(&b, code[c][k], len[c][k]); if (k && k < 16) bits(&b, (d < 0 ? d - 1 : d) & ((1u << k) - 1), k); } }
-  if (b.n) bits(&b, (1 << (8 - b.n)) - 1, 8 - b.n); free(t); p = u16be(b.p, 0xFFD9); return p - out;
+  if (b.n) bits(&b, (1 << (8 - b.n)) - 1, 8 - b.n); p = u16be(b.p, 0xFFD9); return p - out;
 }
 /* whole picture as tw x th tiles, one after another; counts[i] = bytes of tile i. Returns the total, or a negative error. */
 int lj_image(const uint16_t *src, int pitch, int w, int h, int tw, int th, uint8_t *out, int cap, uint32_t *counts) {
-  int at = 0, i = 0; for (int y = 0; y < h; y += th) for (int x = 0; x < w; x += tw) { int n = lj_tile(src + (size_t)y * pitch + x, pitch, tw, th, w - x < tw ? w - x : tw, h - y < th ? h - y : th, out + at, cap - at); if (n < 0) return n; if (n & 1) out[at + n++] = 0; counts[i++] = n; at += n; } return at;
+  uint16_t *t = malloc((size_t)tw * th * 2); if (!t) return -1;
+  int at = 0, i = 0; for (int y = 0; y < h; y += th) for (int x = 0; x < w; x += tw) { int n = lj_tile(src + (size_t)y * pitch + x, pitch, tw, th, w - x < tw ? w - x : tw, h - y < th ? h - y : th, out + at, cap - at, t); if (n < 0) { free(t); return n; } if (n & 1) out[at + n++] = 0; counts[i++] = n; at += n; } free(t); return at;
 }

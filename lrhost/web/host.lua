@@ -72,19 +72,33 @@ end
 function H.modalwindow(d)
   local prev,pn,ps=win,nodes,shown; nodes,shown,win={},{},{result=nil}; local me=win; H.modalResult=nil
   local root=build(d.contents,d.contents.bind_to_object); local acc=d.accessoryView and build(d.accessoryView,d.accessoryView.bind_to_object)
+  me.roots={root and root.id or nil,acc and acc.id or nil}
   js('window',J{title=tostring(d.title or ''),root=root,accessory=acc,action=d.actionVerb and tostring(d.actionVerb) or 'OK',cancel=d.cancelVerb=='< exclude >' and '' or tostring(d.cancelVerb or 'Cancel'),other=d.otherVerb and tostring(d.otherVerb) or ''})
   while me.result==nil do local r=H.modalResult; if r~=nil then H.modalResult=nil; me.result=r else LrTasks.sleep(.05) end end
   js('closewindow',d.title); win,nodes,shown=prev,pn,ps; if win then js('reopen','') end
   return me.result
 end
 function H.refresh() if not win then return end local ch={}
-  for id,n in ipairs(nodes) do local s=state(n); local j=J(s); if shown[id]~=j then shown[id]=j; s.id=id; ch[#ch+1]=s end end
+  local function emit(id) local n=nodes[id]; if not n then return nil end local s=state(n); local j=J(s); if shown[id]~=j then shown[id]=j; s.id=id; ch[#ch+1]=s end; return s end
+  local function walk(id)
+    local n=nodes[id]; if not n then return end
+    local s=emit(id); if not s or s.hidden then return end
+    if n.kind=='tab_view' then
+      local idx=s.index or 1
+      for i,c in ipairs(n.kids) do if i==idx then walk(c) else emit(c) end end
+      return
+    end
+    for _,c in ipairs(n.kids) do walk(c) end
+  end
+  if win.roots then for _,r in ipairs(win.roots) do if r then walk(r) end end else for id in ipairs(nodes) do walk(id) end end
   if #ch>0 then js('update',J(ch)) end end
 local revs={}
--- the page is told about changes a few times per picture frame at most, and not while a task is halfway through a set of changes
+-- photo settings are pushed IMMEDIATELY for 120Hz slider responsiveness; UI widget diffs are coalesced slightly
 local last,since=0,nil
-H.afterstep=function(soon,now) since=since or now; local working=now-(H.heavy or 0)<.2; if now-last<(working and .04 or .008) then return last+(working and .04 or .008) end; if soon and now-since<.03 then return now end; last,since=now,nil
-  H.refresh(); for _,p in ipairs(H.catalog.photos) do if revs[p.localIdentifier]~=(rawget(p,'rev') or 0) then revs[p.localIdentifier]=rawget(p,'rev') or 0; js('settings',J{id=p.localIdentifier,settings=plain(p.settings)}) end end end
+H.afterstep=function(soon,now)
+  for _,p in ipairs(H.catalog.photos) do if revs[p.localIdentifier]~=(rawget(p,'rev') or 0) then revs[p.localIdentifier]=rawget(p,'rev') or 0; js('settings',J{id=p.localIdentifier,settings=plain(p.settings)}) end end
+  since=since or now; local working=now-(H.heavy or 0)<.2; if now-last<(working and .04 or .008) then return last+(working and .04 or .008) end; if soon and now-since<.025 then return now end; last,since=now,nil
+  H.refresh() end
 ---- what the page can do
 local function task(f) LrTasks.startAsyncTask(f) end
 function H.event(id,what,v)

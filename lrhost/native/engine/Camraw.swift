@@ -12,7 +12,10 @@ enum Space: String, CaseIterable, Codable, Identifiable { case sRGB, p3 = "Displ
   var matrix: M3 { Space.xyz[self].map { mul($0, Space.fromPP) } ?? [1, 0, 0, 0, 1, 0, 0, 0, 1] }
   var curve: Int32 { self == .adobe ? 1 : self == .proPhoto ? 2 : 0 } }
 /// 4096 steps between 0 and 1
-final class Table { static let N = 4096; let p = UnsafeMutablePointer<Float>.allocate(capacity: Table.N + 2); init(_ f: (Double) -> Double) { for i in 0...(Table.N + 1) { p[i] = Float(f(min(Double(i) / Double(Table.N), 1))) } }; deinit { p.deallocate() }
+final class Table { static let N = 4096; let p = UnsafeMutablePointer<Float>.allocate(capacity: Table.N + 2)
+  init(_ f: (Double) -> Double) { for i in 0...(Table.N + 1) { p[i] = Float(f(min(Double(i) / Double(Table.N), 1))) } }
+  init(spline pts: [Double]) { pts.withUnsafeBufferPointer { nr_spline($0.baseAddress, Int32($0.count), p) } }
+  deinit { p.deallocate() }
   func at(_ x: Double) -> Double { let x = x <= 0 ? 0 : x >= 1 ? Double(Table.N) : x * Double(Table.N), i = Int(x); return Double(p[i]) + Double(p[i + 1] - p[i]) * (x - Double(i)) } }
 final class Cube { let p: UnsafeMutablePointer<Float>, n: Int; init(_ a: [Float]) { n = a.count; p = .allocate(capacity: max(1, n)); p.initialize(from: a, count: n) }; deinit { p.deallocate() } }
 // colour temperature and tint: Robertson's method, as in the DNG SDK
@@ -25,20 +28,43 @@ private let BR: M3 = [0.8951, 0.2664, -0.1614, -0.7502, 1.7135, 0.0367, 0.0389, 
 private func adapt(_ w: [Double]) -> M3 { let a = mv(BR, [0.9642, 1, 0.8249]), b = mv(BR, w); return mul(inv3(BR), mul([a[0] / b[0], 0, 0, 0, a[1] / b[1], 0, 0, 0, a[2] / b[2]], BR)) }
 struct Fail: LocalizedError { let t: String; init(_ t: String) { self.t = t }; var errorDescription: String? { t } }
 extension Data { func u16(_ o: Int) -> Int { Int(self[startIndex + o]) | Int(self[startIndex + o + 1]) << 8 }; func u32(_ o: Int) -> Int { u16(o) | u16(o + 2) << 16 }; func f32(_ o: Int) -> Float { Float(bitPattern: UInt32(u32(o))) }; func i32(_ o: Int) -> Double { Double(Int32(bitPattern: UInt32(u32(o)))) } }
+/// Shared decoded blobs from the universal /dcp-pack (1,131 cameras share 1 HSV Cube + 1 ToneCurve Table!)
+final class SharedDCPBlobs { let raw: [Data]; private var curves: [Int: Table] = [:]; private var cubes: [Int: Cube] = [:]; private let lock = NSLock()
+  init(_ raw: [Data]) { self.raw = raw }
+  func curve(at idx: Int) -> Table? { lock.lock(); defer { lock.unlock() }; if let t = curves[idx] { return t }; guard idx < raw.count else { return nil }; let d = raw[idx], n = d.count / 4; guard n >= 4 else { return nil }; let c = (0..<n).map { Double(d.f32(4 * $0)) }; let t = Table { x in var i = 0; while i < c.count - 4 && x > c[i + 2] { i += 2 }; return c[i + 1] + (c[i + 3] - c[i + 1]) * (x - c[i]) / (c[i + 2] - c[i]) }; curves[idx] = t; return t }
+  func cube(at idx: Int, minCount: Int) -> Cube? { lock.lock(); defer { lock.unlock() }; if let c = cubes[idx] { return c }; guard idx < raw.count else { return nil }; let d = raw[idx], n = d.count / 4; guard n >= minCount else { return nil }; let f = (0..<n).map { d.f32(4 * $0) }; let c = Cube(f); cubes[idx] = c; return c } }
 /// a camera profile (.dcp)
 final class Profile { struct Tag { let type: Int, count: Int, data: Data }; var tags: [Int: Tag] = [:], CM: [M3] = [], curve: Table?, bl = 0.0, H: Int32 = 0, S: Int32 = 0, V: Int32 = 0, hsv: Cube?, srgb = false, camera = ""
   init(_ d: Data) throws { let size = [0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8]; guard d.count > 10 else { throw Fail("The camera profile is damaged") }; let n = d.u16(8); guard d.count >= 10 + 12 * n else { throw Fail("The camera profile is damaged") }
     for i in 0..<n { let o = 10 + 12 * i, t = d.u16(o), y = d.u16(o + 2), c = d.u32(o + 4); guard y < 13 else { continue }; let z = size[y] * c, p = z > 4 ? d.u32(o + 8) : o + 8; guard p + z <= d.count else { throw Fail("The camera profile is damaged") }; tags[t] = Tag(type: y, count: c, data: Data(d[(d.startIndex + p)..<(d.startIndex + p + z)])) }
-    func rat(_ t: Int) -> [Double]? { tags[t].map { g in (0..<g.count).map { g.data.i32(8 * $0) / g.data.i32(8 * $0 + 4) } } }; func fl(_ t: Int) -> [Float] { tags[t].map { g in (0..<g.count).map { g.data.f32(4 * $0) } } ?? [] }
-    camera = tags[50708].map { String(decoding: $0.data.prefix { $0 != 0 }, as: UTF8.self) } ?? ""; guard let a = rat(50721), let b = rat(50722), a.count == 9, b.count == 9 else { throw Fail("The camera profile has no colour matrix") }; CM = [a, b]; bl = rat(51109)?[0] ?? 0
-    let c = fl(50940).map(Double.init); if c.count >= 4 { curve = Table { x in var i = 0; while i < c.count - 4 && x > c[i + 2] { i += 2 }; return c[i + 1] + (c[i + 3] - c[i + 1]) * (x - c[i]) / (c[i + 2] - c[i]) } }
-    if let g = tags[50981], tags[50982] != nil { H = Int32(g.data.u32(0)); S = Int32(g.data.u32(4)); V = Int32(g.data.u32(8)); let f = fl(50982); if f.count >= Int(H * S * V) * 3, S > 1 { hsv = Cube(f) }; srgb = tags[51108].map { $0.data.u32(0) == 1 } ?? false } }
+    try decodeTags(shared: nil, blobIdx: [:]) }
+  /// Bit-identical Profile decoded from the deduplicated universal /dcp-pack, sharing the singleton HSV Cube & ToneCurve Table across all 1,131 cameras!
+  init(packTags arr: [J], shared: SharedDCPBlobs) throws { var bidx: [Int: Int] = [:]
+    for e in arr { guard let a = e.array, a.count == 4, let t = a[0].int, let y = a[1].int, let c = a[2].int else { continue }
+      if let bi = a[3].int, bi >= 0, bi < shared.raw.count { tags[t] = Tag(type: y, count: c, data: shared.raw[bi]); bidx[t] = bi }
+      else if let s = a[3].string, let d = Data(base64Encoded: s) { tags[t] = Tag(type: y, count: c, data: d) } }
+    try decodeTags(shared: shared, blobIdx: bidx) }
+  /// Pure-offline synthesized fallback profile from LibRaw's embedded cam_xyz matrix (when offline and camera is not in any DCP pack)
+  init?(synthesized camera: String, camXYZ: [Double], template: Profile?) { guard camXYZ.count == 9, camXYZ.contains(where: { abs($0) > 1e-6 }) else { return nil }
+    self.camera = camera; let d65ToD50 = adapt([0.95047, 1, 1.08883]), cmD50 = mul(camXYZ, inv3(d65ToD50)); CM = [cmD50, cmD50]
+    if let tpl = template { curve = tpl.curve; H = tpl.H; S = tpl.S; V = tpl.V; hsv = tpl.hsv; srgb = tpl.srgb; for t in [50940, 50981, 50982, 51108] { if let g = tpl.tags[t] { tags[t] = g } } } }
+  private func decodeTags(shared: SharedDCPBlobs?, blobIdx: [Int: Int]) throws {
+    func rat(_ t: Int) -> [Double]? { tags[t].map { g in (0..<g.count).map { g.data.i32(8 * $0) / g.data.i32(8 * $0 + 4) } } }
+    func fl(_ t: Int) -> [Float] { tags[t].map { g in (0..<g.count).map { g.data.f32(4 * $0) } } ?? [] }
+    camera = tags[50708].map { String(decoding: $0.data.prefix { $0 != 0 }, as: UTF8.self) } ?? ""
+    guard let a = rat(50721), let b = rat(50722), a.count == 9, b.count == 9 else { throw Fail("The camera profile has no colour matrix") }
+    CM = [a, b]; bl = rat(51109)?[0] ?? 0
+    if let s = shared, let bi = blobIdx[50940] { curve = s.curve(at: bi) } else { let c = fl(50940).map(Double.init); if c.count >= 4 { curve = Table { x in var i = 0; while i < c.count - 4 && x > c[i + 2] { i += 2 }; return c[i + 1] + (c[i + 3] - c[i + 1]) * (x - c[i]) / (c[i + 2] - c[i]) } } }
+    if let g = tags[50981], tags[50982] != nil { H = Int32(g.data.u32(0)); S = Int32(g.data.u32(4)); V = Int32(g.data.u32(8)); if S > 1 { if let s = shared, let bi = blobIdx[50982] { hsv = s.cube(at: bi, minCount: Int(H * S * V) * 3) } else { let f = fl(50982); if f.count >= Int(H * S * V) * 3 { hsv = Cube(f) } } }; srgb = tags[51108].map { $0.data.u32(0) == 1 } ?? false } }
   func cm(_ xy: [Double]) -> M3 { let T = min(max(xy2tt(xy)[0], 2850), 6500), g = (1 / T - 1 / 6500) / (1 / 2850 - 1 / 6500); return (0..<9).map { CM[0][$0] * g + CM[1][$0] * (1 - g) } }
   func neutral2xy(_ n: [Double]) -> [Double] { var xy = [0.3457, 0.3585]; for _ in 0..<30 { let X = mv(inv3(cm(xy)), n), s = X[0] + X[1] + X[2], q = [X[0] / s, X[1] / s]; if abs(q[0] - xy[0]) + abs(q[1] - xy[1]) < 1e-7 { return q }; xy = q }; return xy } }
-/// Lightroom's point curve: a natural cubic spline through x,y pairs in 0..255
-func curve(_ pts: [Double]) -> Table { var x: [Double] = [], y: [Double] = []; for i in stride(from: 0, to: pts.count - 1, by: 2) { x.append(pts[i] / 255); y.append(pts[i + 1] / 255) }; let n = x.count; var m = [Double](repeating: 0, count: n)
-  if n > 2 { var u = [Double](repeating: 0, count: n), q = u; for i in 1..<(n - 1) { let s = (x[i] - x[i - 1]) / (x[i + 1] - x[i - 1]), p = s * q[i - 1] + 2; q[i] = (s - 1) / p; u[i] = (6 * ((y[i + 1] - y[i]) / (x[i + 1] - x[i]) - (y[i] - y[i - 1]) / (x[i] - x[i - 1])) / (x[i + 1] - x[i - 1]) - s * u[i - 1]) / p }; for i in stride(from: n - 2, to: 0, by: -1) { m[i] = q[i] * m[i + 1] + u[i] } }
-  return Table { v in if n == 0 { return v }; if v <= x[0] { return y[0] }; if v >= x[n - 1] { return y[n - 1] }; var i = 0; while v > x[i + 1] { i += 1 }; let h = x[i + 1] - x[i], a = (x[i + 1] - v) / h, b = (v - x[i]) / h; return min(1, max(0, a * y[i] + b * y[i + 1] + ((a * a * a - a) * m[i] + (b * b * b - b) * m[i + 1]) * h * h / 6)) } }
+/// Lightroom's point curve: O(N) natural cubic spline in C, cached by point values so slider drags never recompute unchanged curves
+private let curveCache = Locked<[[Double]: Table]>([:])
+func curve(_ pts: [Double]) -> Table {
+  if let hit = curveCache.use({ $0[pts] }) { return hit }
+  let t = Table(spline: pts)
+  curveCache.use { if $0.count > 64 { $0.removeAll(keepingCapacity: true) }; $0[pts] = t }
+  return t }
 /// curves are written as [x,y,x,y] or ["x,y","x,y"]
 func flat(_ c: J) -> [Double] { (c.array ?? []).flatMap { v -> [Double] in v.string.map { $0.split(separator: ",").map { Double($0.trimmingCharacters(in: .whitespaces)) ?? 0 } } ?? [v.number ?? 0] } }
 func wholeImage(_ m: J) -> Bool { let r = (m["CorrectionMasks"].array ?? []).map { $0["CorrectionRangeMask"] }; return r.count == 1 && r[0]["Type"].number == 2 && (r[0]["LumRange"].string ?? "").hasPrefix("0.000000 0.000000 1.000000 1.000000") }
@@ -51,7 +77,9 @@ func lookId(_ s: Obj) -> String { guard let l = s["Look"], l.object != nil else 
 /// Everything the renderers need for one photo's settings
 final class Plan { let n: [Double], M: M3, e: Double, main: Table?, rgb: [Table], sat: Double, prof: Profile, look: Look?, amount: Double, to: M3, from: M3
   init(_ p: Profile, _ neutral: [Double], _ s: Obj, _ look: Look?) { prof = p; self.look = look; amount = s["Look"]?["Amount"].number ?? 1; let xy = whiteXY(p, neutral, s), C = p.cm(xy); var n = mv(C, xyz(xy)); let mx = n.max()!; n = n.map { $0 / mx }; let m = mul(Space.toPP, mul(adapt(xyz(xy)), inv3(C))), w = mv(m, n); self.n = n; M = (0..<9).map { m[$0] / w[$0 / 3] }
-    let tc = flat(s["ToneCurvePV2012"] ?? .null); main = tc.isEmpty || tc == [0, 0, 255, 255] ? nil : curve(tc); rgb = channels(s).map { c in Table { x in c.reduce(x) { $1.at($0) } } }; e = pow(2, p.bl + num(s, "Exposure2012")); sat = s["ConvertToGrayscale"]?.bool == true ? 0 : max(0, min(2, 1 + num(s, "Saturation") / 100))
+    let tc = flat(s["ToneCurvePV2012"] ?? .null); main = tc.isEmpty || tc == [0, 0, 255, 255] ? nil : curve(tc)
+    rgb = channels(s).map { c in if c.count == 1 { return c[0] }; return Table { x in c.reduce(x) { $1.at($0) } } }
+    e = pow(2, p.bl + num(s, "Exposure2012")); sat = s["ConvertToGrayscale"]?.bool == true ? 0 : max(0, min(2, 1 + num(s, "Saturation") / 100))
     let prim = look.map { [Space.xyz[.sRGB]!, Space.xyz[.adobe]!, Space.toPP][min(2, $0.prim)] } ?? Space.toPP; to = mul(prim, Space.fromPP); from = inv3(to) }
   func with<T>(_ f: (UnsafePointer<NRPlan>) -> T) -> T { var c = NRPlan(); func put(_ a: [Double], _ k: WritableKeyPath<NRPlan, (Float, Float, Float, Float, Float, Float, Float, Float, Float)>) { let v = a.map(Float.init); c[keyPath: k] = (v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]) }
     c.n = (Float(n[0]), Float(n[1]), Float(n[2])); put(M, \.M); c.e = Float(e); c.curve = prof.curve.map { UnsafePointer($0.p) }; c.main = main.map { UnsafePointer($0.p) }; c.rgb = (UnsafePointer(rgb[0].p), UnsafePointer(rgb[1].p), UnsafePointer(rgb[2].p)); if let h = prof.hsv { c.H = prof.H; c.S = prof.S; c.V = prof.V; c.srgb = prof.srgb ? 1 : 0; c.hsv = UnsafePointer(h.p) }

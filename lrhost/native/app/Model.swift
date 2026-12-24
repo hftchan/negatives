@@ -2,7 +2,7 @@
 import SwiftUI
 import AVFoundation
 import UniformTypeIdentifiers
-@Observable final class Photo: Identifiable, Hashable { let id: String, src: Source, roll: Roll; var shot: Shot?; var s: Obj = FULL; var rot = 0; var snap: String?; var thumb: UIImage?; var done = false; var failed: String?; @ObservationIgnored var plan: (Obj, Look?, Plan)?; @ObservationIgnored var dirty = false
+@Observable final class Photo: Identifiable, Hashable { let id: String, src: Source, roll: Roll; var shot: Shot?; var s: Obj = FULL { didSet { version &+= 1 } }; var version = 0; var rot = 0; var snap: String?; var thumb: UIImage?; var done = false; var failed: String?; @ObservationIgnored var plan: (ver: Int, look: Look?, plan: Plan)?; @ObservationIgnored var dirty = false
   init(_ r: Roll, _ name: String) { roll = r; id = r.id + "/" + name; src = Source(file: Model.dir("d/raw/" + id), cache: Model.dir("d/c/" + id)) }
   var name: String { src.name }; var title: String { (name as NSString).deletingPathExtension }; var eid: Int? { shot?.id }
   static func == (a: Photo, b: Photo) -> Bool { a === b }; func hash(into h: inout Hasher) { h.combine(id) }
@@ -15,18 +15,47 @@ import UniformTypeIdentifiers
 enum Route: Hashable { case roll(Roll), editor(Roll) }
 @Observable final class Model { static let shared = Model(); enum Phase: Equatable { case starting, ready, address, failed(String) }
   var phase = Phase.starting; var rolls: [Roll] = []; var path: [Route] = []; var windows: [PlugWindow] = []; var toast: String?; var plugBusy = false; var progress = ""; var managing = false; var convertSet: [Photo] = []; var exporting: ExportJob?; var showSettings = false; var choosing: [Photo]?; var current: Photo?; var online = false
+  var offlineMode = UserDefaults.standard.bool(forKey: "offlineMode") { didSet { UserDefaults.standard.set(offlineMode, forKey: "offlineMode"); nr_net_offline(offlineMode ? 1 : 0); if !offlineMode { nr_net_flush() } } }
+  var dcpCount = 0; var looksTotal = 0; var looksCached = 0; var syncingOffline = false
   @ObservationIgnored private(set) var engine: Engine!; @ObservationIgnored private var byID: [Int: Photo] = [:]; @ObservationIgnored private var early: [Int: Obj] = [:]; @ObservationIgnored private var saving: [String: Task<Void, Never>] = [:]; @ObservationIgnored private var drawing = Workers("thumb", 2, .utility); @ObservationIgnored private var looksCache: [String: Look?] = [:]; @ObservationIgnored private var toastTask: Task<Void, Never>?; @ObservationIgnored private var starting = false
   static let data = NSHomeDirectory() + "/Library/Negatives"; static func dir(_ p: String) -> String { data + "/" + p }
   static let info = Bundle.main.infoDictionary ?? [:], testing = info["SelfTest"] as? Bool ?? false, version = info["CFBundleVersion"] as? String ?? "?"
   var server: String { String(cString: nr_net_server()) }; var window: PlugWindow? { windows.last }
   // MARK: starting
-  func start() { guard !starting else { return }; starting = true; phase = .starting; if engine == nil { try? FileManager.default.createDirectory(atPath: Model.data, withIntermediateDirectories: true); _ = nr_net_start(Model.data, Model.info["MiniPC"] as? String ?? "", Model.testing ? 1 : 0); if !Model.testing { try? FileManager.default.removeItem(atPath: Model.dir("d/out")) }; engine = Engine(data: Model.data, cores: ProcessInfo.processInfo.activeProcessorCount) { [weak self] in self?.on($0) }; restore() }
-    let t = ms(); Task { @MainActor in defer { starting = false }; if server.isEmpty { phase = .address; return }; do { let f = { try Data(contentsOf: Bundle.main.url(forResource: $0, withExtension: "lua")!) }; try await engine.start(host: f("host"), sdk: f("lrsdk")); phase = .ready; let up = Int(ms() - t); measure("started", ["ms": J(up), "rolls": J(rolls.count), "photos": J(rolls.reduce(0) { $0 + $1.photos.count }), "cores": J(ProcessInfo.processInfo.activeProcessorCount), "version": .str(Model.version), "ios": .str(UIDevice.current.systemVersion), "gpu": .str(GPU.shared?.dev.name ?? "none")])
+  func start() { guard !starting else { return }; starting = true; phase = .starting; if engine == nil { try? FileManager.default.createDirectory(atPath: Model.data, withIntermediateDirectories: true); _ = nr_net_start(Model.data, Model.info["MiniPC"] as? String ?? "", Model.testing ? 1 : 0); if !Model.testing && offlineMode { nr_net_offline(1) }; if !Model.testing { try? FileManager.default.removeItem(atPath: Model.dir("d/out")) }; engine = Engine(data: Model.data, cores: ProcessInfo.processInfo.activeProcessorCount) { [weak self] in self?.on($0) }; restore() }
+    let t = ms(); Task { @MainActor in defer { starting = false }; if server.isEmpty && nr_net_cached("/bundle") == 0 { phase = .address; return }; do { let f = { try Data(contentsOf: Bundle.main.url(forResource: $0, withExtension: "lua")!) }; try await engine.start(host: f("host"), sdk: f("lrsdk")); phase = .ready; let up = Int(ms() - t); measure("started", ["ms": J(up), "rolls": J(rolls.count), "photos": J(rolls.reduce(0) { $0 + $1.photos.count }), "cores": J(ProcessInfo.processInfo.activeProcessorCount), "version": .str(Model.version), "ios": .str(UIDevice.current.systemVersion), "gpu": .str(GPU.shared?.dev.name ?? "none"), "offline": .bool(offlineMode)])
         for case .roll(let r) in path { open(r) }; if !Model.testing { for r in rolls where r.photos.contains(where: { $0.thumb == nil }) { open(r) }; stock() } } catch { phase = error.localizedDescription == "address" ? .address : .failed(error.localizedDescription) } } }
   func setServer(_ a: String) -> Bool { let ok = nr_net_set(a.trimmingCharacters(in: .whitespaces)) != 0; if ok, phase != .ready { start() }; return ok }
-  func measure(_ what: String, _ d: Obj) { if Model.testing { return }; let b = Data(("APP " + what + " " + J.obj(d).text).utf8); engine.net.add { let r = Reply.post("/log", b); DispatchQueue.main.async { self.online = r.code == 200 } } }
-  /// fetch every film look once, quietly, so all of them work without the mini PC
-  private func stock() { engine.net.add { for k in (try? J(parse: Reply.get("/looks").data))?.array ?? [] { if let s = k.string { _ = Reply.get("/look?id=" + s) } } } }
+  func measure(_ what: String, _ d: Obj) { if Model.testing || offlineMode { return }; let b = Data(("APP " + what + " " + J.obj(d).text).utf8); engine.net.add { let r = Reply.post("/log", b); DispatchQueue.main.async { self.online = r.code == 200 } } }
+  /// Pre-fetch the universal 1,131-camera DCP pack (~500 KB) + every film look quietly so 100% of cameras and looks work completely offline!
+  func stock() {
+    guard !syncingOffline else { return }
+    syncingOffline = true
+    engine.net.add { [self] in
+      let dc = engine.loadDCPPack()
+      let list = (try? J(parse: Reply.get("/looks").data))?.array ?? []
+      let total = list.count
+      var cached = 0
+      for k in list {
+        if let s = k.string {
+          let r = Reply.get("/look?id=" + s)
+          if r.code == 200 { cached += 1 }
+        }
+      }
+      DispatchQueue.main.async {
+        self.dcpCount = dc
+        self.looksTotal = total
+        self.looksCached = cached
+        self.syncingOffline = false
+      }
+    }
+  }
+  func refreshOfflineStatus() {
+    dcpCount = engine?.dcpPackCount ?? 0
+    if dcpCount == 0, nr_net_cached("/dcp-pack") != 0 {
+      engine?.net.add { let n = self.engine.loadDCPPack(); DispatchQueue.main.async { self.dcpCount = n } }
+    }
+  }
   private func restore() { let F = FileManager.default; for f in ((try? F.contentsOfDirectory(atPath: Model.dir("d/s"))) ?? []).sorted() where f.hasSuffix(".json") { guard let j = try? J(parse: Data(contentsOf: URL(fileURLWithPath: Model.dir("d/s/" + f)))), let id = j["id"].string else { continue }; let r = Roll(id, j["name"].string ?? "Roll"); for (k, v) in (j["photos"].object.map { o in o.keys.map { ($0, o[$0]!) } } ?? []) { r.saved[k] = (v["rot"].int ?? 0, v["snap"].string) }; rolls.append(r) }
     for id in ((try? F.contentsOfDirectory(atPath: Model.dir("d/raw"))) ?? []).sorted() where !rolls.contains(where: { $0.id == id }) && !id.hasPrefix(".") { rolls.append(Roll(id, nextName())) }
     for r in rolls { scan(r) }; for r in rolls where r.photos.isEmpty { delete(r) }; rolls.sort { $0.id > $1.id } }
@@ -46,11 +75,12 @@ enum Route: Hashable { case roll(Roll), editor(Roll) }
   func arrived(_ r: Roll, last: Bool) { guard !r.gone else { return }; scan(r); if r.photos.isEmpty { if last { delete(r) } } else { write(r); open(r) } }
   private func took(_ p: Photo, _ s: Obj) { p.s = s; p.done = Model.converted(flat(s["ToneCurvePV2012Red"] ?? .null)); redraw(p) }
   func photo(_ eid: Int) -> Photo? { byID[eid] }
-  /// the numbers a renderer needs for this photo now; nil while its film look is still being fetched
-  func plan(_ p: Photo) -> Plan? { guard let h = p.shot else { return nil }; let u = lookId(p.s); if !u.isEmpty, looksCache[u] == nil { let s = p.s; looksCache[u] = .some(nil); Task { @MainActor in let l = await engine.look(for: s); looksCache[u] = .some(l); for q in byID.values where lookId(q.s) == u { q.plan = nil; redraw(q) }; NotificationCenter.default.post(name: .redraw, object: nil) } }
-    if let c = p.plan, c.0.same(p.s) { return c.2 }; let l = looksCache[u] ?? nil, q = Plan(h.profile, h.neutral, p.s, l); p.plan = (p.s, l, q); return q }
-  /// small pictures for the grids: drawn by the processor, saved next to the photo
-  func redraw(_ p: Photo) { guard !p.dirty, p.shot?.thumb != nil else { return }; p.dirty = true; DispatchQueue.main.asyncAfter(deadline: .now() + (windows.isEmpty ? 0.02 : 0.15)) { [self] in p.dirty = false; guard let pic = p.shot?.thumb, let q = plan(p) else { return }; let b = box(p.s), rot = p.rot, live = !windows.isEmpty, file = p.src.cache + ".jpg"; drawing.add { let im = UIImage(pixels: render(pic, q, b, size: nil, space: .sRGB, stride: 4), rot: rot); if !live, let j = im?.jpegData(compressionQuality: 0.85) { try? j.write(to: URL(fileURLWithPath: file)) }; DispatchQueue.main.async { p.thumb = im } } } }
+  /// O(1) version-checked Plan lookup: zero JSON serialization on the 120 Hz draw path!
+  func plan(_ p: Photo) -> Plan? { guard let h = p.shot else { return nil }; let u = lookId(p.s); if !u.isEmpty, looksCache[u] == nil { let s = p.s; looksCache[u] = .some(nil); Task { @MainActor in let l = await engine.look(for: s); looksCache[u] = .some(l); for q in byID.values where lookId(q.s) == u { q.plan = nil; q.version &+= 1; redraw(q) }; NotificationCenter.default.post(name: .redraw, object: nil) } }
+    if let c = p.plan, c.ver == p.version { return c.plan }
+    let l = looksCache[u] ?? nil, q = Plan(h.profile, h.neutral, p.s, l); p.plan = (p.version, l, q); return q }
+  /// small pictures for the grids: debounced while live editing so CPU never fights 120 Hz Metal preview
+  func redraw(_ p: Photo) { guard !p.dirty, p.shot?.thumb != nil else { return }; p.dirty = true; DispatchQueue.main.asyncAfter(deadline: .now() + (windows.isEmpty ? 0.02 : 0.35)) { [self] in p.dirty = false; guard let pic = p.shot?.thumb, let q = plan(p) else { return }; let b = box(p.s), rot = p.rot, live = !windows.isEmpty, file = p.src.cache + ".jpg"; drawing.add { let im = UIImage(pixels: render(pic, q, b, size: nil, space: .sRGB, stride: 4), rot: rot); if !live, let j = im?.jpegData(compressionQuality: 0.85) { try? j.write(to: URL(fileURLWithPath: file)) }; DispatchQueue.main.async { p.thumb = im } } } }
   // MARK: edits
   func prepare(_ l: [Photo], _ s: Obj) { let ids = l.compactMap(\.eid); for p in l { p.s.merge(s); redraw(p) }; engine.prepare(ids, s); l.forEach(keep) }
   func rotate(_ l: [Photo]) { for p in l { p.rot = (p.rot + 1) & 3; if let i = p.eid { engine.rotate(i, p.rot) }; redraw(p); keep(p) } }

@@ -1,4 +1,5 @@
-// The picture on the screen, drawn by the phone's graphics chip: every slider move redraws the whole photo in one pass. Same maths as c/render.c.
+// The picture on the screen, drawn by the phone's graphics chip: every slider move redraws the whole photo in one pass.
+// Zero per-frame buffer allocations, cached 1D/3D LUTs, triple-buffered 120 Hz ProMotion, direct GPU raw shrink & demosaic.
 import MetalKit
 import SwiftUI
 private let shader = """
@@ -15,7 +16,8 @@ static float3 gd(float3 x, int g) { return g == 0 ? x : g == 2 ? pow(x, 1.8) : g
 static float3 m3(constant float *m, float3 v) { return float3(m[0] * v.x + m[1] * v.y + m[2] * v.z, m[3] * v.x + m[4] * v.y + m[5] * v.z, m[6] * v.x + m[7] * v.y + m[8] * v.z); }
 fragment float4 fs(V in [[stage_in]], constant float *u [[buffer(0)]], constant float *t [[buffer(1)]], texture2d<float> raw [[texture(0)]], texture3d<float> hsv [[texture(1)]], texture3d<float> lut [[texture(2)]]) {
   constexpr sampler s(filter::linear, mip_filter::linear, address::clamp_to_edge), hs(filter::linear, s_address::clamp_to_edge, t_address::repeat, r_address::clamp_to_edge), ls(filter::linear, address::clamp_to_edge);
-  float3 c = clamp(m3(u + 26, min(raw.sample(s, in.uv, bias(u[15])).rgb, float3(u[16], u[17], u[18]))) * u[14], 0., 1.);
+  float3 sampled = raw.sample(s, in.uv, bias(u[15])).rgb * float3(u[68], u[69], u[70]);
+  float3 c = clamp(m3(u + 26, min(sampled, float3(u[16], u[17], u[18]))) * u[14], 0., 1.);
   if (u[62] > 0) { float X = max3(c.r, c.g, c.b), d = X - min3(c.r, c.g, c.b), h = d > 0 ? (X == c.r ? (c.g - c.b) / d : X == c.g ? 2 + (c.b - c.r) / d : 4 + (c.r - c.g) / d) : 0; if (h < 0) h += 6; float S = X > 0 ? d / X : 0, v = u[63] > 0 ? E(float3(X)).r : X; float3 D = float3(u[22], u[23], u[24]);
     float3 q = hsv.sample(hs, float3((S * (D.x - 1) + .5) / D.x, h / 6 + .5 / D.y, (v * (D.z - 1) + .5) / D.z)).rgb; h = fmod(h + q.r / 60 + 6, 6); S = clamp(S * q.g, 0., 1.); v = clamp(v * q.b, 0., 1.); if (u[63] > 0) v = L(float3(v)).r; float3 k = clamp(abs(fmod(h + float3(0, 4, 2), 6) - 3) - 1, 0., 1.); c = v * mix(float3(1), k, S); }
   if (u[67] > 0) c = tone(t, 0, c); c = E(c); if (u[65] > 0) c = tone(t, 1, c); c = float3(T(t, 2, c.r), T(t, 3, c.g), T(t, 4, c.b));
@@ -23,27 +25,110 @@ fragment float4 fs(V in [[stage_in]], constant float *u [[buffer(0)]], constant 
   if (u[25] != 1) { float y = dot(c, float3(.2880, .7119, .0001)); c = clamp(y + u[25] * (c - y), 0., 1.); }
   return float4(E(clamp(m3(u + 35, L(c)), 0., 1.)), 1); }
 """
-final class GPU { static let shared = GPU(); let dev: MTLDevice, queue: MTLCommandQueue, format: MTLPixelFormat; private let screen: MTLRenderPipelineState, memory: MTLRenderPipelineState; private var pics: [(id: String, t: MTLTexture)] = [], cubes: [(id: ObjectIdentifier, t: MTLTexture, keep: AnyObject)] = [], none: MTLTexture!; private(set) var frames = 0
+final class GPU { static let shared = GPU(); let dev: MTLDevice, queue: MTLCommandQueue, format: MTLPixelFormat
+  private let screen: MTLRenderPipelineState, memory: MTLRenderPipelineState
+  private let lock = NSLock()
+  private var pics: [(id: String, t: MTLTexture, scale: SIMD3<Float>, inset: CGRect)] = []
+  private var cubes: [(id: ObjectIdentifier, t: MTLTexture, keep: AnyObject)] = []
+  private var curveCache: [(id: ObjectIdentifier, b: MTLBuffer, keep: AnyObject)] = []
+  private var none: MTLTexture!
+  private(set) var frames = 0
+  private var lastFrameT = 0.0
+  private(set) var frameIntervals: [Double] = []
+
   private init?() { guard let d = MTLCreateSystemDefaultDevice(), let q = d.makeCommandQueue() else { return nil }; dev = d; queue = q; format = .bgr10a2Unorm; do { let l = try d.makeLibrary(source: shader, options: nil); func pipe(_ f: MTLPixelFormat) throws -> MTLRenderPipelineState { let p = MTLRenderPipelineDescriptor(); p.vertexFunction = l.makeFunction(name: "vs"); p.fragmentFunction = l.makeFunction(name: "fs"); p.colorAttachments[0].pixelFormat = f; return try d.makeRenderPipelineState(descriptor: p) }; screen = try pipe(format); memory = try pipe(.rgba8Unorm) } catch { NSLog("Negatives: \(error)"); return nil }; none = cube([0, 0, 0], 1, 1, 1) }
+
   private func cube(_ f: UnsafeBufferPointer<Float>, _ w: Int, _ h: Int, _ d: Int) -> MTLTexture? { let k = MTLTextureDescriptor(); k.textureType = .type3D; k.pixelFormat = .rgba16Float; k.width = w; k.height = h; k.depth = d; guard let t = dev.makeTexture(descriptor: k) else { return nil }; var a = [Float16](repeating: 1, count: w * h * d * 4); for i in 0..<(w * h * d) { for c in 0..<3 { a[4 * i + c] = Float16(f[3 * i + c]) } }; t.replace(region: MTLRegionMake3D(0, 0, 0, w, h, d), mipmapLevel: 0, slice: 0, withBytes: a, bytesPerRow: w * 8, bytesPerImage: w * h * 8); return t }
   private func cube(_ a: [Float], _ w: Int, _ h: Int, _ d: Int) -> MTLTexture? { a.withUnsafeBufferPointer { cube($0, w, h, d) } }
-  private func cached(_ o: Cube, _ w: Int, _ h: Int, _ d: Int) -> MTLTexture { let k = ObjectIdentifier(o); if let c = cubes.first(where: { $0.id == k }) { return c.t }; let t = cube(UnsafeBufferPointer(start: o.p, count: o.n), w, h, d) ?? none!; cubes.append((k, t, o)); if cubes.count > 12 { cubes.removeFirst() }; return t }
-  func size(_ id: String) -> Int { pics.first { $0.id == id }.map { max($0.t.width, $0.t.height) } ?? 0 }
-  func drop(_ id: String) { pics.removeAll { $0.id == id } }
-  func trim() { pics = pics.suffix(1).filter { $0.t.width < 3000 } }
+  private func cached(_ o: Cube, _ w: Int, _ h: Int, _ d: Int) -> MTLTexture {
+    lock.lock(); defer { lock.unlock() }
+    let k = ObjectIdentifier(o)
+    if let c = cubes.first(where: { $0.id == k }) { return c.t }
+    let t = cube(UnsafeBufferPointer(start: o.p, count: o.n), w, h, d) ?? none!
+    cubes.append((k, t, o)); if cubes.count > 16 { cubes.removeFirst() }
+    return t }
+
+  /// Shared 3D LUT textures for both screen renderer and GPUPipeline compute shaders
+  func lutTextures(_ p: Plan) -> (hsv: MTLTexture, lut: MTLTexture) {
+    let f = p.prof
+    let hsvT = f.hsv.map { cached($0, Int(f.S), Int(f.H), Int(f.V)) } ?? none!
+    let lutT = p.look.map { cached($0.lut, $0.n, $0.n, $0.n) } ?? none!
+    return (hsvT, lutT) }
+
+  /// Cached 5x4098 1D curve buffer keyed by Plan identity: ZERO per-frame allocation at 120 Hz!
+  func curveBuffer(_ p: Plan) -> MTLBuffer? {
+    lock.lock(); defer { lock.unlock() }
+    let k = ObjectIdentifier(p)
+    if let hit = curveCache.first(where: { $0.id == k }) { return hit.b }
+    let n = 4098
+    guard let b = dev.makeBuffer(length: 5 * n * 4, options: .storageModeShared) else { return nil }
+    let q = b.contents().assumingMemoryBound(to: Float.self)
+    for (i, t) in [p.prof.curve, p.main, p.rgb[0], p.rgb[1], p.rgb[2]].enumerated() {
+      if let t { (q + i * n).update(from: t.p, count: n) }
+    }
+    curveCache.append((k, b, p)); if curveCache.count > 16 { curveCache.removeFirst() }
+    return b }
+
+  func size(_ id: String) -> Int { lock.lock(); defer { lock.unlock() }; return pics.first { $0.id == id }.map { max($0.t.width, $0.t.height) } ?? 0 }
+  func drop(_ id: String) { lock.lock(); defer { lock.unlock() }; pics.removeAll { $0.id == id } }
+  func trim() { lock.lock(); defer { lock.unlock() }; pics = pics.suffix(2).filter { $0.t.width < 3000 }; curveCache = Array(curveCache.suffix(4)) }
+  func resetFrameStats() { lastFrameT = 0; frameIntervals.removeAll(keepingCapacity: true) }
+
   /// make a texture off the main thread, then hand it over with take()
   func texture(_ m: Pic) -> MTLTexture? { let k = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: m.w, height: m.h, mipmapped: true); guard let t = dev.makeTexture(descriptor: k) else { return nil }; t.replace(region: MTLRegionMake2D(0, 0, m.w, m.h), mipmapLevel: 0, withBytes: m.p, bytesPerRow: m.w * 8); if t.mipmapLevelCount > 1, let b = queue.makeCommandBuffer(), let e = b.makeBlitCommandEncoder() { e.generateMipmaps(for: t); e.endEncoding(); b.commit(); b.waitUntilCompleted() }; return t }
-  func take(_ id: String, _ t: MTLTexture) { drop(id); if t.width > 3000 { pics.removeAll { $0.t.width > 3000 } }; pics.append((id, t)); if pics.count > 5 { pics.removeFirst() } }
+  func take(_ id: String, _ t: MTLTexture, scale: SIMD3<Float> = SIMD3<Float>(1, 1, 1), inset: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)) {
+    lock.lock(); defer { lock.unlock() }
+    pics.removeAll { $0.id == id }
+    if t.width > 3000 { pics.removeAll { $0.t.width > 3000 } }
+    pics.append((id, t, scale, inset))
+    // 8 GB Unified Memory easily caches 12 preview textures for instant 0ms roll swiping
+    if pics.count > 12 { pics.removeFirst() } }
+
   static let turns: [[Float]] = [[1, 0, 0, 1, 0, 0], [0, 1, -1, 0, 0, 1], [-1, 0, 0, -1, 1, 1], [0, -1, 1, 0, 1, 0]]
   /// rect: where the picture goes, in 0..1 of the target from the top left
-  private func encode(_ e: MTLRenderCommandEncoder, _ tex: MTLTexture, _ p: Plan, _ src: CGRect, _ rot: Int, _ rect: CGRect, _ sp: Space) { var u = [Float](repeating: 0, count: 68); func put(_ i: Int, _ a: [Double]) { for (k, v) in a.enumerated() { u[i + k] = Float(v) } }; put(0, [2 * rect.minX - 1, 1 - 2 * rect.minY, 2 * rect.width, -2 * rect.height]); put(4, [src.minX, src.minY, src.maxX, src.maxY]); u.replaceSubrange(8..<14, with: GPU.turns[rot & 3]); put(14, [p.e, -0.5]); put(16, p.n); u[19] = Float(p.amount); u[25] = Float(p.sat); put(26, p.M); put(35, sp.matrix); put(44, p.to); put(53, p.from)
-    let f = p.prof; if let h = f.hsv { u[62] = 1; u[63] = f.srgb ? 1 : 0; put(22, [Double(f.S), Double(f.H), Double(f.V)]); e.setFragmentTexture(cached(h, Int(f.S), Int(f.H), Int(f.V)), index: 1) } else { e.setFragmentTexture(none, index: 1) }; if let l = p.look { u[64] = 1; u[20] = l.gamut == 1 ? 1 : 0; u[21] = Float(l.n); u[66] = Float(l.gamma); e.setFragmentTexture(cached(l.lut, l.n, l.n, l.n), index: 2) } else { e.setFragmentTexture(none, index: 2) }; u[65] = p.main == nil ? 0 : 1; u[67] = f.curve == nil ? 0 : 1
-    let n = 4098, b = dev.makeBuffer(length: 5 * n * 4, options: .storageModeShared)!, q = b.contents().assumingMemoryBound(to: Float.self); for (k, t) in [f.curve, p.main, p.rgb[0], p.rgb[1], p.rgb[2]].enumerated() { if let t { (q + k * n).update(from: t.p, count: n) } }; e.setVertexBytes(u, length: 272, index: 0); e.setFragmentBytes(u, length: 272, index: 0); e.setFragmentBuffer(b, offset: 0, index: 1); e.setFragmentTexture(tex, index: 0); e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4) }
-  func draw(_ v: MTKView, _ id: String, _ p: Plan?, _ src: CGRect, _ rot: Int, _ rect: CGRect) { guard let r = v.currentRenderPassDescriptor, let d = v.currentDrawable, let b = queue.makeCommandBuffer(), let e = b.makeRenderCommandEncoder(descriptor: r) else { return }; if let p, let i = pics.firstIndex(where: { $0.id == id }) { let x = pics.remove(at: i); pics.append(x); e.setRenderPipelineState(screen); encode(e, x.t, p, src, rot, rect, .p3); frames += 1 }; e.endEncoding(); b.present(d); b.commit() }
+  private func encode(_ e: MTLRenderCommandEncoder, _ tex: MTLTexture, _ scale: SIMD3<Float>, _ inset: CGRect, _ p: Plan, _ src: CGRect, _ rot: Int, _ rect: CGRect, _ sp: Space) {
+    let eff = CGRect(x: inset.minX + src.minX * inset.width, y: inset.minY + src.minY * inset.height, width: src.width * inset.width, height: src.height * inset.height)
+    var u = [Float](repeating: 0, count: 72)
+    func put(_ i: Int, _ a: [Double]) { for (k, v) in a.enumerated() { u[i + k] = Float(v) } }
+    put(0, [2 * rect.minX - 1, 1 - 2 * rect.minY, 2 * rect.width, -2 * rect.height])
+    put(4, [eff.minX, eff.minY, eff.maxX, eff.maxY])
+    u.replaceSubrange(8..<14, with: GPU.turns[rot & 3])
+    put(14, [p.e, -0.5]); put(16, p.n); u[19] = Float(p.amount); u[25] = Float(p.sat)
+    put(26, p.M); put(35, sp.matrix); put(44, p.to); put(53, p.from)
+    u[68] = scale.x; u[69] = scale.y; u[70] = scale.z
+    let (hsvT, lutT) = lutTextures(p)
+    let f = p.prof
+    if f.hsv != nil { u[62] = 1; u[63] = f.srgb ? 1 : 0; put(22, [Double(f.S), Double(f.H), Double(f.V)]) }
+    if let l = p.look { u[64] = 1; u[20] = l.gamut == 1 ? 1 : 0; u[21] = Float(l.n); u[66] = Float(l.gamma) }
+    u[65] = p.main == nil ? 0 : 1; u[67] = f.curve == nil ? 0 : 1
+    guard let b = curveBuffer(p) else { return }
+    e.setFragmentTexture(hsvT, index: 1); e.setFragmentTexture(lutT, index: 2)
+    e.setVertexBytes(u, length: 72 * 4, index: 0); e.setFragmentBytes(u, length: 72 * 4, index: 0)
+    e.setFragmentBuffer(b, offset: 0, index: 1); e.setFragmentTexture(tex, index: 0)
+    e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4) }
+
+  func draw(_ v: MTKView, _ id: String, _ p: Plan?, _ src: CGRect, _ rot: Int, _ rect: CGRect) {
+    guard let r = v.currentRenderPassDescriptor, let d = v.currentDrawable, let b = queue.makeCommandBuffer(), let e = b.makeRenderCommandEncoder(descriptor: r) else { return }
+    let hit: (id: String, t: MTLTexture, scale: SIMD3<Float>, inset: CGRect)? = {
+      lock.lock(); defer { lock.unlock() }
+      if let i = pics.firstIndex(where: { $0.id == id }) { let x = pics.remove(at: i); pics.append(x); return x }
+      return nil
+    }()
+    if let p, let x = hit {
+      e.setRenderPipelineState(screen)
+      encode(e, x.t, x.scale, x.inset, p, src, rot, rect, .p3)
+      frames += 1
+      let now = ms()
+      if lastFrameT > 0 { let dt = now - lastFrameT; if dt < 200 { frameIntervals.append(dt); if frameIntervals.count > 512 { frameIntervals.removeFirst(128) } } }
+      lastFrameT = now
+    }
+    e.endEncoding(); b.present(d); b.commit() }
+
   /// for the self-test: the same picture in memory, sRGB
-  func read(_ m: Pic, _ p: Plan, _ w: Int, _ h: Int) -> [UInt8] { let k = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: w, height: h, mipmapped: false); k.usage = [.renderTarget, .shaderRead]; k.storageMode = .shared; guard let t = dev.makeTexture(descriptor: k), let s = texture(m), let b = queue.makeCommandBuffer() else { return [] }; let r = MTLRenderPassDescriptor(); r.colorAttachments[0].texture = t; r.colorAttachments[0].loadAction = .clear; r.colorAttachments[0].storeAction = .store; guard let e = b.makeRenderCommandEncoder(descriptor: r) else { return [] }; e.setRenderPipelineState(memory); encode(e, s, p, CGRect(x: 0, y: 0, width: 1, height: 1), 0, CGRect(x: 0, y: 0, width: 1, height: 1), .sRGB); e.endEncoding(); b.commit(); b.waitUntilCompleted(); var o = [UInt8](repeating: 0, count: w * h * 4); t.getBytes(&o, bytesPerRow: w * 4, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0); return o } }
-/// Zoom and position of the picture on the screen, shared by the Metal view and the crop frame above it
-@Observable final class Viewport { static let shared = Viewport(); var sharp = 0; var z = 1.0; var o = CGPoint.zero; var size = CGSize.zero; var cropping = false
+  func read(_ m: Pic, _ p: Plan, _ w: Int, _ h: Int) -> [UInt8] { let k = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba8Unorm, width: w, height: h, mipmapped: false); k.usage = [.renderTarget, .shaderRead]; k.storageMode = .shared; guard let t = dev.makeTexture(descriptor: k), let s = texture(m), let b = queue.makeCommandBuffer() else { return [] }; let r = MTLRenderPassDescriptor(); r.colorAttachments[0].texture = t; r.colorAttachments[0].loadAction = .clear; r.colorAttachments[0].storeAction = .store; guard let e = b.makeRenderCommandEncoder(descriptor: r) else { return [] }; e.setRenderPipelineState(memory); encode(e, s, SIMD3<Float>(1, 1, 1), CGRect(x: 0, y: 0, width: 1, height: 1), p, CGRect(x: 0, y: 0, width: 1, height: 1), 0, CGRect(x: 0, y: 0, width: 1, height: 1), .sRGB); e.endEncoding(); b.commit(); b.waitUntilCompleted(); var o = [UInt8](repeating: 0, count: w * h * 4); t.getBytes(&o, bytesPerRow: w * 4, from: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0); return o } }
+
+/// Zoom and position of the picture on the screen. z & o are @ObservationIgnored so 120 Hz pinch/pan NEVER invalidates SwiftUI view trees!
+@Observable final class Viewport { static let shared = Viewport(); var sharp = 0; @ObservationIgnored var z = 1.0; @ObservationIgnored var o = CGPoint.zero; var size = CGSize.zero; var cropping = false
   /// the part of the photo that is shown, and where (points)
   func place(_ p: Photo) -> (src: CGRect, at: CGRect) { let src = cropping ? CGRect(x: 0, y: 0, width: 1, height: 1) : p.crop, pad = cropping ? 28.0 : 0; guard let h = p.shot, size.width > 0 else { return (src, .zero) }; let w = src.width * Double(h.w), k = src.height * Double(h.h), (iw, ih) = p.rot & 1 == 1 ? (k, w) : (w, k), f = min((size.width - 2 * pad) / iw, (size.height - 2 * pad) / ih) * z; return (src, CGRect(x: (size.width - iw * f) / 2 + o.x, y: (size.height - ih * f) / 2 + o.y, width: iw * f, height: ih * f)) }
   func reset() { z = 1; o = .zero; cropping = false }
@@ -52,26 +137,98 @@ final class GPU { static let shared = GPU(); let dev: MTLDevice, queue: MTLComma
   static func toSensor(_ u: Double, _ v: Double, _ r: Int) -> CGPoint { [CGPoint(x: u, y: v), CGPoint(x: v, y: 1 - u), CGPoint(x: 1 - u, y: 1 - v), CGPoint(x: 1 - v, y: u)][r & 3] }
   static func toScreen(_ a: Double, _ b: Double, _ r: Int) -> CGPoint { [CGPoint(x: a, y: b), CGPoint(x: 1 - b, y: a), CGPoint(x: 1 - a, y: 1 - b), CGPoint(x: b, y: 1 - a)][r & 3] }
   static func turn(_ b: CGRect, _ r: Int, _ f: (Double, Double, Int) -> CGPoint) -> CGRect { let p = f(b.minX, b.minY, r), q = f(b.maxX, b.maxY, r); return CGRect(x: min(p.x, q.x), y: min(p.y, q.y), width: abs(p.x - q.x), height: abs(p.y - q.y)) } }
+
 struct Preview: UIViewRepresentable { let photo: Photo, view: Viewport; var bare = false; var tapped: ((CGPoint) -> Void)?; var swiped: ((Int) -> Void)?; var hold: ((Bool) -> Void)?
   func makeUIView(context c: Context) -> Canvas { Canvas(photo, view) }
-  func updateUIView(_ v: Canvas, context c: Context) { _ = (photo.rot, view.z, view.o, view.cropping, photo.shot?.id, view.size, photo.s.isEmpty); v.bare = bare; v.hold = hold; v.tapped = tapped; v.swiped = swiped; v.show(photo); v.setNeedsDisplay() } }
-final class Canvas: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate { private var photo: Photo; private let port: Viewport; var tapped: ((CGPoint) -> Void)?, swiped: ((Int) -> Void)?, hold: ((Bool) -> Void)?, bare = false; private var asked: [String: Int] = [:], fullTask: Task<Void, Never>?; private weak var pan: UIPanGestureRecognizer?
-  init(_ p: Photo, _ v: Viewport) { photo = p; port = v; super.init(frame: .zero, device: GPU.shared?.dev); colorPixelFormat = GPU.shared?.format ?? .bgra8Unorm; (layer as? CAMetalLayer)?.colorspace = CGColorSpace(name: CGColorSpace.displayP3); clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1); isPaused = true; enableSetNeedsDisplay = true; delegate = self; presentsWithTransaction = false; preferredFramesPerSecond = 120; isMultipleTouchEnabled = true; isAccessibilityElement = true; accessibilityIdentifier = "preview"
+  func updateUIView(_ v: Canvas, context c: Context) { _ = (photo.rot, view.cropping, photo.shot?.id, view.size, photo.version); v.bare = bare; v.hold = hold; v.tapped = tapped; v.swiped = swiped; v.show(photo); v.drawNow() } }
+
+final class Canvas: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate { private var photo: Photo; private let port: Viewport; var tapped: ((CGPoint) -> Void)?, swiped: ((Int) -> Void)?, hold: ((Bool) -> Void)?, bare = false; private var asked: [String: Int] = [:]; private weak var pan: UIPanGestureRecognizer?
+  init(_ p: Photo, _ v: Viewport) { photo = p; port = v; super.init(frame: .zero, device: GPU.shared?.dev); colorPixelFormat = GPU.shared?.format ?? .bgra8Unorm
+    if let ml = layer as? CAMetalLayer { ml.colorspace = CGColorSpace(name: CGColorSpace.displayP3); ml.maximumDrawableCount = 3; ml.presentsWithTransaction = false }
+    clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1); isPaused = true; enableSetNeedsDisplay = false; delegate = self; presentsWithTransaction = false; preferredFramesPerSecond = 120; isMultipleTouchEnabled = true; isAccessibilityElement = true; accessibilityIdentifier = "preview"
     let a = UIPinchGestureRecognizer(target: self, action: #selector(pinch)), b = UIPanGestureRecognizer(target: self, action: #selector(drag)), d = UITapGestureRecognizer(target: self, action: #selector(double)), t = UITapGestureRecognizer(target: self, action: #selector(tap)), h = UILongPressGestureRecognizer(target: self, action: #selector(press)); h.minimumPressDuration = 0.35; d.numberOfTapsRequired = 2; t.require(toFail: d); for g in [a, b, d, t, h] { g.delegate = self; addGestureRecognizer(g) }; pan = b
-    NotificationCenter.default.addObserver(forName: .redraw, object: nil, queue: .main) { [weak self] _ in self?.setNeedsDisplay() } }
+    NotificationCenter.default.addObserver(forName: .redraw, object: nil, queue: .main) { [weak self] _ in self?.drawNow() } }
   required init(coder: NSCoder) { fatalError() }
+  func drawNow() { if window != nil, bounds.width > 0, bounds.height > 0 { draw() } }
   func gestureRecognizer(_ a: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith b: UIGestureRecognizer) -> Bool { a.view === self && b.view === self }
-  override func layoutSubviews() { super.layoutSubviews(); if port.size != bounds.size { let s = bounds.size; DispatchQueue.main.async { [self] in port.size = s; port.clamp(photo); setNeedsDisplay() } } }
-  func show(_ p: Photo) { photo = p; accessibilityLabel = p.title; want() }
-  /// the small picture first, at once; then the sharp one; every pixel when you look closely
-  private func want() { let p = photo; guard let g = GPU.shared, let e = Model.shared.engine, let i = p.eid else { return }; let have = g.size(p.id), sharp = port.z * contentScaleFactor * max(port.place(p).at.width, port.place(p).at.height) / max(1, port.z), all = max(p.shot!.w, p.shot!.h), need = have == 0 ? 1 : have < 1400 ? 2 : sharp * (all > 0 ? 1 / max(0.05, max(p.crop.width, p.crop.height)) : 1) > 2600 && have < 3000 && all > 3000 ? 3 : 0; if need == 0 || (asked[p.id] ?? 0) >= need { return }; asked[p.id] = need
-    Task { @MainActor [weak self] in if need == 3 { try? await Task.sleep(nanoseconds: 250_000_000); if self?.photo != p || self?.port.z ?? 1 <= 1.2 { self?.asked[p.id] = 2; return } }; do { let m = need == 1 ? try await e.small(i) : need == 2 ? try await e.pixels(p.src) : try await e.full(p.src).0; let t = await Task.detached { g.texture(m) }.value; self?.asked[p.id] = nil; if let t, self?.photo == p || need < 3 { g.take(p.id, t); self?.port.sharp = t.width; self?.setNeedsDisplay(); self?.want() } } catch { self?.asked[p.id] = 9; if p.failed == nil, !p.roll.gone { Model.shared.say(p.name + ": " + error.localizedDescription) } } } }
-  func mtkView(_ v: MTKView, drawableSizeWillChange s: CGSize) { setNeedsDisplay() }
+  override func layoutSubviews() { super.layoutSubviews(); if port.size != bounds.size { let s = bounds.size; DispatchQueue.main.async { [self] in port.size = s; port.clamp(photo); drawNow() } } }
+  func show(_ p: Photo) { let changed = (photo !== p); photo = p; accessibilityLabel = p.title; want(); if changed { prewarmNeighbors(p) } }
+
+  /// Quietly pre-warm the next and previous photos' GPU textures so swiping across a roll is 0ms instant at 120 Hz
+  private func prewarmNeighbors(_ p: Photo) {
+    guard let g = GPU.shared, let e = Model.shared.engine else { return }
+    let list = p.roll.photos
+    guard let idx = list.firstIndex(of: p) else { return }
+    for d in [1, -1] where list.indices.contains(idx + d) {
+      let q = list[idx + d]
+      guard let qi = q.eid, g.size(q.id) == 0, asked[q.id] == nil else { continue }
+      asked[q.id] = 1
+      Task.detached(priority: .utility) { [weak self] in
+        if let m = try? await e.small(qi), let t = g.texture(m) {
+          g.take(q.id, t)
+        }
+        await MainActor.run { self?.asked[q.id] = nil }
+      }
+    }
+  }
+
+  /// Small picture first at once; then GPU-shrunk 2200px sharp; then GPU-demosaiced full-sensor texture on deep zoom (ZERO CPU bounce!)
+  private func want() {
+    let p = photo
+    guard let g = GPU.shared, let e = Model.shared.engine, let i = p.eid else { return }
+    let have = g.size(p.id)
+    let sharp = port.z * contentScaleFactor * max(port.place(p).at.width, port.place(p).at.height) / max(1, port.z)
+    let all = max(p.shot!.w, p.shot!.h)
+    let need = have == 0 ? 1 : have < 1400 ? 2 : sharp * (all > 0 ? 1 / max(0.05, max(p.crop.width, p.crop.height)) : 1) > 2600 && have < 3000 && all > 3000 ? 3 : 0
+    if need == 0 || (asked[p.id] ?? 0) >= need { return }
+    asked[p.id] = need
+    Task { @MainActor [weak self] in
+      if need == 3 {
+        try? await Task.sleep(nanoseconds: 180_000_000)
+        if self?.photo != p || self?.port.z ?? 1 <= 1.2 { self?.asked[p.id] = 2; return }
+      }
+      do {
+        var tex: MTLTexture?, scale = SIMD3<Float>(1, 1, 1), inset = CGRect(x: 0, y: 0, width: 1, height: 1)
+        if need == 1 {
+          let m = try await e.small(i)
+          tex = await Task.detached { g.texture(m) }.value
+        } else if need == 2 {
+          if let gp = GPUPipeline.shared {
+            tex = (try? await e.raw.run(urgent: true) { try e.withRawSensor(p.src.file) { s, _ in gp.shrinkTexture(s, maxLong: Int(Engine.BIG)) } }) ?? nil
+          }
+          if tex == nil { let m = try await e.pixels(p.src); tex = await Task.detached { g.texture(m) }.value }
+        } else {
+          if let gp = GPUPipeline.shared {
+            if let res = (try? await e.raw.run(urgent: true) { try e.withRawSensor(p.src.file) { s, info -> (MTLTexture, SIMD3<Float>, CGRect)? in
+              guard let dm = gp.demosaicTexture(s, best: false, mipmapped: true) else { return nil }
+              let ic = CGRect(x: Double(info.crop[0]) / Double(info.w), y: Double(info.crop[1]) / Double(info.h), width: Double(info.crop[2]) / Double(info.w), height: Double(info.crop[3]) / Double(info.h))
+              return (dm.tex, dm.scale, ic)
+            } }) ?? nil {
+              tex = res.0; scale = res.1; inset = res.2
+            }
+          }
+          if tex == nil { let m = try await e.full(p.src).0; tex = await Task.detached { g.texture(m) }.value }
+        }
+        self?.asked[p.id] = nil
+        if let tex, self?.photo == p || need < 3 {
+          g.take(p.id, tex, scale: scale, inset: inset)
+          self?.port.sharp = tex.width
+          self?.drawNow()
+          self?.want()
+        }
+      } catch {
+        self?.asked[p.id] = 9
+        if p.failed == nil, !p.roll.gone { Model.shared.say(p.name + ": " + error.localizedDescription) }
+      }
+    }
+  }
+
+  func mtkView(_ v: MTKView, drawableSizeWillChange s: CGSize) { drawNow() }
   func draw(in v: MTKView) { guard UIApplication.shared.applicationState != .background, bounds.width > 0 else { return }; let a = port.place(photo), W = bounds.width, H = bounds.height; GPU.shared?.draw(self, photo.id, bare ? photo.shot.map { Plan($0.profile, $0.neutral, photo.s.only(["WhiteBalance", "Temperature", "Tint"]), nil) } : Model.shared.plan(photo), a.src, photo.rot, CGRect(x: a.at.minX / W, y: a.at.minY / H, width: a.at.width / W, height: a.at.height / H)); if port.z > 1.2 { want() } }
-  @objc private func pinch(_ g: UIPinchGestureRecognizer) { if port.cropping { return }; port.zoom(photo, g.location(in: self), g.scale); g.scale = 1; setNeedsDisplay() }
-  @objc private func drag(_ g: UIPanGestureRecognizer) { if port.cropping { return }; let t = g.translation(in: self); if port.z > 1 || g.numberOfTouches > 1 { port.o.x += t.x; port.o.y += t.y; g.setTranslation(.zero, in: self); port.clamp(photo); setNeedsDisplay() } else if g.state == .ended, abs(t.x) > 50, abs(t.x) > 1.5 * abs(t.y) { swiped?(t.x < 0 ? 1 : -1) } }
+  @objc private func pinch(_ g: UIPinchGestureRecognizer) { if port.cropping { return }; port.zoom(photo, g.location(in: self), g.scale); g.scale = 1; drawNow() }
+  @objc private func drag(_ g: UIPanGestureRecognizer) { if port.cropping { return }; let t = g.translation(in: self); if port.z > 1 || g.numberOfTouches > 1 { port.o.x += t.x; port.o.y += t.y; g.setTranslation(.zero, in: self); port.clamp(photo); drawNow() } else if g.state == .ended, abs(t.x) > 50, abs(t.x) > 1.5 * abs(t.y) { swiped?(t.x < 0 ? 1 : -1) } }
   @objc private func double(_ g: UITapGestureRecognizer) { if port.cropping || tapped != nil { return }; let at = g.location(in: self), from = port.z, to = from > 1 ? 1 : 3.0; animate(from, to, at) }
-  private func animate(_ a: Double, _ b: Double, _ at: CGPoint) { let t0 = CACurrentMediaTime(); let l = Link { [weak self] in guard let self else { return false }; let k = min(1, (CACurrentMediaTime() - t0) / 0.22), e = 1 - pow(1 - k, 3), z = a + (b - a) * e; port.zoom(photo, at, z / port.z); setNeedsDisplay(); return k < 1 }; l.start() }
+  private func animate(_ a: Double, _ b: Double, _ at: CGPoint) { let t0 = CACurrentMediaTime(); let l = Link { [weak self] in guard let self else { return false }; let k = min(1, (CACurrentMediaTime() - t0) / 0.22), e = 1 - pow(1 - k, 3), z = a + (b - a) * e; port.zoom(photo, at, z / port.z); drawNow(); return k < 1 }; l.start() }
   /// hold to see the negative
   @objc private func press(_ g: UILongPressGestureRecognizer) { if port.cropping || tapped != nil { return }; if g.state == .began { hold?(true) } else if g.state == .ended || g.state == .cancelled { hold?(false) } }
   @objc private func tap(_ g: UITapGestureRecognizer) { let q = g.location(in: self), a = port.place(photo).at, u = (q.x - a.minX) / a.width, v = (q.y - a.minY) / a.height; if let f = tapped, a.contains(q) { let c = port.place(photo).src, s = Viewport.toSensor(u, v, photo.rot); f(CGPoint(x: c.minX + s.x * c.width, y: c.minY + s.y * c.height)) } } }

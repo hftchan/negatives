@@ -1,4 +1,5 @@
-// The self-test app: goes through everything by itself, writes down what happened and sends it to the mini PC. If iOS stops the app, it goes on with the next step.
+// The self-test app: goes through every feature and runs the iPhone 15 Pro Hardware Potential & Optimization Lab
+// (A17 Pro GPU roofline, CPU core scaling, GPU vs CPU demosaic/develop shootout, 120Hz frame pacing, concurrency sweep, 100% offline verification).
 import ImageIO
 import Photos
 import SwiftUI
@@ -15,11 +16,12 @@ import SwiftUI
     UIApplication.shared.isIdleTimerDisabled = true; Task { @MainActor in m.start()
       // the public build has no address inside: wait until it is typed in and the plug-in is here
       if m.server.isEmpty { now = "Waiting for the mini PC address"; await until(.infinity) { m.phase == .ready } }
-      for i in from..<steps.count { now = steps[i].0; state["i"] = J(i); state["cur"] = .str(now); save(); let t = ms(); var ok: Bool? = false, info: Obj = [:]; do { (ok, info) = try await steps[i].1() } catch { info = ["error": .str(error.localizedDescription)] }; info["MB"] = J(memory()); rows.append(Row(id: i + 1, step: now, ok: ok, took: ms() - t, info: info)); add(i, ok, ms() - t, info) }
+      for i in from..<steps.count { now = steps[i].0; state["i"] = J(i); state["cur"] = .str(now); save(); let t = ms(); var ok: Bool? = false, info: Obj = [:]; do { (ok, info) = try await steps[i].1() } catch { info = ["error": .str(error.localizedDescription)] }; info["MB"] = J(memory()); info["thermal"] = .str(thermalName()); rows.append(Row(id: i + 1, step: now, ok: ok, took: ms() - t, info: info)); add(i, ok, ms() - t, info) }
       now = ""; done = true; state["done"] = true; save(); let b = Data(J.obj(state).text.utf8); _ = await Task.detached { [run] in Reply.post("/report?run=\(run)&name=log.json", b) }.value; let s = "native self-test: \(rows.filter { $0.ok == true }.count) of \(rows.count) passed; not passed: " + rows.filter { $0.ok == false }.map { "\($0.id) \($0.step) \(J.obj($0.info).text)" }.joined(separator: "; "); _ = await Task.detached { Reply.post("/log", Data(s.utf8)) }.value; open = true } }
   private func add(_ i: Int, _ ok: Bool?, _ t: Double, _ info: Obj) { var o: Obj = ["n": J(i + 1), "step": .str(steps[i].0), "ok": ok.map { .bool($0) } ?? .null, "took": J(Int(t))]; o.merge(info); state["log"] = .arr((state["log"]?.array ?? []) + [.obj(o)]); state["i"] = J(i); save() }
   private func save() { try? Data(J.obj(state).text.utf8).write(to: URL(fileURLWithPath: dir + "/state.json"), options: .atomic) }
   private func memory() -> Int { var i = task_vm_info_data_t(), n = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / 4); let r = withUnsafeMutablePointer(to: &i) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(n)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &n) } }; return r == KERN_SUCCESS ? Int(i.phys_footprint >> 20) : 0 }
+  private func thermalName() -> String { switch ProcessInfo.processInfo.thermalState { case .nominal: return "nominal"; case .fair: return "fair"; case .serious: return "serious"; case .critical: return "critical"; @unknown default: return "unknown" } }
   // MARK: helpers
   @discardableResult private func until(_ s: Double, _ f: @MainActor () -> Bool) async -> Bool { let t = ms(); while !f() { if ms() - t > s * 1000 { return false }; try? await Task.sleep(nanoseconds: 20_000_000) }; return true }
   private func pause(_ s: Double) async { try? await Task.sleep(nanoseconds: UInt64(s * 1e9)) }
@@ -29,9 +31,11 @@ import SwiftUI
   private func need() throws -> Photo { guard let p = roll?.photos.first(where: { $0.shot != nil }) else { throw Fail("no photo is loaded") }; return p }
   private func bytes(_ i: CGImage) -> [UInt8] { var a = [UInt8](repeating: 0, count: 64 * 64 * 4); let c = CGContext(data: &a, width: 64, height: 64, bitsPerComponent: 8, bytesPerRow: 256, space: Space.sRGB.cg, bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue)!; c.interpolationQuality = .high; c.draw(i, in: CGRect(x: 0, y: 0, width: 64, height: 64)); return a }
   private func diff(_ a: [UInt8], _ b: [UInt8]) -> (Double, Int) { var s = 0, x = 0, n = 0; for i in 0..<min(a.count, b.count) where i & 3 != 3 { let d = abs(Int(a[i]) - Int(b[i])); s += d; x = max(x, d); n += 1 }; return (Double(s) / Double(max(1, n)), x) }
+  private func diffRGB(_ a: Data, _ b: Data) -> (Double, Int) { var s = 0, x = 0, n = 0; let m = min(a.count, b.count); a.withUnsafeBytes { ab in b.withUnsafeBytes { bb in for i in 0..<m where (i & 3) != 3 { let d = abs(Int(ab[i]) - Int(bb[i])); s += d; if d > x { x = d }; n += 1 } } }; return (Double(s) / Double(max(1, n)), x) }
   private func fresh(_ n: Int) throws -> Roll { let r = Roll("selftest", "Harbour, August"); m.rolls.insert(r, at: 0); return r }
   private func fetch(_ n: String, _ to: String) async throws { let ok = await Task.detached { () -> Int32 in nr_net_file("/files/" + n, to) }.value; if ok != 1 { throw Fail("\(n) could not be fetched from the mini PC") } }
   private func round1(_ v: Double) -> J { .num((v * 10).rounded() / 10) }
+  private func round2(_ v: Double) -> J { .num((v * 100).rounded() / 100) }
   // MARK: the steps
   @ObservationIgnored private lazy var steps: [(String, @MainActor () async throws -> (Bool?, Obj))] = [
     ("The app starts with the plug-in", { [self] in let t = ms(); await until(90) { m.phase == .ready || m.phase == .address || { if case .failed = m.phase { return true } else { return false } }() }; return (m.phase == .ready, ["phase": .str("\(m.phase)"), "ms": J(Int(ms() - t)), "ios": .str(UIDevice.current.systemVersion), "cores": J(ProcessInfo.processInfo.activeProcessorCount), "GB": round1(Double(ProcessInfo.processInfo.physicalMemory) / 1e9), "memoryLimitMB": J(Int(os_proc_available_memory() >> 20)), "gpu": .str(GPU.shared?.dev.name ?? "none")]) }),
@@ -40,8 +44,8 @@ import SwiftUI
     ("Photos are read", { [self] in guard let r = roll else { throw Fail("no roll") }; let t = ms(); m.arrived(r, last: true); await until(90) { r.coming == 0 && !r.photos.isEmpty && r.photos.allSatisfy { $0.shot != nil || $0.failed != nil } }; let e = ms() - t; await until(5) { r.photos.allSatisfy { $0.thumb != nil } }; let bad = r.photos.compactMap(\.failed); return (r.photos.count == 2 && bad.isEmpty, ["msTwo": J(Int(e)), "failed": .str(bad.joined(separator: ", ")), "camera": .str(r.photos.first?.shot?.info.model ?? "")]) }),
     ("Graphics chip and processor draw the same", { [self] in let p = try need(); guard let g = GPU.shared, let q = m.plan(p), let i = p.eid else { throw Fail("no Metal") }; let pic = try await m.engine.small(i), t = ms(), a = g.read(pic, q, pic.w, pic.h), tg = ms() - t, t2 = ms(), b = render(pic, q, [0, 0, 1, 1], size: nil, space: .sRGB, stride: 4), d = diff(a, [UInt8](b.a)); return (!a.isEmpty && d.0 < 1 && d.1 < 40, ["mean": .num((d.0 * 1000).rounded() / 1000), "max": J(d.1), "gpuMs": round1(tg), "cpuMs": round1(ms() - t2), "size": .str("\(pic.w)x\(pic.h)")]) }),
     ("The photo opens and is sharp", { [self] in let p = try need(), t = ms(); m.path = [.roll(p.roll)]; await pause(0.8); m.edit(p); await until(20) { (GPU.shared?.size(p.id) ?? 0) > 0 }; let first = ms() - t - 800; await until(30) { (GPU.shared?.size(p.id) ?? 0) >= 1900 }; let n = GPU.shared?.size(p.id) ?? 0; return (n >= 1900, ["firstMs": J(Int(first)), "sharpMs": J(Int(ms() - t - 800)), "pixels": J(n)]) }),
-    ("Zoom and movement are smooth", { [self] in let p = try need(), v = Viewport.shared, f0 = GPU.shared?.frames ?? 0, t = ms(); var ticks = 0; await withCheckedContinuation { (k: CheckedContinuation<Void, Never>) in let l = Link { ticks += 1; let e = (ms() - t) / 2000; v.zoom(p, CGPoint(x: v.size.width * (0.5 + 0.3 * sin(e * 9)), y: v.size.height / 2), (1 + sin(e * 12)) * 2 / v.z + 0.01); NotificationCenter.default.post(name: .redraw, object: nil); if e < 1 { return true }; k.resume(); return false }; l.start() }; let fps = Double((GPU.shared?.frames ?? 0) - f0) / (ms() - t) * 1000; v.reset(); return (fps > (sim ? 5 : 50), ["fps": round1(fps), "screenTicks": J(ticks)]) }),
-    ("Looking closely shows every pixel", { [self] in let p = try need(), v = Viewport.shared; guard max(p.shot!.w, p.shot!.h) > 3000 else { return (nil, [:]) }; let t = ms(); v.zoom(p, CGPoint(x: v.size.width / 2, y: v.size.height / 2), 6); await until(60) { (GPU.shared?.size(p.id) ?? 0) > 3000 }; let n = GPU.shared?.size(p.id) ?? 0, e = ms() - t; await shot("4-zoom"); v.reset(); return (n > 3000, ["ms": J(Int(e)), "pixels": J(n)]) }),
+    ("Zoom and movement are smooth (120Hz)", { [self] in let p = try need(), v = Viewport.shared; GPU.shared?.resetFrameStats(); let f0 = GPU.shared?.frames ?? 0, t = ms(); var ticks = 0; await withCheckedContinuation { (k: CheckedContinuation<Void, Never>) in let l = Link { ticks += 1; let e = (ms() - t) / 2000; v.zoom(p, CGPoint(x: v.size.width * (0.5 + 0.3 * sin(e * 9)), y: v.size.height / 2), (1 + sin(e * 12)) * 2 / v.z + 0.01); NotificationCenter.default.post(name: .redraw, object: nil); if e < 1 { return true }; k.resume(); return false }; l.start() }; let dt = ms() - t, fps = Double((GPU.shared?.frames ?? 0) - f0) / dt * 1000; let iv = (GPU.shared?.frameIntervals ?? []).sorted(); let p50 = iv.isEmpty ? 0 : iv[iv.count / 2], p95 = iv.isEmpty ? 0 : iv[Int(Double(iv.count - 1) * 0.95)], p99 = iv.isEmpty ? 0 : iv[Int(Double(iv.count - 1) * 0.99)], dropped = iv.filter { $0 > 10.5 }.count; v.reset(); return (fps > (sim ? 5 : 90), ["fps": round1(fps), "screenTicks": J(ticks), "p50Ms": round1(p50), "p95Ms": round1(p95), "p99Ms": round1(p99), "dropped": J(dropped)]) }),
+    ("Looking closely shows every pixel", { [self] in let p = try need(), v = Viewport.shared; guard max(p.shot!.w, p.shot!.h) > 3000 else { return (nil, [:]) }; let t = ms(); v.zoom(p, CGPoint(x: v.size.width / 2, y: v.size.height / 2), 6); NotificationCenter.default.post(name: .redraw, object: nil); await until(60) { (GPU.shared?.size(p.id) ?? 0) > 3000 }; let n = GPU.shared?.size(p.id) ?? 0, e = ms() - t; await shot("4-zoom"); v.reset(); return (n > 3000, ["ms": J(Int(e)), "pixels": J(n)]) }),
     ("Border white balance", { [self] in let p = try need(), s = try await m.engine.pickWhite(p.eid!, 0.5, 0.5); m.pickBorder(p, 0.5, 0.5, all: false); let ok = await until(5) { p.s["WhiteBalance"]?.string == "Custom" }; await pause(0.3); m.prepare([p], ["WhiteBalance": "As Shot"]); return (ok && num(s, "Temperature") >= 2000, ["K": .num(num(s, "Temperature")), "tint": .num(num(s, "Tint"))]) }),
     ("Rotate and crop", { [self] in let p = try need(), was = p.rot, z = p.pixels; m.rotate([p]); let turned = p.pixels == (z.1, z.0); for _ in 0..<3 { m.rotate([p]) }; m.prepare([p], ["CropLeft": 0.1, "CropRight": 0.9, "CropTop": 0.1, "CropBottom": 0.9]); await pause(0.5); let c = p.pixels; return (turned && p.rot == was && abs(Double(c.0) / Double(z.0) - 0.8) < 0.01, ["full": .str("\(z.0)x\(z.1)"), "cropped": .str("\(c.0)x\(c.1)")]) }),
     ("The plug-in window opens", { [self] in let p = try need(), l = p.roll.photos.filter { $0.shot != nil }; await shot("3-photo"); for k in ["crop", "border"] { NotificationCenter.default.post(name: .tool, object: k); await shot("3-" + k); NotificationCenter.default.post(name: .tool, object: ""); await pause(0.6) }; let t = ms(); m.convert(l, active: p); await until(60) { m.panel != nil }; let e = ms() - t; guard let w = m.panel else { throw Fail("no window; " + m.lastError + (m.windows.isEmpty ? "" : " another window: " + m.windows[0].title)) }; await until(20) { !m.plugBusy && convertButton != nil }; let e2 = ms() - t; await shot("5-convert"); return (convertButton != nil, ["ms": J(Int(e)), "labelsMs": J(Int(e2)), "controls": J(w.nodes.count), "title": .str(w.title)]) }),
@@ -49,8 +53,8 @@ import SwiftUI
     ("A slider changes the photo at once", { [self] in let f = { [self] in m.panel?.find { $0.kind == "slider" && !$0.hidden && !$0.off && ($0.s["max"]?.number ?? 0) >= 20 } }; await until(10) { f() != nil }; guard let s = f() else { throw Fail("no slider") }; let p = try need(), was = J.obj(p.s).text, v0 = s.value, t = ms(); var n = 0; for k in 1...20 { let v = Double(k); s.held = true; s.slide(v); await until(3) { !s.busy }; n += 1 }; s.held = false; let e = (ms() - t) / Double(n), changed = J.obj(p.s).text != was; s.slide(v0); await until(3) { !s.busy }; return (changed, ["msPerStep": round1(e)]) }),
     ("Every tab of the window", { [self] in guard let w = m.panel, let t = w.tabs else { return (nil, ["note": "no tabs"]) }; let was = t.index; for i in 1...t.kids.count where i != was { t.s["index"] = J(i); t.send(J(i)); await pause(0.4); await shot("7-tab\(i)") }; t.s["index"] = J(was); t.send(J(was)); return (true, ["tabs": J(t.kids.count)]) }),
     ("Cancel puts everything back", { [self] in let p = try need(); m.engine.close("cancel"); let ok = await until(20) { m.windows.isEmpty && !m.plugBusy }; await until(5) { !p.done }; return (ok && !p.done, ["error": .str(m.lastError)]) }),
-    ("Every format is written and read back", { [self] in let p = try need(), i = p.eid!, ref = bytes(UIImage(pixels: try await { let v = try await m.engine.preview(i, size: nil); var a = Data(count: v.w * v.h * 4); for k in 0..<(v.w * v.h) { for c in 0..<3 { a[4 * k + c] = v.a[3 * k + c] } }; return Pixels(w: v.w, h: v.h, a: a) }())!.cgImage!); var o: Obj = [:], good = true
-      for f in Format.available where f != .dng { for b in f.depths { var x = ExportOptions(); x.format = f; x.depth[f.rawValue] = b; x.long = 1200; x.sharpen = 0; let u = try await m.write(p, x, number: 1), d = try Data(contentsOf: u), (r, z) = read(d); if sim { try? d.write(to: URL(fileURLWithPath: dir + "/sample\(b)." + f.ext)) }; let e = r.map { diff(bytes(upright($0, p)), ref) }; let ok = (e?.0 ?? 99) < 5; if !ok { good = false }; o["\(f.ext)\(b)"] = .str("\(d.count >> 10) KB" + (z.map { " \($0)" } ?? " unreadable") + (e.map { " diff \(($0.0 * 10).rounded() / 10)" } ?? "")) } }; var x = ExportOptions(); x.format = .jxl; x.lossless = true; x.long = 1200; let u = try await m.write(p, x, number: 1); o["jxlLossless"] = .str("\(((try? Data(contentsOf: u))?.count ?? 0) >> 10) KB"); return (good, o) }),
+    ("Every format is written and read back", { [self] in let p = try need(), i = p.eid!, ref = bytes(UIImage(pixels: try await { let v = try await m.engine.previewRGBA(i, size: nil); return v }())!.cgImage!); var o: Obj = [:], good = true
+      for f in Format.available where f != .dng { for b in f.depths { var x = ExportOptions(); x.format = f; x.depth[f.rawValue] = b; x.long = 1200; x.sharpen = 0; let t0 = ms(), u = try await m.write(p, x, number: 1), dt = Int(ms() - t0), d = try Data(contentsOf: u), (r, z) = read(d); if sim { try? d.write(to: URL(fileURLWithPath: dir + "/sample\(b)." + f.ext)) }; let e = r.map { diff(bytes(upright($0, p)), ref) }; let ok = (e?.0 ?? 99) < 5; if !ok { good = false }; o["\(f.ext)\(b)"] = .str("\(dt)ms \(d.count >> 10)KB" + (z.map { " \($0)" } ?? " unreadable") + (e.map { " diff \(($0.0 * 10).rounded() / 10)" } ?? "")) } }; var x = ExportOptions(); x.format = .jxl; x.lossless = true; x.long = 1200; let t0 = ms(), u = try await m.write(p, x, number: 1); o["jxlLossless"] = .str("\(Int(ms() - t0))ms \(((try? Data(contentsOf: u))?.count ?? 0) >> 10)KB"); return (good, o) }),
     ("Full size, best quality", { [self] in let p = try need(); var x = ExportOptions(); x.format = .tiff; let t = ms(), u = try await m.write(p, x, number: 1), e = ms() - t, d = try Data(contentsOf: u, options: .alwaysMapped), s = CGImageSourceCreateWithData(d as CFData, nil).flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [CFString: Any] } ?? [:], w = s[kCGImagePropertyPixelWidth] as? Int ?? 0, h = s[kCGImagePropertyPixelHeight] as? Int ?? 0, dep = s[kCGImagePropertyDepth] as? Int ?? 0; let ex = (s[kCGImagePropertyExifDictionary] as? [CFString: Any])?[kCGImagePropertyExifDateTimeOriginal] as? String; return (abs(w - p.pixels.0) < 3 && abs(h - p.pixels.1) < 3 && dep == 16, ["ms": J(Int(e)), "size": .str("\(w)x\(h) \(dep) bit"), "MBfile": J(d.count >> 20), "taken": .str(ex ?? "missing"), "colours": .str(s[kCGImagePropertyProfileName] as? String ?? "")]) }),
     ("DNG for Lightroom", { [self] in let p = try need(); var x = ExportOptions(); x.format = .dng; let t = ms(), u = try await m.write(p, x, number: 1), e = ms() - t, d = try Data(contentsOf: u, options: .alwaysMapped); guard let s = CGImageSourceCreateWithData(d as CFData, nil) else { throw Fail("iOS cannot read it") }; let k = CGImageSourceCopyPropertiesAtIndex(s, 0, nil) as? [CFString: Any] ?? [:]; return (k[kCGImagePropertyPixelWidth] != nil, ["ms": J(Int(e)), "MBfile": J(d.count >> 20), "type": .str(CGImageSourceGetType(s) as String? ?? ""), "iosReads": .str("\(k[kCGImagePropertyPixelWidth] ?? 0)x\(k[kCGImagePropertyPixelHeight] ?? 0)")]) }),
     ("The export screen", { [self] in let p = try need(); var o = ExportOptions(); o.format = .jxl; o.store(); m.choosing = p.roll.photos; await shot("8-export"); ExportOptions().store(); await pause(0.5); m.choosing = nil; await pause(0.8); return (true, [:]) }),
@@ -58,6 +62,134 @@ import SwiftUI
     ("Edits are kept", { [self] in let p = try need(); m.keep(p); await pause(1.2); await until(5) { p.snap != nil }; let f = try J(parse: Data(contentsOf: URL(fileURLWithPath: Model.dir("d/s/selftest.json")))), t = f["photos"][p.name]["snap"].string ?? "", s = try await m.engine.add(p.src, rot: p.rot, snap: t); await pause(0.3); let again = await m.engine.snap([s.id])[s.id]; m.engine.remove(s.id); return (t.count > 10 && again?.sorted() == t.sorted(), ["characters": J(t.count)]) }),
     ("A whole roll of 36", { [self] in guard let r = roll else { throw Fail("no roll") }; let d = Model.dir("d/raw/selftest"), src = r.photos.map(\.src.file); for k in r.photos.count..<36 { try? FileManager.default.copyItem(atPath: src[k % src.count], toPath: d + String(format: "/DSCF1%02d.raf", k)) }; let t = ms(); m.arrived(r, last: true); await until(300) { r.coming == 0 && r.photos.allSatisfy { $0.shot != nil || $0.failed != nil } }; let e = ms() - t; for (k, p) in r.photos.enumerated() where k % 5 == 3 && p.shot != nil { m.rotate([p]) }; m.path = [.roll(r)]; m.current = nil; await until(10) { r.photos.allSatisfy { $0.thumb != nil } }; let bad = r.photos.filter { $0.failed != nil }.count; await shot("2-roll"); NotificationCenter.default.post(name: .tool, object: "select"); await shot("2-select"); NotificationCenter.default.post(name: .tool, object: ""); m.path = []; await pause(0.5); await shot("1-rolls"); return (r.photos.count == 36 && bad == 0, ["ms": J(Int(e)), "perPhoto": J(Int(e / 34)), "failed": J(bad)]) }),
     ("Exporting ten", { [self] in guard let r = roll else { throw Fail("no roll") }; let l = Array(r.photos.filter { $0.shot != nil }.prefix(10)); var x = ExportOptions(); x.long = 2048; let j = ExportJob(l, x, .files), t = ms(); await m.produce(j); return (j.failed.isEmpty && j.files.count == l.count, ["perPhotoMs": J(Int((ms() - t) / Double(max(1, l.count)))), "failed": .str(j.failed.first ?? "")]) }),
+    // MARK: Hardware Potential & Optimization Lab
+    ("Lab 1: A17 Pro GPU Roofline & UMA Bandwidth", { [self] in
+      guard let gp = GPUPipeline.shared else { return (nil, ["note": "no Metal"]) }
+      let roof = await Task.detached { gp.benchmarkRoofline() }.value
+      let cpuBW = await Task.detached { () -> Double in
+        let sz = 32 << 20
+        guard let a = malloc(sz), let b = malloc(sz) else { return 0 }
+        defer { free(a); free(b) }
+        memset(a, 1, sz)
+        let t0 = ms()
+        for _ in 0..<8 { memcpy(b, a, sz) }
+        let sec = max(1e-5, (ms() - t0) / 1000.0)
+        return Double(sz * 2 * 8) / sec / 1e9
+      }.value
+      return (roof.umaGBps > 0, ["fp16TFLOPS": round2(roof.fp16TFLOPS), "fp32TFLOPS": round2(roof.fp32TFLOPS), "gpuGBps": round1(roof.umaGBps), "cpuGBps": round1(cpuBW)])
+    }),
+    ("Lab 2: CPU Core Scaling (P-cores vs E-cores)", { [self] in
+      let p = try need(), q = m.plan(p)!, pic = try await m.engine.small(p.eid!)
+      let cores = ProcessInfo.processInfo.activeProcessorCount
+      let sweep = Array(Set([1, 2, min(4, cores), cores])).sorted()
+      let res = await Task.detached { () -> [(Int, Double)] in
+        let n = pic.w * pic.h
+        let inp = UnsafeMutablePointer<Float>.allocate(capacity: n * 3)
+        let out = UnsafeMutablePointer<Float>.allocate(capacity: n * 3)
+        defer { inp.deallocate(); out.deallocate() }
+        nr_cut(pic.p, Int32(pic.w), Int32(pic.h), 0, 0, Int32(pic.w), Int32(pic.h), Int32(pic.w), Int32(pic.h), inp)
+        let old = nr_cores
+        defer { nr_cores = old }
+        var times: [(Int, Double)] = []
+        for c in sweep {
+          nr_cores = Int32(c)
+          // Warmup
+          q.with { nr_render($0, inp, out, n) }
+          let t0 = ms()
+          for _ in 0..<4 { q.with { nr_render($0, inp, out, n) } }
+          times.append((c, (ms() - t0) / 4.0))
+        }
+        return times
+      }.value
+      let t1 = res.first?.1 ?? 1
+      var info: Obj = [:]
+      for (c, t) in res { info["c\(c)"] = .str("\(Int(t.rounded()))ms (\(String(format: "%.2f", t1 / max(0.1, t)))x)") }
+      return (true, info)
+    }),
+    ("Lab 3: GPU vs CPU Demosaic & 24MP Develop Shootout", { [self] in
+      let p = try need(), i = p.eid!
+      guard let gp = GPUPipeline.shared, let q = m.plan(p) else { return (nil, ["note": "no Metal"]) }
+      let st = try await m.engine.photoState(i)
+      let crop = st.info.crop
+      let res: (g1: Double, g3: Double, gDev: Double, c1: Double, c3: Double, cDev: Double, meanD: Double, maxD: Int) = try await m.engine.raw.run {
+        // GPU 1-pass & 3-pass demosaic + full-res 24MP develop
+        let tg1 = ms()
+        let dm1 = try m.engine.withRawSensor(st.src.file) { s, _ in gp.demosaicTexture(s, best: false, mipmapped: false) }
+        let g1 = ms() - tg1
+        let tg3 = ms()
+        guard let dm3 = try m.engine.withRawSensor(st.src.file, { s, _ in gp.demosaicTexture(s, best: true, mipmapped: false) }) else { throw Fail("GPU demosaic failed") }
+        let g3 = ms() - tg3
+        let tgDev = ms()
+        guard let gBmp = gp.developBitmap(tex: dm3.tex, texScale: dm3.scale, plan: q, crop: crop, long: nil, rot: 0, space: .p3, bits: 8, channels: 4, sharpen: 0.5) else { throw Fail("GPU develop failed") }
+        let gDev = ms() - tgDev
+        _ = dm1
+        // CPU 1-pass, 3-pass demosaic + full-res 24MP develop reference
+        var c1 = 0.0, c3 = 0.0, cDev = 0.0
+        let cBmp: Data = try m.engine.withRaw(st.src.file) { h, _ in
+          var w: Int32 = 0, k: Int32 = 0, sc: [Float] = [0, 0, 0]
+          let tc1 = ms(); _ = nr_raw_full(h.h, 0, &w, &k, &sc); c1 = ms() - tc1
+          let tc3 = ms(); guard let px = nr_raw_full(h.h, 1, &w, &k, &sc) else { throw Fail("CPU demosaic failed") }; c3 = ms() - tc3
+          let tcD = ms()
+          var o = Data(count: crop[2] * crop[3] * 4)
+          let mm = Space.p3.matrix.map(Float.init)
+          var d = NRDevelop(); d.px = px; d.w = w; d.h = k; d.scale = (sc[0], sc[1], sc[2]); d.crop = (Int32(crop[0]), Int32(crop[1]), Int32(crop[2]), Int32(crop[3])); d.rot = 0; d.W = Int32(crop[2]); d.H = Int32(crop[3]); d.sharpen = 0.5; d.M = (mm[0], mm[1], mm[2], mm[3], mm[4], mm[5], mm[6], mm[7], mm[8]); d.curve = Space.p3.curve; d.bits = 8; d.stride = 4
+          q.with { qp in o.withUnsafeMutableBytes { _ = nr_develop(&d, qp, $0.baseAddress!, nil) } }
+          cDev = ms() - tcD
+          return o
+        }
+        // Sample accuracy diff across strided pixels for fast exact check
+        var sum = 0, mx = 0, cnt = 0
+        gBmp.data.withUnsafeBytes { gb in cBmp.withUnsafeBytes { cb in
+          let step = max(4, (min(gb.count, cb.count) / 4 / 200000) * 4)
+          var idx = 0
+          while idx + 3 < min(gb.count, cb.count) {
+            for ch in 0..<3 { let dd = abs(Int(gb[idx + ch]) - Int(cb[idx + ch])); sum += dd; if dd > mx { mx = dd }; cnt += 1 }
+            idx += step
+          }
+        } }
+        return (g1, g3, gDev, c1, c3, cDev, Double(sum) / Double(max(1, cnt)), mx)
+      }
+      let mp = Double(crop[2] * crop[3]) / 1e6
+      let gTotal = res.g3 + res.gDev, cTotal = res.c3 + res.cDev
+      return (res.meanD < 2.0, [
+        "MP": round1(mp),
+        "gpu1PassMs": J(Int(res.g1)), "cpu1PassMs": J(Int(res.c1)),
+        "gpu3PassMs": J(Int(res.g3)), "cpu3PassMs": J(Int(res.c3)),
+        "gpuDevMs": J(Int(res.gDev)), "cpuDevMs": J(Int(res.cDev)),
+        "devSpeedup": .str("\(String(format: "%.1f", res.cDev / max(0.5, res.gDev)))x"),
+        "totalSpeedup": .str("\(String(format: "%.1f", cTotal / max(0.5, gTotal)))x"),
+        "meanDiff": round2(res.meanD), "maxDiff": J(res.maxD)
+      ])
+    }),
+    ("Lab 4: Export Concurrency Sweep (1 vs 2 vs 3 lanes)", { [self] in
+      guard let r = roll else { throw Fail("no roll") }
+      let n = sim ? 3 : 6
+      let l = Array(r.photos.filter { $0.shot != nil }.prefix(n))
+      var x = ExportOptions(); x.format = .heic; x.depth["HEIC"] = 10; x.long = 2048
+      var info: Obj = [:]
+      for lanes in [1, 2, 3] {
+        let j = ExportJob(l, x, .files), t0 = ms()
+        await m.produce(j, lanes: lanes)
+        let per = Int((ms() - t0) / Double(max(1, l.count)))
+        info["lanes\(lanes)"] = .str("\(per)ms/photo (\(j.failed.count) err)")
+      }
+      return (true, info)
+    }),
+    ("Lab 5: 100% Local Offline Mode & Universal DCP Pack", { [self] in
+      let packCount = await Task.detached { m.engine.loadDCPPack() }.value
+      nr_net_offline(1)
+      defer { nr_net_offline(0) }
+      let tState = ms()
+      let st = Reply(nr_net_state()), bd = Reply.get("/bundle")
+      let bootCacheMs = ms() - tState
+      let p = try need()
+      var x = ExportOptions(); x.format = .jpeg; x.long = 1200
+      let tExp = ms()
+      let u = try await m.write(p, x, number: 1)
+      let expMs = ms() - tExp
+      let ok = st.code == 200 && bd.code == 200 && FileManager.default.fileExists(atPath: u.path) && bootCacheMs < 50
+      return (ok, ["dcpPackCameras": J(packCount), "localCacheMs": round1(bootCacheMs), "offlineExportMs": J(Int(expMs)), "offlineFlag": J(Int(nr_net_is_offline()))])
+    }),
     ("Settings and other screens", { [self] in m.showSettings = true; await shot("9-settings"); await pause(0.5); m.showSettings = false; await pause(0.8); return (true, [:]) }),
     ("Work goes on behind other apps", { [self] in m.say("Go to the Home Screen for half a minute, then come back"); Keeper.shared.work("test", true); defer { Keeper.shared.work("test", false) }; let box = Locked((last: ms(), gap: 0.0, stop: false)); Thread.detachNewThread { while true { let s = box.use { b -> Bool in let n = ms(); b.gap = max(b.gap, n - b.last); b.last = n; return b.stop }; if s { return }; usleep(200_000) } }; var left = 0.0, back = 0.0; let N = NotificationCenter.default, a = N.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { _ in left = ms() }, c = N.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: nil) { _ in back = ms() }; defer { N.removeObserver(a); N.removeObserver(c) }; state["wait"] = "background"; save(); defer { box.use { $0.stop = true }; state["wait"] = nil }; guard await until(75, { left > 0 }) else { return (nil, ["note": "the app was not left"]) }; await until(180) { back > left }; let away = (back - left) / 1000, gap = box.use { $0.gap } / 1000; return (gap >= 5 ? false : away > 15 ? true : nil, ["secondsAway": round1(away), "longestPause": round1(gap)]) }),
     ("Deleting frees the space", { [self] in if let r = roll { m.delete(r) }; await pause(0.5); let F = FileManager.default; return (!F.fileExists(atPath: Model.dir("d/raw/selftest")) && !F.fileExists(atPath: Model.dir("d/s/selftest.json")) && roll == nil, ["error": .str(m.lastError)]) })]

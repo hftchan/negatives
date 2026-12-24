@@ -1,6 +1,7 @@
-// Finished pictures: formats, their settings, and where they go.
+// Finished pictures: formats, their settings, GPU-accelerated develop + zero-copy hardware encoding, and where they go.
 import CoreImage
 import ImageIO
+import Metal
 import Photos
 import SwiftUI
 import UniformTypeIdentifiers
@@ -17,11 +18,41 @@ struct ExportOptions: Codable, Equatable { var format = Format.jpeg, quality = 0
   func size(_ p: Photo) -> (Int, Int) { let (w, h) = p.pixels, m = max(w, h); if format == .dng || long == 0 || m <= long || m == 0 { return (w, h) }; let f = Double(long) / Double(m); return (Int((Double(w) * f).rounded()), Int((Double(h) * f).rounded())) } }
 extension Space { var cg: CGColorSpace { CGColorSpace(name: [.sRGB: CGColorSpace.sRGB, .p3: CGColorSpace.displayP3, .adobe: CGColorSpace.adobeRGB1998, .proPhoto: CGColorSpace.rommrgb][self]!)! }; var title: String { [.sRGB: "sRGB", .p3: "Display P3", .adobe: "Adobe RGB", .proPhoto: "ProPhoto RGB"][self]! } }
 extension CGImage { static func rgbx(_ d: Data, _ w: Int, _ h: Int, _ bits: Int, _ s: CGColorSpace) -> CGImage? { guard let p = CGDataProvider(data: d as CFData) else { return nil }; return CGImage(width: w, height: h, bitsPerComponent: bits, bitsPerPixel: bits * 4, bytesPerRow: w * bits / 2, space: s, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | (bits == 16 ? CGBitmapInfo.byteOrder16Little.rawValue : 0)), provider: p, decode: nil, shouldInterpolate: true, intent: .defaultIntent) } }
-func smallJPEG(_ v: Pixels) -> Data? { var a = Data(count: v.w * v.h * 4); a.withUnsafeMutableBytes { (o: UnsafeMutableRawBufferPointer) -> Void in v.a.withUnsafeBytes { (i: UnsafeRawBufferPointer) -> Void in for k in 0..<(v.w * v.h) { for c in 0..<3 { o[4 * k + c] = i[3 * k + c] } } } }; return CGImage.rgbx(a, v.w, v.h, 8, Space.sRGB.cg).flatMap { UIImage(cgImage: $0).jpegData(compressionQuality: 0.88) } }
-enum Encoder { private static let ci = CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
+/// Zero-copy RGBA Pixels -> JPEG for DNG embedded preview
+func smallJPEG(_ v: Pixels) -> Data? { CGImage.rgbx(v.a, v.w, v.h, 8, Space.sRGB.cg).flatMap { UIImage(cgImage: $0).jpegData(compressionQuality: 0.88) } }
+enum Encoder {
+  private static let ci: CIContext = {
+    if let dev = GPU.shared?.dev { return CIContext(mtlDevice: dev, options: [.cacheIntermediates: false, .workingColorSpace: NSNull()]) }
+    return CIContext(options: [.useSoftwareRenderer: false, .cacheIntermediates: false])
+  }()
   static func facts(_ i: Info) -> [CFString: Any] { var e: [CFString: Any] = [:]; if i.iso > 0 { e[kCGImagePropertyExifISOSpeedRatings] = [Int(i.iso)] }; if i.shutter > 0 { e[kCGImagePropertyExifExposureTime] = i.shutter }; if i.aperture > 0 { e[kCGImagePropertyExifFNumber] = i.aperture }; if i.focal > 0 { e[kCGImagePropertyExifFocalLength] = i.focal }; if !i.lens.isEmpty { e[kCGImagePropertyExifLensModel] = i.lens }; var t: [CFString: Any] = [kCGImagePropertyTIFFMake: i.make, kCGImagePropertyTIFFModel: i.model, kCGImagePropertyTIFFSoftware: "Negatives"]; if let d = i.date { e[kCGImagePropertyExifDateTimeOriginal] = d; t[kCGImagePropertyTIFFDateTime] = d }; return [kCGImagePropertyExifDictionary: e, kCGImagePropertyTIFFDictionary: t] }
+
+  /// Zero-copy Metal Texture -> Hardware HEIC 10-bit / HEIC 8-bit / JPEG via CoreImage!
+  static func encodeTexture(_ tex: MTLTexture, _ o: ExportOptions, _ i: Info?) throws -> Data {
+    let cs = o.space.cg, p: [CFString: Any] = i.map(facts) ?? [:]
+    guard let rawCI = CIImage(mtlTexture: tex, options: [.colorSpace: cs]) else { throw Fail("Texture encode failed") }
+    // Metal origin is top-left; CoreImage origin is bottom-left -> oriented(.downMirrored) flips Y in shader graph with zero copy
+    let ciImg = rawCI.oriented(.downMirrored).settingProperties(p as [AnyHashable: Any])
+    let opts: [CIImageRepresentationOption: Any] = [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): o.quality]
+    if o.format == .heic {
+      if o.bits == 10 { return try ci.heif10Representation(of: ciImg, colorSpace: cs, options: opts) }
+      if let d = ci.heifRepresentation(of: ciImg, format: .RGBA8, colorSpace: cs, options: opts) { return d }
+    } else if o.format == .jpeg {
+      if let d = ci.jpegRepresentation(of: ciImg, colorSpace: cs, options: opts) { return d }
+    }
+    throw Fail(o.format.rawValue + " hardware encode failed")
+  }
+
   static func encode(_ b: Engine.Bitmap, _ o: ExportOptions, _ i: Info?) throws -> Data { let cs = o.space.cg; var p: [CFString: Any] = i.map(facts) ?? [:]
-    if o.format == .jxl { let icc = cs.copyICCData() as Data? ?? Data(), ex = i.map(exifBlock) ?? Data(); var rgb = Data(count: b.w * b.h * 3 * b.bits / 8); rgb.withUnsafeMutableBytes { (q: UnsafeMutableRawBufferPointer) -> Void in b.data.withUnsafeBytes { (s: UnsafeRawBufferPointer) -> Void in if b.bits == 16 { let x = s.bindMemory(to: UInt16.self), y = q.bindMemory(to: UInt16.self); for k in 0..<(b.w * b.h) { y[3 * k] = x[4 * k]; y[3 * k + 1] = x[4 * k + 1]; y[3 * k + 2] = x[4 * k + 2] } } else { for k in 0..<(b.w * b.h) { q[3 * k] = s[4 * k]; q[3 * k + 1] = s[4 * k + 1]; q[3 * k + 2] = s[4 * k + 2] } } } }
+    if o.format == .jxl {
+      let icc = cs.copyICCData() as Data? ?? Data(), ex = i.map(exifBlock) ?? Data()
+      // Direct 3-channel path avoids 108 MB RGBA->RGB copy!
+      let rgb: Data
+      if b.channels == 3 { rgb = b.data } else {
+        var tmp = Data(count: b.w * b.h * 3 * b.bits / 8)
+        tmp.withUnsafeMutableBytes { (q: UnsafeMutableRawBufferPointer) -> Void in b.data.withUnsafeBytes { (s: UnsafeRawBufferPointer) -> Void in if b.bits == 16 { let x = s.bindMemory(to: UInt16.self), y = q.bindMemory(to: UInt16.self); for k in 0..<(b.w * b.h) { y[3 * k] = x[4 * k]; y[3 * k + 1] = x[4 * k + 1]; y[3 * k + 2] = x[4 * k + 2] } } else { for k in 0..<(b.w * b.h) { q[3 * k] = s[4 * k]; q[3 * k + 1] = s[4 * k + 1]; q[3 * k + 2] = s[4 * k + 2] } } } }
+        rgb = tmp
+      }
       /* the usual scale: quality 90 = distance 1 */ let q = o.quality * 100, d = q >= 100 ? 0.1 : q >= 30 ? 0.1 + (100 - q) * 0.09 : 6.4 + (30 - q) * 0.2; var n = 0; guard let r = rgb.withUnsafeBytes({ (px: UnsafeRawBufferPointer) -> UnsafeMutablePointer<UInt8>? in icc.withUnsafeBytes { (c: UnsafeRawBufferPointer) -> UnsafeMutablePointer<UInt8>? in ex.withUnsafeBytes { (e: UnsafeRawBufferPointer) -> UnsafeMutablePointer<UInt8>? in nr_jxl(px.baseAddress!, Int32(b.w), Int32(b.h), Int32(b.bits), Float(d), o.lossless ? 1 : 0, o.lossless ? 3 : 5, c.bindMemory(to: UInt8.self).baseAddress, icc.count, e.bindMemory(to: UInt8.self).baseAddress, ex.count, &n) } } }) else { throw Fail("JPEG XL could not be written") }; return Data(bytesNoCopy: r, count: n, deallocator: .free) }
     guard let im = CGImage.rgbx(b.data, b.w, b.h, b.bits, cs) else { throw Fail("Not enough memory for this photo") }
     if o.format == .heic, o.bits == 10 { let c = CIImage(cgImage: im).settingProperties(p as [AnyHashable: Any]); return try ci.heif10Representation(of: c, colorSpace: cs, options: [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): o.quality]) }
@@ -29,15 +60,72 @@ enum Encoder { private static let ci = CIContext(options: [.useSoftwareRenderer:
     let d = NSMutableData(); guard let w = CGImageDestinationCreateWithData(d, o.format.type as CFString, 1, nil) else { throw Fail("This iPhone cannot write " + o.format.rawValue) }; CGImageDestinationAddImage(w, im, p as CFDictionary); guard CGImageDestinationFinalize(w) else { throw Fail(o.format.rawValue + " could not be written") }; return d as Data } }
 enum Destination { case photos, files, share }
 @Observable final class ExportJob: Identifiable { let photos: [Photo], options: ExportOptions, to: Destination; @ObservationIgnored var next = 0; @ObservationIgnored var made: [Int: URL] = [:]; var n = 0; var bytes = 0; var failed: [String] = []; var files: [URL] = []; var over = false; var stop = false; let began = Date(); init(_ p: [Photo], _ o: ExportOptions, _ d: Destination) { photos = p; options = o; to = d }; var done: Int { n } }
-extension Model { /// one finished photo as a file in d/out/<roll>
-  @MainActor func write(_ p: Photo, _ o: ExportOptions, number: Int) async throws -> URL { guard let i = p.eid else { throw Fail("not loaded yet") }; let d: Data; if o.format == .dng { d = try await engine.dng(i, merged: !o.mask, jpeg: smallJPEG) } else { let (b, info) = try await engine.develop(i, long: o.long == 0 ? nil : o.long, space: o.space, bits: o.bits > 8 ? 16 : 8, channels: 4, sharpen: o.sharpen, best: o.long == 0 || o.long * 2 > max(p.pixels.0, p.pixels.1)); d = try await engine.raw.run { try Encoder.encode(b, o, o.facts ? info : nil) } }
+extension Model {
+  /// Full-GPU accelerated develop + zero-copy hardware encode, falling back seamlessly to CPU if Metal isn't available
+  func developGPU(_ id: Int, _ o: ExportOptions, best: Bool) async throws -> Data? {
+    guard let gp = GPUPipeline.shared else { return nil }
+    let st = try await engine.photoState(id)
+    let bits = o.bits > 8 ? 16 : 8
+    let long: Int? = o.long == 0 ? nil : o.long
+    let plan = Plan(st.prof, st.neutral, st.settings, st.look)
+    let b = box(st.settings), c = st.info.crop.map(Double.init)
+    let x0 = Int(c[0] + b[0] * c[2]), y0 = Int(c[1] + b[1] * c[3])
+    let cw = max(1, min(st.info.w - x0, Int((b[2] - b[0]) * c[2])))
+    let ch = max(1, min(st.info.h - y0, Int((b[3] - b[1]) * c[3])))
+    let crop = [x0, y0, cw, ch]
+    let useDirectTex = (o.format == .heic || o.format == .jpeg)
+    return try await engine.raw.run {
+      let t0 = ms()
+      guard let dm = (try? self.engine.withRawSensor(st.src.file, { s, _ in gp.demosaicTexture(s, best: best, mipmapped: false) })) ?? nil else { return nil }
+      let t1 = ms()
+      if useDirectTex, let outTex = gp.developTexture(tex: dm.tex, texScale: dm.scale, plan: plan, crop: crop, long: long, rot: st.rot, space: o.space, bits: bits, sharpen: o.sharpen) {
+        let t2 = ms()
+        if let d = try? Encoder.encodeTexture(outTex, o, o.facts ? st.info : nil) {
+          self.engine.note("gpu-export \(o.format.rawValue): demosaic \(Int(t1 - t0)), dev \(Int(t2 - t1)), enc \(Int(ms() - t2)) ms")
+          return d
+        }
+      }
+      let channels = o.format == .jxl ? 3 : 4
+      guard let bmp = gp.developBitmap(tex: dm.tex, texScale: dm.scale, plan: plan, crop: crop, long: long, rot: st.rot, space: o.space, bits: bits, channels: channels, sharpen: o.sharpen) else { return nil }
+      let t2 = ms()
+      let d = try Encoder.encode(bmp, o, o.facts ? st.info : nil)
+      self.engine.note("gpu-export \(o.format.rawValue): demosaic \(Int(t1 - t0)), dev \(Int(t2 - t1)), enc \(Int(ms() - t2)) ms")
+      return d
+    }
+  }
+
+  /// one finished photo as a file in d/out/<roll>
+  @MainActor func write(_ p: Photo, _ o: ExportOptions, number: Int) async throws -> URL {
+    guard let i = p.eid else { throw Fail("not loaded yet") }
+    let d: Data
+    if o.format == .dng {
+      d = try await engine.dng(i, merged: !o.mask, jpeg: smallJPEG)
+    } else {
+      let best = o.long == 0 || o.long * 2 > max(p.pixels.0, p.pixels.1)
+      if let gpuData = try await developGPU(i, o, best: best) {
+        d = gpuData
+      } else {
+        let ch = o.format == .jxl ? 3 : 4
+        let (b, info) = try await engine.develop(i, long: o.long == 0 ? nil : o.long, space: o.space, bits: o.bits > 8 ? 16 : 8, channels: ch, sharpen: o.sharpen, best: best)
+        d = try await engine.raw.run { try Encoder.encode(b, o, o.facts ? info : nil) }
+      }
+    }
     let dir = Model.dir("d/out/" + p.roll.id); try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true); let clean = p.roll.name.replacingOccurrences(of: "[/:\\\\]", with: "-", options: .regularExpression), f = URL(fileURLWithPath: dir + "/" + (o.naming == 1 ? "\(clean) \(String(format: "%02d", number))" : p.title) + (o.format == .dng && o.mask ? "-mask" : "") + "." + o.format.ext); try d.write(to: f); return f }
   func export(_ l: [Photo], _ o: ExportOptions, _ to: Destination) { guard exporting == nil || exporting!.over else { return }; let j = ExportJob(l, o, to); exporting = j; Task { @MainActor in await run(j) } }
   @MainActor func run(_ j: ExportJob) async { Keeper.shared.work("export", true); defer { Keeper.shared.work("export", false) }; let t = ms(); if j.to == .photos { let a = await PHPhotoLibrary.requestAuthorization(for: .addOnly); if a != .authorized && a != .limited { j.failed = ["Allow Negatives to add photos: Settings > Privacy & Security > Photos."]; j.over = true; return } }
     await produce(j)
     measure("exported", ["photos": J(j.n), "format": .str(j.options.format.rawValue), "failed": J(j.failed.count), "ms": J(Int(ms() - t)), "MB": J(j.bytes >> 20)]); j.over = true; if j.failed.isEmpty { UINotificationFeedbackGenerator().notificationOccurred(.success) }; if j.to != .photos, !j.files.isEmpty, !j.stop { present(j) } }
-  /// two photos at a time when memory allows: one is written while the next gets its colours
-  @MainActor func produce(_ j: ExportJob) async { let big = j.photos.map { ($0.shot?.info.w ?? 0) * ($0.shot?.info.h ?? 0) }.max() ?? 0; let second = big * 60 < Int(os_proc_available_memory()) ? Task { @MainActor in await self.lane(j) } : nil; await lane(j); await second?.value; j.files = j.made.keys.sorted().map { j.made[$0]! } }
+  /// adaptive concurrency: up to 3 lanes overlapping raw unpack, GPU demosaic/develop, and hardware encoding when RAM permits
+  @MainActor func produce(_ j: ExportJob, lanes forcedLanes: Int? = nil) async {
+    let big = j.photos.map { ($0.shot?.info.w ?? 0) * ($0.shot?.info.h ?? 0) }.max() ?? 0
+    let avail = Int(os_proc_available_memory())
+    let autoLanes = big * 90 < avail ? 3 : (big * 55 < avail ? 2 : 1)
+    let count = max(1, min(j.photos.count, forcedLanes ?? autoLanes))
+    var tasks: [Task<Void, Never>] = []
+    for _ in 1..<count { tasks.append(Task { @MainActor in await self.lane(j) }) }
+    await lane(j)
+    for t in tasks { await t.value }
+    j.files = j.made.keys.sorted().map { j.made[$0]! } }
   @MainActor private func lane(_ j: ExportJob) async { while j.next < j.photos.count, !j.stop { let i = j.next; j.next += 1; let p = j.photos[i], k = (p.roll.photos.firstIndex(of: p) ?? 0) + 1; do { let f = try await write(p, j.options, number: k); j.bytes += (try? f.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0; if j.to == .photos { try await Model.toPhotos(f, j.options.format, p); try? FileManager.default.removeItem(at: f) } else { j.made[i] = f } } catch { j.failed.append(p.name + ": " + error.localizedDescription) }; j.n += 1 } }
   func present(_ j: ExportJob) { if j.to == .files { Pickers.shared.save(j.files) } else { Pickers.shared.share(j.files) } }
   static func toPhotos(_ f: URL, _ t: Format, _ p: Photo) async throws { try await PHPhotoLibrary.shared().performChanges { let r = PHAssetCreationRequest.forAsset(), o = PHAssetResourceCreationOptions(); o.uniformTypeIdentifier = t.type; o.originalFilename = f.lastPathComponent; if let d = p.shot?.info.time, d > 0 { r.creationDate = Date(timeIntervalSince1970: Double(d)) }; r.addResource(with: .photo, fileURL: f, options: o) } } }

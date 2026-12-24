@@ -10,14 +10,21 @@ func enc(_ s: String) -> String { s.addingPercentEncoding(withAllowedCharacters:
 struct Reply { let code: Int, data: Data; init(_ r: NRReply) { code = Int(r.code); data = r.p.map { Data(bytesNoCopy: $0, count: r.n, deallocator: .free) } ?? Data() }; static func get(_ p: String) -> Reply { Reply(nr_net_get(p)) }; static func post(_ p: String, _ b: Data) -> Reply { b.withUnsafeBytes { Reply(nr_net_post(p, $0.bindMemory(to: CChar.self).baseAddress, b.count)) } } }
 private weak var running: Engine?
 private func hostCall(_ op: UnsafePointer<CChar>?, _ a: UnsafePointer<CChar>?, _ b: UnsafePointer<CChar>?) -> UnsafeMutablePointer<CChar>? { running?.host(String(cString: op!), a.map { String(cString: $0) } ?? "", b.map { String(cString: $0) } ?? "").flatMap { strdup($0) } }
+private func normCam(_ s: String) -> String { String(s.lowercased().unicodeScalars.filter { ($0.value >= 97 && $0.value <= 122) || ($0.value >= 48 && $0.value <= 57) }) }
+private func fnv64(_ d: Data) -> String { var h: UInt64 = 1469598103934665603; d.withUnsafeBytes { for b in $0 { h = (h ^ UInt64(b)) &* 1099511628211 } }; return String(format: "%016llx", h) }
+
 final class Engine { static let BIG: Int32 = 2200, SMALL: Int32 = 1100, THUMB: Int32 = 320, CV = 3
   final class Photo { let name: String, src: Source, info: Info, prof: Profile, neutral: [Double]; var small: Pic?, settings = Obj(), rot: Int, gone = false; init(_ s: Source, _ i: Info, _ p: Profile, _ n: [Double], _ r: Int) { name = s.name; src = s; info = i; prof = p; neutral = n; rot = r } }
   private enum LookState { case loading, none, some(Look) }
+  private final class CachedRaw { let path: String, h: OpaquePointer, info: Info, j: J; let lock = NSLock(); init(_ path: String, _ h: OpaquePointer, _ info: Info, _ j: J) { self.path = path; self.h = h; self.info = info; self.j = j }; deinit { nr_raw_close(h) } }
   let lua = Workers("plug-in", 1, .userInteractive), raw: Workers, net = Workers("net", 2), magick: Magick; let data: String, root: String; let event: (Event) -> Void
-  private var photos: [Photo] = [], looks: [String: LookState] = [:], runs: [String: String?] = [:], http: [String: String] = [:], hid = 0, fails: [Int: String] = [:], used: [Int] = [], loading = Set<Int>(), waiters: [Int: [() -> Void]] = [:], lookWaiters: [String: [() -> Void]] = [:], seen: [String: String]?, presets = "{}", machine = "", prefs = "{}", icc = Data(); private let dcps = Locked([String: Profile]()), asks = Locked([Int: (Bool) -> Void]())
+  private var photos: [Photo] = [], looks: [String: LookState] = [:], runs: [String: String?] = [:], http: [String: String] = [:], hid = 0, fails: [Int: String] = [:], used: [Int] = [], loading = Set<Int>(), waiters: [Int: [() -> Void]] = [:], lookWaiters: [String: [() -> Void]] = [:], seen: [String: String]?, presets = "{}", machine = "", prefs = "{}", icc = Data()
+  private let dcps = Locked([String: Profile]()), asks = Locked([Int: (Bool) -> Void]())
+  private let rawLRU = Locked([CachedRaw]())
+  private let dcpPack = Locked<(loaded: Bool, blobs: SharedDCPBlobs?, cams: [String: [J]])>((false, nil, [:]))
   private(set) var log = Locked([String]()); private var steps = 0, busyMs = 0.0
   /// data: the app's own folder; nr_net_start has been called for it
-  init(data: String, cores: Int, event: @escaping (Event) -> Void) { self.data = data; root = data + "/tmp/root"; self.event = event; nr_cores = Int32(cores); raw = Workers("raw", cores > 4 ? 4 : 2); magick = Magick(cores > 4 ? 4 : 3, tmp: data + "/tmp") }
+  init(data: String, cores: Int, event: @escaping (Event) -> Void) { self.data = data; root = data + "/root"; self.event = event; nr_cores = Int32(cores); raw = Workers("raw", min(max(cores, 2), 6)); magick = Magick(min(max(cores, 3), 6), tmp: data + "/tmp") }
   func note(_ s: String) { log.use { $0.append(s); if $0.count > 400 { $0.removeFirst(100) } } }
   private func emit(_ e: Event) { DispatchQueue.main.async { self.event(e) } }
   private func on<T>(_ f: @escaping () throws -> T) async throws -> T { try await lua.run { defer { self.lua.after(0, "step") { self.step() } }; return try f() } }
@@ -25,13 +32,41 @@ final class Engine { static let BIG: Int32 = 2200, SMALL: Int32 = 1100, THUMB: I
   private func eval(_ s: String) throws -> String { let r = String(cString: nr_lua_eval(s)); if r.hasPrefix("-") { throw Fail(String(r.dropFirst())) }; return String(r.dropFirst()) }
   private func step() { let t = ms(), w = Double((try? eval("return tostring(LR.step())")) ?? "") ?? -1; steps += 1; busyMs += ms() - t; if w >= 0 { lua.after(w, "step") { self.step() } } }
   private func put(_ p: String, _ d: Data) throws { guard let f = real(p) else { throw Fail("bad path " + p) }; try FileManager.default.createDirectory(atPath: (f as NSString).deletingLastPathComponent, withIntermediateDirectories: true); try d.write(to: URL(fileURLWithPath: f)) }
-  /// host and sdk: the two Lua files that stand in for Lightroom
-  func start(host: Data, sdk: Data) async throws { try await on { [self] in let F = FileManager.default; try? F.removeItem(atPath: root); try F.createDirectory(atPath: root, withIntermediateDirectories: true); withUnsafeMutablePointer(to: &nr_root) { p in _ = p.withMemoryRebound(to: CChar.self, capacity: 1100) { strlcpy2($0, root, 1100) } }; running = self
+  /// host and sdk: the two Lua files that stand in for Lightroom. Persists extracted plug-in by hash so normal boot is <50ms!
+  func start(host: Data, sdk: Data) async throws { try await on { [self] in let F = FileManager.default; try F.createDirectory(atPath: root, withIntermediateDirectories: true); withUnsafeMutablePointer(to: &nr_root) { p in _ = p.withMemoryRebound(to: CChar.self, capacity: 1100) { strlcpy2($0, root, 1100) } }; running = self
       let st = Reply(nr_net_state()), s = try? J(parse: st.data); guard st.code == 200, let s else { throw Fail(nr_net_server().map { String(cString: $0) } == "" ? "address" : "The mini PC could not be reached.") }; machine = s["machine"].string ?? ""; prefs = s["prefs"].string ?? "{}"
-      let b = Reply.get("/bundle"); guard b.code == 200, b.data.count > 4 else { throw Fail("The plug-in could not be fetched from the mini PC.") }; let n = b.data.u32(0); var o = 4 + n; for x in try J(parse: b.data.subdata(in: 4..<o)).array ?? [] { let z = x[1].int ?? 0; try put(x[0].string ?? "", b.data.subdata(in: o..<(o + z))); o += z }
+      let b = Reply.get("/bundle"); guard b.code == 200, b.data.count > 4 else { throw Fail("The plug-in could not be fetched from the mini PC.") }
+      let bHash = fnv64(b.data), stampPath = root + "/.bundle.hash", oldHash = try? String(contentsOfFile: stampPath, encoding: .utf8)
+      if oldHash != bHash {
+        try? F.removeItem(atPath: root + "/plugin"); try? F.removeItem(atPath: root + "/state")
+        let n = b.data.u32(0); var o = 4 + n
+        for x in try J(parse: b.data.subdata(in: 4..<o)).array ?? [] { let z = x[1].int ?? 0; try put(x[0].string ?? "", b.data.subdata(in: o..<(o + z))); o += z }
+        try? bHash.write(toFile: stampPath, atomically: true, encoding: .utf8)
+      }
       /* what the plug-in saved here since: newer than the mini PC's copy */ let own = data + "/own"; for f in tree(own) { let d = try Data(contentsOf: URL(fileURLWithPath: own + "/" + f)); if f.hasSuffix("#gone") { if let r = real("/state/" + f.dropLast(5)) { try? F.removeItem(atPath: r) } } else { try put("/state/" + f, d) } }
       try put("/host/host.lua", host); try put("/host/lrsdk.lua", sdk); for d in ["/state/user/files/temp", "/state/home"] { try F.createDirectory(atPath: real(d)!, withIntermediateDirectories: true) }; presets = (try? J(parse: Reply.get("/presets").data).lua) ?? "{}"; icc = (try? Data(contentsOf: URL(fileURLWithPath: real("/plugin/profiles/ProPhoto.icc")!))) ?? Data()
-      nr_lua_open(hostCall); _ = try eval("return assert(loadfile('/host/host.lua'))()"); seen = scan(); _ = try eval("LR.init()") } }
+      nr_lua_open(hostCall); _ = try eval("return assert(loadfile('/host/host.lua'))()"); seen = scan(); _ = try eval("LR.init()")
+      // Quietly load universal /dcp-pack if already cached locally (0ms network)
+      if nr_net_cached("/dcp-pack") != 0 { net.add { _ = self.loadDCPPack() } } } }
+  func loadDCPPack() -> Int {
+    let already = dcpPack.use { $0.loaded ? $0.cams.count : -1 }
+    if already >= 0 { return already }
+    let r = Reply.get("/dcp-pack"); guard r.code == 200, !r.data.isEmpty else { return 0 }
+    var outLen = 0
+    guard let rawPtr = r.data.withUnsafeBytes({ nr_inflate($0.bindMemory(to: UInt8.self).baseAddress!, r.data.count, &outLen) }) else { return 0 }
+    let inflated = Data(bytesNoCopy: rawPtr, count: outLen, deallocator: .free)
+    guard inflated.count > 4 else { return 0 }
+    let hdrLen = inflated.u32(0); guard 4 + hdrLen <= inflated.count, let meta = try? J(parse: inflated.subdata(in: 4..<(4 + hdrLen))) else { return 0 }
+    var blobs: [Data] = []; var at = 4 + hdrLen
+    for blen in (meta["blobs"].array ?? []).compactMap(\.int) { guard at + blen <= inflated.count else { return 0 }; blobs.append(inflated.subdata(in: at..<(at + blen))); at += blen }
+    var cams: [String: [J]] = [:]
+    if let obj = meta["cams"].object { for k in obj.keys { if let arr = obj[k]?.array { cams[k] = arr } } }
+    let shared = SharedDCPBlobs(blobs)
+    dcpPack.use { $0 = (true, shared, cams) }
+    note("dcp-pack ready: \(cams.count) cameras, \(blobs.count) shared blobs")
+    return cams.count }
+  var dcpPackCount: Int { dcpPack.use { $0.cams.count } }
+  func evictRawCache() { rawLRU.use { $0.removeAll() } }
   private func tree(_ d: String) -> [String] { (FileManager.default.enumerator(atPath: d)?.allObjects as? [String] ?? []).filter { var x: ObjCBool = false; return FileManager.default.fileExists(atPath: d + "/" + $0, isDirectory: &x) && !x.boolValue }.sorted() }
   private func info(_ f: String) -> stat? { var s = stat(); return stat(f, &s) == 0 ? s : nil }
   // MARK: what the plug-in asks for
@@ -75,15 +110,44 @@ final class Engine { static let BIG: Int32 = 2200, SMALL: Int32 = 1100, THUMB: I
   func small(_ i: Int) async throws -> Pic { try await withCheckedThrowingContinuation { k in lua.add { let give = { if let m = self.small(i) { k.resume(returning: m) } else { k.resume(throwing: Fail(self.fails.removeValue(forKey: i) ?? "The photo could not be read")) } }; if self.photos[i - 1].small != nil { give() } else { _ = self.small(i); self.waiters[i, default: []].append(give) } } } }
   private func readPic(_ f: String, _ m: J) -> Pic? { (try? Data(contentsOf: URL(fileURLWithPath: f), options: .alwaysMapped)).flatMap { Pic($0, m[0].int ?? 0, m[1].int ?? 0) } }
   private func smallOf(_ s: Source) throws -> Pic { if let m = try? J(parse: Data(contentsOf: URL(fileURLWithPath: s.cache + ".json"))), let p = readPic(s.cache + ".s", m["small"]) { return p }; return try withRaw(s.file) { r, _ in try shrink(r.h, r.info, Engine.SMALL) } }
-  // MARK: raw files (on the raw threads)
-  private func withRaw<T>(_ f: String, _ use: ((h: OpaquePointer, info: Info), J) throws -> T) throws -> T { var b = [CChar](repeating: 0, count: 16384); let h = nr_raw_open(f, &b, 16384); let j = try J(parse: String(cString: b)); guard let h else { let e = j["error"].string ?? ""; throw Fail(e.range(of: "nsupported|not RAW", options: .regularExpression) != nil ? "not a camera raw file" : e) }; defer { nr_raw_close(h) }; return try use((h, Info(j)), j) }
+  // MARK: raw files (on the raw threads, with a 2-slot unpacked LRU cache)
+  private func cachedRaw(_ f: String) throws -> CachedRaw {
+    if let hit = rawLRU.use({ list -> CachedRaw? in if let idx = list.firstIndex(where: { $0.path == f }) { let x = list.remove(at: idx); list.append(x); return x }; return nil }) { return hit }
+    var b = [CChar](repeating: 0, count: 16384); let h = nr_raw_open(f, &b, 16384); let j = try J(parse: String(cString: b))
+    guard let h else { let e = j["error"].string ?? ""; throw Fail(e.range(of: "nsupported|not RAW", options: .regularExpression) != nil ? "not a camera raw file" : e) }
+    let entry = CachedRaw(f, h, Info(j), j)
+    rawLRU.use { list in list.append(entry); while list.count > 2 { list.removeFirst() } }
+    return entry }
+  func withRaw<T>(_ f: String, _ use: ((h: OpaquePointer, info: Info), J) throws -> T) throws -> T {
+    let entry = try cachedRaw(f); entry.lock.lock(); defer { entry.lock.unlock() }
+    return try use((entry.h, entry.info), entry.j) }
+  func withRawSensor<T>(_ f: String, _ use: (NRSensor, Info) throws -> T) throws -> T {
+    try withRaw(f) { r, _ in var s = NRSensor(); guard nr_raw_sensor(r.h, &s) != 0 else { throw Fail("Sensor data unavailable") }; return try use(s, r.info) } }
   private func shrink(_ h: OpaquePointer, _ i: Info, _ max: Int32) throws -> Pic { var w: Int32 = 0, k: Int32 = 0; let c = i.crop.map(Int32.init); guard let p = nr_raw_shrink(h, c, max, &w, &k) else { throw Fail("Not enough memory for this photo") }; return Pic(take: p, Int(w), Int(k)) }
-  private func profile(_ cam: String) throws -> Profile { if let p = dcps.use({ $0[cam] }) { return p }; let r = Reply.get("/dcp?name=" + enc(cam)); if r.code == 404 { throw Fail("No Negative Lab profile for " + cam) }; guard r.code == 200 else { throw Fail("The camera profile is on the mini PC, which cannot be reached now") }; let p = try Profile(r.data); dcps.use { $0[cam] = p }; return p }
+  private func picShrink(_ m: Pic, _ max: Int32) throws -> Pic { var w: Int32 = 0, k: Int32 = 0; guard let p = nr_pic_shrink(m.p, Int32(m.w), Int32(m.h), max, &w, &k) else { throw Fail("Not enough memory for this photo") }; return Pic(take: p, Int(w), Int(k)) }
+  private func profile(_ cam: String, camXYZ: [Double] = []) throws -> Profile {
+    if let p = dcps.use({ $0[cam] }) { return p }
+    // 1. Try universal local /dcp-pack (all 1,131 Negative Lab Pro camera profiles offline!)
+    let nk = normCam(cam)
+    if let p = dcpPack.use({ pack -> Profile? in guard let blobs = pack.blobs, let tags = pack.cams[nk] else { return nil }; return try? Profile(packTags: tags, shared: blobs) }) {
+      dcps.use { $0[cam] = p }; return p
+    }
+    // 2. Try single /dcp?name=... (cached or mini PC / stand-in test server)
+    let r = Reply.get("/dcp?name=" + enc(cam))
+    if r.code == 200, let p = try? Profile(r.data) { dcps.use { $0[cam] = p }; return p }
+    // 3. Pure-offline fallback: synthesize from LibRaw's embedded cam_xyz + shared NLP negative profile template!
+    let tpl = dcps.use { $0.values.first }
+    if let p = Profile(synthesized: cam, camXYZ: camXYZ, template: tpl) {
+      note("offline synthesized profile for " + cam); dcps.use { $0[cam] = p }; return p
+    }
+    if r.code == 404 { throw Fail("No Negative Lab profile for " + cam) }
+    throw Fail("The camera profile is on the mini PC, which cannot be reached now") }
   private struct Read { let info: Info, ex: J, prof: Profile, small: Pic?, thumb: Pic }
-  private func read(_ s: Source) throws -> Read { let size = ((try? FileManager.default.attributesOfItem(atPath: s.file))?[.size] as? NSNumber)?.intValue ?? 0; 
+  private func read(_ s: Source) throws -> Read { let size = ((try? FileManager.default.attributesOfItem(atPath: s.file))?[.size] as? NSNumber)?.intValue ?? 0
     func camera(_ ex: J, _ i: Info) -> String { ex["unique"].string ?? i.make + " " + i.model }
-    if let m = try? J(parse: Data(contentsOf: URL(fileURLWithPath: s.cache + ".json"))), m["v"].int == Engine.CV, m["size"].int == size, let t = readPic(s.cache + ".t", m["thumb"]) { let i = Info(m["i"]); return Read(info: i, ex: m["ex"], prof: try profile(camera(m["ex"], i)), small: nil, thumb: t) }
-    return try withRaw(s.file) { r, j in let ex = exifCamera(s.file), p = try profile(camera(ex, r.info)), a = try shrink(r.h, r.info, Engine.SMALL), t = try shrink(r.h, r.info, Engine.THUMB); try? FileManager.default.createDirectory(atPath: (s.cache as NSString).deletingLastPathComponent, withIntermediateDirectories: true); let u = { (e: String) in URL(fileURLWithPath: s.cache + e) }; do { try a.data.write(to: u(".s")); try t.data.write(to: u(".t")); try Data(J.obj(["v": J(Engine.CV), "size": J(size), "ex": ex, "i": j, "small": .arr([J(a.w), J(a.h)]), "thumb": .arr([J(t.w), J(t.h)])]).text.utf8).write(to: u(".json")) } catch {}; return Read(info: r.info, ex: ex, prof: p, small: a, thumb: t) } }
+    func camXYZ(_ j: J) -> [Double] { (j["cam_xyz"].array ?? []).compactMap(\.number) }
+    if let m = try? J(parse: Data(contentsOf: URL(fileURLWithPath: s.cache + ".json"))), m["v"].int == Engine.CV, m["size"].int == size, let t = readPic(s.cache + ".t", m["thumb"]) { let i = Info(m["i"]); return Read(info: i, ex: m["ex"], prof: try profile(camera(m["ex"], i), camXYZ: camXYZ(m["i"])), small: nil, thumb: t) }
+    return try withRaw(s.file) { r, j in let ex = exifCamera(s.file), p = try profile(camera(ex, r.info), camXYZ: camXYZ(j)), a = try shrink(r.h, r.info, Engine.SMALL), t = try picShrink(a, Engine.THUMB); try? FileManager.default.createDirectory(atPath: (s.cache as NSString).deletingLastPathComponent, withIntermediateDirectories: true); let u = { (e: String) in URL(fileURLWithPath: s.cache + e) }; do { try a.data.write(to: u(".s")); try t.data.write(to: u(".t")); try Data(J.obj(["v": J(Engine.CV), "size": J(size), "ex": ex, "i": j, "small": .arr([J(a.w), J(a.h)]), "thumb": .arr([J(t.w), J(t.h)])]).text.utf8).write(to: u(".json")) } catch {}; return Read(info: r.info, ex: ex, prof: p, small: a, thumb: t) } }
   // MARK: photos
   func add(_ s: Source, rot: Int?, snap: String?) async throws -> Shot { let r = try await raw.run { try self.read(s) }; return try await on { [self] in let i = r.info, n = i.neutral, tt = xy2tt(r.prof.neutral2xy(n)), p = Photo(s, i, r.prof, n, rot ?? [3: 2, 5: 3, 6: 1][i.flip] ?? 0), f = { (v: Double) in J.num((v + 0.5).rounded(.down)) }; p.small = r.small; photos.append(p)
       let id = Int(try eval("return tostring(LR.add(" + J.obj(["name": .str(p.name), "width": J(i.crop[2]), "height": J(i.crop[3]), "make": .str(r.ex["make"].string ?? i.make), "model": .str(r.ex["model"].string ?? i.model), "iso": .num(i.iso), "aperture": .num(i.aperture), "shutter": .num(i.shutter), "focal": .num(i.focal), "lens": .str(i.lens), "temperature": f(tt[0]), "tint": f(tt[1])]).lua + "))")) ?? photos.count
@@ -91,29 +155,33 @@ final class Engine { static let BIG: Int32 = 2200, SMALL: Int32 = 1100, THUMB: I
   func pixels(_ s: Source) async throws -> Pic { try await raw.run(urgent: true) { try self.withRaw(s.file) { r, _ in try self.shrink(r.h, r.info, Engine.BIG) } } }
   func select(_ ids: [Int], active: Int) async { _ = try? await on { _ = try self.eval("LR.select{\(ids.map(String.init).joined(separator: ","))} LR.catalog.active=LR.catalog.photos[\(active)]") } }
   func snap(_ ids: [Int]) async -> [Int: String] { (try? await on { try Dictionary(uniqueKeysWithValues: ids.map { ($0, try self.eval("return LR.snap(\($0))")) }) }) ?? [:] }
-  func remove(_ id: Int) { lua.add { _ = try? self.eval("LR.remove(\(id))"); self.photos[id - 1].small = nil; self.photos[id - 1].gone = true } }
+  func remove(_ id: Int) { lua.add { _ = try? self.eval("LR.remove(\(id))"); let f = self.photos[id - 1].src.file; self.photos[id - 1].small = nil; self.photos[id - 1].gone = true; self.rawLRU.use { $0.removeAll { $0.path == f } } } }
   func rotate(_ id: Int, _ r: Int) { lua.add { self.photos[id - 1].rot = r & 3 } }
   func prepare(_ ids: [Int], _ s: Obj) { Task { _ = try? await on { for i in ids { _ = try self.eval("LR.prepare(\(i),\(J.obj(s).lua))") } } } }
   func call(_ s: String) { Task { do { _ = try await on { try self.eval(s) } } catch { emit(.error(error.localizedDescription)) } } }
   func menu(_ f: String) { call("LR.menu(\(J.luaString(f)))") }
   func tap(_ id: Int) { call("LR.event(\(id),'tap')") }
   func set(_ id: Int, _ v: J) { call("LR.event(\(id),'value',\(v.lua))") }
-  /// for sliders: returns once the plug-in has the value, so the newest one can follow
-  func setNow(_ id: Int, _ v: J) async { _ = try? await on { try self.eval("LR.event(\(id),'value',\(v.lua))") } }
+  /// for sliders: executes event + step synchronously in one Lua turn for minimal slider-to-photon latency
+  func setNow(_ id: Int, _ v: J) async { _ = try? await lua.run(urgent: true) { _ = try self.eval("LR.event(\(id),'value',\(v.lua))"); self.step() } }
   func close(_ r: String) { call("LR.close(\(J.luaString(r)))") }
   func answer(_ id: String, _ v: J) { call("LR.answer(\(J.luaString(id)),\(v.lua))") }
   func image(_ p: String) -> Data? { real(p).flatMap { try? Data(contentsOf: URL(fileURLWithPath: $0)) } }
   func report() async -> String { let l = log.use { $0.suffix(80).joined(separator: "\n") }; return l + "\nsteps \(steps) busy \(Int(busyMs)) ms\n" + ((try? await on { try self.eval("return LR.report()") }) ?? "") }
+  func photoState(_ id: Int) async throws -> (src: Source, info: Info, prof: Profile, neutral: [Double], settings: Obj, look: Look?, rot: Int) {
+    let p = try await on { self.photos[id - 1] }, s = p.settings, l = await look(for: s)
+    return (p.src, p.info, p.prof, p.neutral, s, l, p.rot) }
   func preview(_ id: Int, _ extra: Obj = Obj(), full: Bool = false, size: Int? = 900) async throws -> Pixels { let m = try await small(id), p = try await on { self.photos[id - 1] }; var s = p.settings; s.merge(extra); if full { s.merge(FULL) }; let l = await look(for: s), q = s; return try await raw.run(urgent: true) { render(m, Plan(p.prof, p.neutral, q, l), box(q), size: size.map { ($0, $0) }, space: .sRGB) } }
+  func previewRGBA(_ id: Int, _ extra: Obj = Obj(), full: Bool = false, size: Int? = 1100) async throws -> Pixels { let m = try await small(id), p = try await on { self.photos[id - 1] }; var s = p.settings; s.merge(extra); if full { s.merge(FULL) }; let l = await look(for: s), q = s; return try await raw.run(urgent: true) { render(m, Plan(p.prof, p.neutral, q, l), box(q), size: size.map { ($0, $0) }, space: .sRGB, stride: 4) } }
   /// white balance from a tapped spot (0..1 of the uncropped picture), like Lightroom's dropper
   func pickWhite(_ id: Int, _ x: Double, _ y: Double) async throws -> Obj { let m = try await small(id), p = try await on { self.photos[id - 1] }; var c = [0.0, 0, 0], n = 0.0, f = [Float](repeating: 0, count: 4); for j in -3...3 { for k in -3...3 { let X = Int((x * Double(m.w - 1)).rounded()) + k, Y = Int((y * Double(m.h - 1)).rounded()) + j; if X < 0 || Y < 0 || X >= m.w || Y >= m.h { continue }; n += 1; nr_half(m.p + 4 * (Y * m.w + X), &f, 4); for q in 0..<3 { c[q] += Double(f[q]) } } }
     let mx = c.max()!; if n == 0 || mx / n > 0.995 { throw Fail("That spot is overexposed. Tap the film border, not bare light.") }; let t = xy2tt(p.prof.neutral2xy(c.map { max($0 / mx, 1e-4) })); return ["WhiteBalance": "Custom", "Temperature": .num(min(50000, max(2000, t[0])).rounded()), "Tint": .num(min(150, max(-150, t[1])).rounded())] }
   // MARK: finished files
   /// a DNG for Lightroom. merged: fold the plug-in's mask into the main curves, so every version shows it. jpeg: packs the small picture inside
-  func dng(_ id: Int, merged: Bool, jpeg: @escaping (Pixels) -> Data?) async throws -> Data { let p = try await on { self.photos[id - 1] }, s = merged ? mergeCurves(p.settings) : p.settings, l = await look(for: s), v = try await preview(id, s, full: true, size: 1100), r = p.rot
+  func dng(_ id: Int, merged: Bool, jpeg: @escaping (Pixels) -> Data?) async throws -> Data { let p = try await on { self.photos[id - 1] }, s = merged ? mergeCurves(p.settings) : p.settings, l = await look(for: s), v = try await previewRGBA(id, s, full: true, size: 1100), r = p.rot
     return try await raw.run { try self.withRaw(p.src.file) { h, _ in var t: UnsafeMutablePointer<UInt32>?, n: Int32 = 0, z = 0; guard let b = nr_raw_pack(h.h, 512, 512, &t, &n, &z), let t else { throw Fail("Not enough memory for this photo") }; defer { free(b); free(t) }; var d = makeDNG(p.info, rot: r, p.prof, p.neutral, s, preview: v, jpeg: jpeg(v), look: l, tiles: Array(UnsafeBufferPointer(start: t, count: Int(n))), tile: 512, size: z); d.append(b, count: z); return d } } }
   struct Bitmap { let w: Int, h: Int, bits: Int, channels: Int, data: Data }
-  /// every pixel, developed. long: longest side, nil = all there is
+  /// every pixel, developed on CPU (used on Linux and as accuracy reference / fallback on iOS)
   func develop(_ id: Int, long: Int?, space: Space, bits: Int, channels: Int, sharpen: Double, best: Bool = true) async throws -> (Bitmap, Info) { let p = try await on { self.photos[id - 1] }, s = p.settings, l = await look(for: s), rot = p.rot
     return try await raw.run { try self.withRaw(p.src.file) { h, _ in var w: Int32 = 0, k: Int32 = 0, sc: [Float] = [0, 0, 0]; let t = ms(); guard let px = nr_raw_full(h.h, best ? 1 : 0, &w, &k, &sc) else { throw Fail("Not enough memory for this photo") }; let b = box(s), c = p.info.crop.map(Double.init), x0 = Int(c[0] + b[0] * c[2]), y0 = Int(c[1] + b[1] * c[3]), cw = max(1, min(Int(w) - x0, Int((b[2] - b[0]) * c[2]))), ch = max(1, min(Int(k) - y0, Int((b[3] - b[1]) * c[3]))), f = long.map { min(1, Double($0) / Double(max(cw, ch))) } ?? 1
         var W = max(1, Int((Double(cw) * f).rounded())), H = max(1, Int((Double(ch) * f).rounded())); if rot & 1 == 1 { swap(&W, &H) }; var o = Data(count: W * H * channels * bits / 8); let m = space == .proPhoto ? [1, 0, 0, 0, 1, 0, 0, 0, 1] : space.matrix.map(Float.init), t2 = ms(); var d = NRDevelop(); d.px = px; d.w = w; d.h = k; d.scale = (sc[0], sc[1], sc[2]); d.crop = (Int32(x0), Int32(y0), Int32(cw), Int32(ch)); d.rot = Int32(rot); d.W = Int32(W); d.H = Int32(H); d.sharpen = Float(sharpen); d.M = (m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8]); d.curve = space.curve; d.bits = Int32(bits); d.stride = Int32(channels)
@@ -135,7 +203,7 @@ final class Engine { static let BIG: Int32 = 2200, SMALL: Int32 = 1100, THUMB: I
 private func strlcpy2(_ d: UnsafeMutablePointer<CChar>, _ s: String, _ n: Int) -> Int { let u = Array(s.utf8CString.prefix(n)); d.update(from: u, count: u.count); return u.count }
 /// Camera make and model exactly as written in the file (Lightroom shows these; LibRaw tidies them).
 func exifCamera(_ path: String) -> J { guard let f = FileHandle(forReadingAtPath: path) else { return .null }; defer { try? f.close() }; func at(_ o: Int, _ n: Int) -> [UInt8] { try? f.seek(toOffset: UInt64(o)); return [UInt8]((try? f.read(upToCount: n)) ?? Data()) }
-  func find(_ b: [UInt8], _ s: String) -> Int? { let k = Array(s.utf8), n = b.count - k.count; if n < 0 { return nil }; for i in 0...n where b[i] == k[0] && Array(b[i..<(i + k.count)]) == k { return i }; return nil }
+  func find(_ b: [UInt8], _ s: String) -> Int? { let k = Array(s.utf8), n = b.count - k.count; if n < 0 { return nil }; for i in 0...n where b[i] == k[0] && b[i..<(i + k.count)].elementsEqual(k) { return i }; return nil }
   let h = at(0, 65536 + 16); guard h.count > 100 else { return .null }; var o = 0; if h.starts(with: Array("FUJIFILM".utf8)) { let j = h[84..<88].reduce(0) { $0 << 8 | Int($1) }; guard let k = find(at(j, 65542), "Exif\0\0") else { return .null }; o = j + k + 6 } else if Array(h[4..<8]) == Array("ftyp".utf8) { guard let k = find(h, "CMT1") else { return .null }; o = k + 4 }
   let t = at(o, 8); guard t.count == 8 else { return .null }; let le = t[0] == 73; func n(_ b: ArraySlice<UInt8>) -> Int { (le ? b.reversed() : Array(b)).reduce(0) { $0 << 8 | Int($1) } }; let d = o + n(t[4..<8]), c = at(d, 2 + 12 * 200); guard c.count > 14 else { return .null }; var r: [Int: String] = [:]; for i in 0..<min(200, n(c[0..<2])) { let e = 2 + 12 * i; guard e + 12 <= c.count else { break }; let tag = n(c[e..<(e + 2)]); if [271, 272, 50708].contains(tag) { let z = n(c[(e + 4)..<(e + 8)]); guard z < 4096 else { continue }; let v = z > 4 ? at(o + n(c[(e + 8)..<(e + 12)]), z) : Array(c[(e + 8)..<(e + 8 + z)]); r[tag] = String(decoding: v.prefix { $0 != 0 }, as: UTF8.self).trimmingCharacters(in: .whitespaces) } }
   guard let a = r[271], let b = r[272] else { return .null }; var x: Obj = ["make": .str(a), "model": .str(b)]; if let u = r[50708] { x["unique"] = .str(u) }; return .obj(x) }
