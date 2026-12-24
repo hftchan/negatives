@@ -17,7 +17,7 @@ let nl=0;const keys=[],looks=new Map(),presets=[];for(const f of tree(cfg.looks)
 const PJ=JSON.stringify(presets),LK=JSON.stringify(keys);console.log(presets.length,'presets,',nl,'film looks')
 /** a public host name: no addresses, no names of this network */
 const PUB=/^(?!.*\.(local|internal|lan|home|arpa|ts\.net)$)([a-z0-9-]+\.)+[a-z]{2,}$/
-const norm=s=>s.toLowerCase().replace(/[^a-z0-9]/g,'')
+const norm=s=>s.toLowerCase().replace(/[^a-z0-9+]/g,'')
 // Deduplicated universal pack of ALL camera profiles (.dcp): shared large tags (HSV LUT + ToneCurve) stored once -> 1.1 GB becomes ~500 KB!
 let dcpPackBuf=null
 function buildDcpPack(){if(dcpPackBuf)return dcpPackBuf;const files=cfg.dcp&&fs.existsSync(cfg.dcp)?fs.readdirSync(cfg.dcp).filter(f=>/\.dcp$/i.test(f)).sort():[]

@@ -198,6 +198,75 @@ import SwiftUI
       let ok = st.code == 200 && bd.code == 200 && FileManager.default.fileExists(atPath: u.path) && bootCacheMs < 50
       return (ok, ["dcpPackCameras": J(packCount), "localCacheMs": round1(bootCacheMs), "offlineExportMs": J(Int(expMs)), "offlineFlag": J(Int(nr_net_is_offline()))])
     }),
+    ("Lab 6: Colour Accuracy, Resolution & Edge Cases", { [self] in
+      let p = try need(), i = p.eid!
+      guard let gp = GPUPipeline.shared else { return (false, ["error": .str(GPUPipeline.initError ?? "no Metal")]) }
+      let st = try await m.engine.photoState(i), eng = m.engine!
+      let q = Plan(st.prof, st.neutral, st.settings, st.look)
+      let res: (spacesMaxMean: Double, rotsMaxMean: Double, res1200PSNR: Double, res1200Mean: Double, edgesOK: Bool, detail: String) = try await eng.raw.run {
+        guard let dm1 = try eng.withRawSensor(st.src.file, { s, _ in gp.demosaicTexture(s, best: false, mipmapped: false) }) else { throw Fail("GPU demosaic failed") }
+        // Reference full 3-pass CPU demosaic (kept locked for entire comparison so px3 lifetime is 100% guaranteed)
+        return try eng.withRaw(st.src.file) { h, _ in
+          var w3: Int32 = 0, h3: Int32 = 0, sc3: [Float] = [0, 0, 0]
+          guard let px3 = nr_raw_full(h.h, 1, &w3, &h3, &sc3) else { throw Fail("CPU 3-pass failed") }
+          func cpuDev(_ crop: [Int], _ long: Int?, _ rot: Int, _ sp: Space, _ sh: Double, _ plan: Plan) -> Engine.Bitmap {
+            let cw = crop[2], ch = crop[3], f = long.map { min(1.0, Double($0) / Double(max(cw, ch))) } ?? 1.0
+            var W = max(1, Int((Double(cw) * f).rounded())), H = max(1, Int((Double(ch) * f).rounded()))
+            if rot & 1 == 1 { swap(&W, &H) }
+            var o = Data(count: W * H * 4)
+            let mm = sp == .proPhoto ? [Float(1),0,0,0,1,0,0,0,1] : sp.matrix.map(Float.init)
+            var d = NRDevelop(); d.px = px3; d.w = w3; d.h = h3; d.scale = (sc3[0], sc3[1], sc3[2]); d.crop = (Int32(crop[0]), Int32(crop[1]), Int32(cw), Int32(ch)); d.rot = Int32(rot); d.W = Int32(W); d.H = Int32(H); d.sharpen = Float(sh); d.M = (mm[0],mm[1],mm[2],mm[3],mm[4],mm[5],mm[6],mm[7],mm[8]); d.curve = sp.curve; d.bits = 8; d.stride = 4
+            plan.with { qp in o.withUnsafeMutableBytes { _ = nr_develop(&d, qp, $0.baseAddress!, nil) } }
+            return Engine.Bitmap(w: W, h: H, bits: 8, channels: 4, data: o)
+          }
+          func stats(_ a: Data, _ b: Data) -> (mean: Double, psnr: Double) {
+            let n = min(a.count, b.count); var sum = 0.0, sq = 0.0, cnt = 0
+            a.withUnsafeBytes { ab in b.withUnsafeBytes { bb in
+              var idx = 0
+              while idx + 3 < n {
+                for ch in 0..<3 { let dd = Double(abs(Int(ab[idx + ch]) - Int(bb[idx + ch]))); sum += dd; sq += dd * dd; cnt += 1 }
+                idx += 4
+              }
+            } }
+            let mse = sq / max(1.0, Double(cnt))
+            return (sum / max(1.0, Double(cnt)), mse > 0 ? 10.0 * log10(255.0 * 255.0 / mse) : 99.9)
+          }
+          // 1. All 4 colour spaces (sRGB, Display P3, AdobeRGB, ProPhotoRGB with ISO ROMM toe) at 1200px cropped 80%
+          let cr = st.info.crop
+          let cr80 = [cr[0] + cr[2] / 10, cr[1] + cr[3] / 10, cr[2] * 8 / 10, cr[3] * 8 / 10]
+          var maxSpMean = 0.0, psnr1200 = 99.9, mean1200 = 0.0
+          for sp in Space.allCases {
+            guard let gb = gp.developBitmap(tex: dm1.tex, texScale: dm1.scale, plan: q, crop: cr80, long: 1200, rot: 0, space: sp, bits: 8, channels: 4, sharpen: 0.5) else { throw Fail("GPU \(sp) failed") }
+            let cb = cpuDev(cr80, 1200, 0, sp, 0.5, q)
+            guard gb.w == cb.w, gb.h == cb.h else { throw Fail("size mismatch \(sp)") }
+            let st0 = stats(gb.data, cb.data)
+            maxSpMean = max(maxSpMean, st0.mean)
+            if sp == .p3 { psnr1200 = st0.psnr; mean1200 = st0.mean }
+          }
+          // 2. All 4 rotations (0, 90, 180, 270) + tight crop
+          var maxRotMean = 0.0
+          let crTight = [cr[0] + cr[2] / 4, cr[1] + cr[3] / 5, cr[2] / 2, cr[3] / 2]
+          for rot in 0..<4 {
+            guard let gb = gp.developBitmap(tex: dm1.tex, texScale: dm1.scale, plan: q, crop: crTight, long: 800, rot: rot, space: .p3, bits: 8, channels: 4, sharpen: 0.5) else { throw Fail("GPU rot \(rot) failed") }
+            let cb = cpuDev(crTight, 800, rot, .p3, 0.5, q)
+            guard gb.w == cb.w, gb.h == cb.h else { throw Fail("rot \(rot) size mismatch") }
+            maxRotMean = max(maxRotMean, stats(gb.data, cb.data).mean)
+          }
+          // 3. Edge cases: tiny 64x64 crop, sharpen 0 & 1, grayscale + duplicate-X spline curve
+          var edgeS = st.settings; edgeS["ConvertToGrayscale"] = true; edgeS["ToneCurvePV2012"] = .arr([J(0), J(0), J(128), J(128), J(128), J(128), J(255), J(255)])
+          let edgePlan = Plan(st.prof, st.neutral, edgeS, st.look)
+          let crTiny = [cr[0] + 100, cr[1] + 100, 64, 64]
+          guard let gTiny = gp.developBitmap(tex: dm1.tex, texScale: dm1.scale, plan: edgePlan, crop: crTiny, long: nil, rot: 1, space: .sRGB, bits: 8, channels: 4, sharpen: 1.0),
+                let gNoSh = gp.developBitmap(tex: dm1.tex, texScale: dm1.scale, plan: edgePlan, crop: crTiny, long: nil, rot: 0, space: .sRGB, bits: 8, channels: 4, sharpen: 0.0) else { throw Fail("edge case failed") }
+          let cTiny = cpuDev(crTiny, nil, 1, .sRGB, 1.0, edgePlan)
+          let tinyDiff = stats(gTiny.data, cTiny.data).mean
+          let edgesOK = gTiny.w == 64 && gTiny.h == 64 && gNoSh.w == 64 && tinyDiff < 1.0
+          return (maxSpMean, maxRotMean, psnr1200, mean1200, edgesOK, "tinyDiff=\(String(format: "%.2f", tinyDiff))")
+        }
+      }
+      let ok = res.spacesMaxMean < 0.8 && res.rotsMaxMean < 0.8 && res.res1200PSNR > 50.0 && res.edgesOK
+      return (ok, ["all4SpacesMaxMean": round2(res.spacesMaxMean), "all4RotsMaxMean": round2(res.rotsMaxMean), "crop1200PSNR": round1(res.res1200PSNR), "crop1200Mean": round2(res.res1200Mean), "edges": .str(res.edgesOK ? "ok (\(res.detail))" : "fail")])
+    }),
     ("Settings and other screens", { [self] in m.showSettings = true; await shot("9-settings"); await pause(0.5); m.showSettings = false; await pause(0.8); return (true, [:]) }),
     ("Work goes on behind other apps", { [self] in m.say("Go to the Home Screen for half a minute, then come back"); Keeper.shared.work("test", true); defer { Keeper.shared.work("test", false) }; let box = Locked((last: ms(), gap: 0.0, stop: false)); Thread.detachNewThread { while true { let s = box.use { b -> Bool in let n = ms(); b.gap = max(b.gap, n - b.last); b.last = n; return b.stop }; if s { return }; usleep(200_000) } }; var left = 0.0, back = 0.0; let N = NotificationCenter.default, a = N.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { _ in left = ms() }, c = N.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: nil) { _ in back = ms() }; defer { N.removeObserver(a); N.removeObserver(c) }; state["wait"] = "background"; save(); defer { box.use { $0.stop = true }; state["wait"] = nil }; guard await until(75, { left > 0 }) else { return (nil, ["note": "the app was not left"]) }; await until(180) { back > left }; let away = (back - left) / 1000, gap = box.use { $0.gap } / 1000; return (gap >= 5 ? false : away > 15 ? true : nil, ["secondsAway": round1(away), "longestPause": round1(gap)]) }),
     ("Deleting frees the space", { [self] in if let r = roll { m.delete(r) }; await pause(0.5); let F = FileManager.default; return (!F.fileExists(atPath: Model.dir("d/raw/selftest")) && !F.fileExists(atPath: Model.dir("d/s/selftest.json")) && roll == nil, ["error": .str(m.lastError)]) })]

@@ -27,7 +27,7 @@ NRRaw *nr_raw_open(const char *path, char *json, int cap) {
   return h.release(); }
 
 int nr_raw_sensor(NRRaw *H, NRSensor *out) {
-  if (!H || !out || !H->R.imgdata.rawdata.raw_image) return 0;
+  if (!H || !out || !H->R.imgdata.rawdata.raw_image || !H->R.imgdata.idata.filters) return 0;
   Raw &R = H->R; auto &c = R.imgdata.color; auto &s = R.imgdata.sizes;
   memset(out, 0, sizeof *out);
   int P; pattern(R, P, out->cfa, out->black);
@@ -58,7 +58,8 @@ static inline uint16_t f2h(float f) {
 uint16_t *nr_raw_shrink(NRRaw *H, const int cr[4], int maxlong, int *ow, int *oh) {
   Raw &R = H->R; auto &c = R.imgdata.color; auto &s = R.imgdata.sizes; int P; unsigned char col[6][6]; unsigned blk[6][6]; pattern(R, P, col, blk);
   int cell = P == 6 ? 3 : 2, x0 = (cr[0] + cell - 1) / cell * cell, y0 = (cr[1] + cell - 1) / cell * cell, n = 1, L = cr[2] > cr[3] ? cr[2] : cr[3];
-  while (L / (cell * n) > maxlong) n++;
+  if (maxlong >= 2000) { while (L / (cell * (n + 1)) >= maxlong) n++; }
+  else { while (L / (cell * n) > maxlong) n++; }
   int S = cell * n, w = (cr[0] + cr[2] - x0) / S, h = (cr[1] + cr[3] - y0) / S, pitch = s.raw_pitch / 2;
   *ow = w; *oh = h; auto *out = (uint16_t *)malloc((size_t)w * h * 8); if (!out) return 0;
   int per = S % P == 0 ? 1 : P / cell;

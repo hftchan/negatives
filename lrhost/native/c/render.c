@@ -59,9 +59,11 @@ double nr_bench_memcpy(size_t bytes, int iters) {
 static float HALF[65536], ENC[NR_T], DEC[NR_T], G22[NR_T], G18[NR_T], D22[NR_T], D18[NR_T]; static pthread_once_t once = PTHREAD_ONCE_INIT;
 static double enc(double x) { return x <= .0031308 ? 12.92 * x : 1.055 * pow(x, 1 / 2.4) - .055; }
 static double dec(double x) { return x <= .04045 ? x / 12.92 : pow((x + .055) / 1.055, 2.4); }
+static double enc_romm(double x) { return x < (1.0 / 512.0) ? 16.0 * x : pow(x, 1.0 / 1.8); }
+static double dec_romm(double x) { return x < (16.0 / 512.0) ? x / 16.0 : pow(x, 1.8); }
 static void init(void) {
   for (int i = 0; i < 65536; i++) { int e = i >> 10 & 31, m = i & 1023; double v = e == 0 ? m * 0x1p-24 : e == 31 ? 0 : (1 + m / 1024.) * pow(2, e - 15); HALF[i] = i & 32768 ? -v : v; }
-  for (int i = 0; i < NR_T; i++) { double x = i / (double)TN; if (x > 1) x = 1; ENC[i] = (float)enc(x); DEC[i] = (float)dec(x); G22[i] = (float)pow(x, 1 / 2.2); G18[i] = (float)pow(x, 1 / 1.8); D22[i] = (float)pow(x, 2.2); D18[i] = (float)pow(x, 1.8); }
+  for (int i = 0; i < NR_T; i++) { double x = i / (double)TN; if (x > 1) x = 1; ENC[i] = (float)enc(x); DEC[i] = (float)dec(x); G22[i] = (float)pow(x, 1 / 2.2); G18[i] = (float)enc_romm(x); D22[i] = (float)pow(x, 2.2); D18[i] = (float)dec_romm(x); }
 }
 static inline float h2f(uint16_t h) {
 #if defined(__aarch64__) || defined(__ARM_FP16_FORMAT_IEEE)
@@ -112,8 +114,12 @@ void nr_spline(const double *pts, int count, float *out) {
     else if (v >= x[n - 1]) res = y[n - 1];
     else {
       while (seg < n - 2 && v > x[seg + 1]) seg++;
-      double h = x[seg + 1] - x[seg], a = (x[seg + 1] - v) / h, b = (v - x[seg]) / h;
-      res = a * y[seg] + b * y[seg + 1] + ((a * a * a - a) * m[seg] + (b * b * b - b) * m[seg + 1]) * h * h / 6.0;
+      double h = x[seg + 1] - x[seg];
+      if (h < 1e-12) { res = y[seg]; }
+      else {
+        double a = (x[seg + 1] - v) / h, b = (v - x[seg]) / h;
+        res = a * y[seg] + b * y[seg + 1] + ((a * a * a - a) * m[seg] + (b * b * b - b) * m[seg + 1]) * h * h / 6.0;
+      }
     }
     out[k] = (float)(res < 0.0 ? 0.0 : res > 1.0 ? 1.0 : res);
   }

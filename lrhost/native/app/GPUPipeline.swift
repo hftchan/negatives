@@ -515,8 +515,10 @@ static inline float3 dtone(constant float *t, int k, float3 c) {
   float fa = dT(t, k, a), fb = dT(t, k, b);
   return fb + (c - b) * (d > 1e-7f ? (fa - fb) / d : 0.f);
 }
-static inline float3 dge(float3 x, int g) { return g == 0 ? x : (g == 2 ? powr(max(x, 0.f), 1.f / 1.8f) : (g == 3 ? powr(max(x, 0.f), 1.f / 2.2f) : dE(x))); }
-static inline float3 dgd(float3 x, int g) { return g == 0 ? x : (g == 2 ? powr(max(x, 0.f), 1.8f) : (g == 3 ? powr(max(x, 0.f), 2.2f) : dL(x))); }
+static inline float3 dE_romm(float3 x) { return select(powr(max(x, 1e-9f), 1.f / 1.8f), 16.f * max(x, 0.f), x < (1.f / 512.f)); }
+static inline float3 dL_romm(float3 x) { return select(powr(max(x, 1e-9f), 1.8f), max(x, 0.f) * (1.f / 16.f), x < (16.f / 512.f)); }
+static inline float3 dge(float3 x, int g) { return g == 0 ? x : (g == 2 ? dE_romm(x) : (g == 3 ? powr(max(x, 0.f), 1.f / 2.2f) : dE(x))); }
+static inline float3 dgd(float3 x, int g) { return g == 0 ? x : (g == 2 ? dL_romm(x) : (g == 3 ? powr(max(x, 0.f), 2.2f) : dL(x))); }
 static inline float3 dm3(constant float *m, float3 v) {
   return float3(m[0]*v.x + m[1]*v.y + m[2]*v.z, m[3]*v.x + m[4]*v.y + m[5]*v.z, m[6]*v.x + m[7]*v.y + m[8]*v.z);
 }
@@ -546,18 +548,22 @@ kernel void dev_color_k(
     float y0 = float(y) * fy, y1 = y0 + fy;
     float x0 = float(x) * fx, x1 = x0 + fx;
     float3 acc = float3(0.f);
+    float wsum = 0.f;
     for (int j = int(y0); j < p.cropH && float(j) < y1; j++) {
       float wy = min(float(j + 1), y1) - max(float(j), y0);
       if (wy <= 0.f) continue;
       float3 rowa = float3(0.f);
+      float rw = 0.f;
       for (int k = int(x0); k < p.cropW && float(k) < x1; k++) {
         float wx = min(float(k + 1), x1) - max(float(k), x0);
         if (wx <= 0.f) continue;
         rowa += wx * src.read(uint2(uint(p.cropX + k), uint(p.cropY + j))).rgb;
+        rw += wx;
       }
       acc += wy * rowa;
+      wsum += wy * rw;
     }
-    rawc = acc / (fx * fy);
+    rawc = acc / max(wsum, 1e-6f);
   }
   rawc *= float3(p.texScale[0], p.texScale[1], p.texScale[2]);
   float3 c = clamp(dm3(p.M, min(rawc, float3(p.n0, p.n1, p.n2))) * p.e, 0.f, 1.f);
@@ -599,7 +605,7 @@ kernel void dev_color_k(
   sp = clamp(sp, 0.f, 1.f);
   if (p.spCurve == 0) sp = dE(sp);
   else if (p.spCurve == 1) sp = powr(sp, 1.f / 2.2f);
-  else sp = powr(sp, 1.f / 1.8f);
+  else sp = dE_romm(sp);
   float lum = 0.25f * sp.r + 0.60f * sp.g + 0.15f * sp.b;
   work.write(float4(sp, lum), gid);
 }
@@ -835,7 +841,9 @@ final class GPUPipeline {
     let cr = customCrop ?? [Int(s.crop.0), Int(s.crop.1), Int(s.crop.2), Int(s.crop.3)]
     let P = Int(s.period), cell = P == 6 ? 3 : 2
     let x0 = (cr[0] + cell - 1) / cell * cell, y0 = (cr[1] + cell - 1) / cell * cell
-    var n = 1; let L = max(cr[2], cr[3]); while L / (cell * n) > maxLong { n += 1 }
+    var n = 1; let L = max(cr[2], cr[3])
+    // Never overshrink below target maxLong (keeps 24MP Bayer at crisp 3000px & 40MP X-Trans at 2576px!)
+    while L / (cell * (n + 1)) >= maxLong { n += 1 }
     let S = cell * n, w = (cr[0] + cr[2] - x0) / S, h = (cr[1] + cr[3] - y0) / S
     guard w > 0, h > 0, let (buf, off) = sensorBuffer(s) else { return nil }
     let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: mipmapped)
@@ -890,6 +898,8 @@ final class GPUPipeline {
 
     if s.period == 2 {
       let (col, blk) = copyCFA(s)
+      var cnt = [0, 0, 0, 0]; for v in [col[0], col[1], col[6], col[7]] { cnt[Int(v & 3)] += 1 }
+      guard cnt[0] == 1, cnt[1] == 2, cnt[2] == 1 else { return nil }
       var bp = BayerParams()
       bp.pitch = s.pitch; bp.w = s.w; bp.h = s.h
       bp.cfa = (col[0], col[1], col[6], col[7])

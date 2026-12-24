@@ -67,7 +67,14 @@ func curve(_ pts: [Double]) -> Table {
   return t }
 /// curves are written as [x,y,x,y] or ["x,y","x,y"]
 func flat(_ c: J) -> [Double] { (c.array ?? []).flatMap { v -> [Double] in v.string.map { $0.split(separator: ",").map { Double($0.trimmingCharacters(in: .whitespaces)) ?? 0 } } ?? [v.number ?? 0] } }
-func wholeImage(_ m: J) -> Bool { let r = (m["CorrectionMasks"].array ?? []).map { $0["CorrectionRangeMask"] }; return r.count == 1 && r[0]["Type"].number == 2 && (r[0]["LumRange"].string ?? "").hasPrefix("0.000000 0.000000 1.000000 1.000000") }
+func wholeImage(_ m: J) -> Bool {
+  if case .bool(false) = m["CorrectionActive"] { return false }
+  let masks = m["CorrectionMasks"].array ?? []
+  guard masks.count == 1 else { return false }
+  if case .bool(false) = masks[0]["MaskActive"] { return false }
+  let r = masks[0]["CorrectionRangeMask"]
+  return r["Type"].number == 2 && (r["LumRange"].string ?? "").hasPrefix("0.000000 0.000000 1.000000 1.000000")
+}
 private let RGB = ["Red", "Green", "Blue"]
 private func channels(_ s: Obj) -> [[Table]] { let M = (s["MaskGroupBasedCorrections"]?.array ?? []).filter(wholeImage); return RGB.map { k in ([s["ToneCurvePV2012" + k] ?? .null] + M.map { $0[k + "Curve"] }).filter { !($0.array ?? []).isEmpty }.map { curve(flat($0)) } } }
 func num(_ s: Obj, _ k: String, _ d: Double = 0) -> Double { switch s[k] { case .num(let n)?: return n; case .str(let t)?: return Double(t) ?? d; default: return d } }
@@ -77,7 +84,12 @@ func lookId(_ s: Obj) -> String { guard let l = s["Look"], l.object != nil else 
 /// Everything the renderers need for one photo's settings
 final class Plan { let n: [Double], M: M3, e: Double, main: Table?, rgb: [Table], sat: Double, prof: Profile, look: Look?, amount: Double, to: M3, from: M3
   init(_ p: Profile, _ neutral: [Double], _ s: Obj, _ look: Look?) { prof = p; self.look = look; amount = s["Look"]?["Amount"].number ?? 1; let xy = whiteXY(p, neutral, s), C = p.cm(xy); var n = mv(C, xyz(xy)); let mx = n.max()!; n = n.map { $0 / mx }; let m = mul(Space.toPP, mul(adapt(xyz(xy)), inv3(C))), w = mv(m, n); self.n = n; M = (0..<9).map { m[$0] / w[$0 / 3] }
-    let tc = flat(s["ToneCurvePV2012"] ?? .null); main = tc.isEmpty || tc == [0, 0, 255, 255] ? nil : curve(tc)
+    let tc = flat(s["ToneCurvePV2012"] ?? .null)
+    let M = (s["MaskGroupBasedCorrections"]?.array ?? []).filter(wholeImage)
+    var mains: [Table] = []
+    if !tc.isEmpty, tc != [0, 0, 255, 255] { mains.append(curve(tc)) }
+    for mk in M { let mc = flat(mk["MainCurve"]); if !mc.isEmpty, mc != [0, 0, 255, 255] { mains.append(curve(mc)) } }
+    main = mains.isEmpty ? nil : (mains.count == 1 ? mains[0] : Table { x in mains.reduce(x) { $1.at($0) } })
     rgb = channels(s).map { c in if c.count == 1 { return c[0] }; return Table { x in c.reduce(x) { $1.at($0) } } }
     e = pow(2, p.bl + num(s, "Exposure2012")); sat = s["ConvertToGrayscale"]?.bool == true ? 0 : max(0, min(2, 1 + num(s, "Saturation") / 100))
     let prim = look.map { [Space.xyz[.sRGB]!, Space.xyz[.adobe]!, Space.toPP][min(2, $0.prim)] } ?? Space.toPP; to = mul(prim, Space.fromPP); from = inv3(to) }

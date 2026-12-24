@@ -11,8 +11,10 @@ static float3 E(float3 x) { return select(1.055 * pow(max(x, 1e-9), 1. / 2.4) - 
 static float3 L(float3 x) { return select(pow((x + .055) / 1.055, 2.4), x / 12.92, x <= .04045); }
 static float T(constant float *t, int k, float x) { x = clamp(x, 0., 1.) * 4096; int i = int(x); constant float *a = t + k * 4098; return a[i] + (a[i + 1] - a[i]) * (x - i); }
 static float3 tone(constant float *t, int k, float3 c) { float a = max3(c.r, c.g, c.b), b = min3(c.r, c.g, c.b), d = a - b, fa = T(t, k, a), fb = T(t, k, b); return fb + (c - b) * (d > 1e-7 ? (fa - fb) / d : 0); }
-static float3 ge(float3 x, int g) { return g == 0 ? x : g == 2 ? pow(x, 1 / 1.8) : g == 3 ? pow(x, 1 / 2.2) : E(x); }
-static float3 gd(float3 x, int g) { return g == 0 ? x : g == 2 ? pow(x, 1.8) : g == 3 ? pow(x, 2.2) : L(x); }
+static float3 E_romm(float3 x) { return select(pow(max(x, 1e-9), 1 / 1.8), 16 * max(x, 0.), x < (1. / 512.)); }
+static float3 L_romm(float3 x) { return select(pow(max(x, 1e-9), 1.8), max(x, 0.) / 16., x < (16. / 512.)); }
+static float3 ge(float3 x, int g) { return g == 0 ? x : g == 2 ? E_romm(x) : g == 3 ? pow(x, 1 / 2.2) : E(x); }
+static float3 gd(float3 x, int g) { return g == 0 ? x : g == 2 ? L_romm(x) : g == 3 ? pow(x, 2.2) : L(x); }
 static float3 m3(constant float *m, float3 v) { return float3(m[0] * v.x + m[1] * v.y + m[2] * v.z, m[3] * v.x + m[4] * v.y + m[5] * v.z, m[6] * v.x + m[7] * v.y + m[8] * v.z); }
 fragment float4 fs(V in [[stage_in]], constant float *u [[buffer(0)]], constant float *t [[buffer(1)]], texture2d<float> raw [[texture(0)]], texture3d<float> hsv [[texture(1)]], texture3d<float> lut [[texture(2)]]) {
   constexpr sampler s(filter::linear, mip_filter::linear, address::clamp_to_edge), hs(filter::linear, s_address::clamp_to_edge, t_address::repeat, r_address::clamp_to_edge), ls(filter::linear, address::clamp_to_edge);
