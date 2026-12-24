@@ -17,7 +17,7 @@ final class Engine { static let BIG: Int32 = 2200, SMALL: Int32 = 1100, THUMB: I
   final class Photo { let name: String, src: Source, info: Info, prof: Profile, neutral: [Double]; var small: Pic?, settings = Obj(), rot: Int, gone = false; init(_ s: Source, _ i: Info, _ p: Profile, _ n: [Double], _ r: Int) { name = s.name; src = s; info = i; prof = p; neutral = n; rot = r } }
   private enum LookState { case loading, none, some(Look) }
   private final class CachedRaw { let path: String, h: OpaquePointer, info: Info, j: J; let lock = NSLock(); init(_ path: String, _ h: OpaquePointer, _ info: Info, _ j: J) { self.path = path; self.h = h; self.info = info; self.j = j }; deinit { nr_raw_close(h) } }
-  let lua = Workers("plug-in", 1, .userInteractive), raw: Workers, net = Workers("net", 2), magick: Magick; let data: String, root: String; let event: (Event) -> Void
+  let lua = Workers("plug-in", 1, .userInteractive), raw: Workers, net = Workers("net", 2), io = Workers("io", 1, .utility), magick: Magick; let data: String, root: String; let event: (Event) -> Void
   private var photos: [Photo] = [], looks: [String: LookState] = [:], runs: [String: String?] = [:], http: [String: String] = [:], hid = 0, fails: [Int: String] = [:], used: [Int] = [], loading = Set<Int>(), waiters: [Int: [() -> Void]] = [:], lookWaiters: [String: [() -> Void]] = [:], seen: [String: String]?, presets = "{}", machine = "", prefs = "{}", icc = Data()
   private let dcps = Locked([String: Profile]()), asks = Locked([Int: (Bool) -> Void]())
   private let rawLRU = Locked([CachedRaw]())
@@ -116,7 +116,7 @@ final class Engine { static let BIG: Int32 = 2200, SMALL: Int32 = 1100, THUMB: I
     var b = [CChar](repeating: 0, count: 16384); let h = nr_raw_open(f, &b, 16384); let j = try J(parse: String(cString: b))
     guard let h else { let e = j["error"].string ?? ""; throw Fail(e.range(of: "nsupported|not RAW", options: .regularExpression) != nil ? "not a camera raw file" : e) }
     let entry = CachedRaw(f, h, Info(j), j)
-    rawLRU.use { list in list.append(entry); while list.count > 2 { list.removeFirst() } }
+    rawLRU.use { list in list.append(entry); while list.count > 3 { list.removeFirst() } }
     return entry }
   func withRaw<T>(_ f: String, _ use: ((h: OpaquePointer, info: Info), J) throws -> T) throws -> T {
     let entry = try cachedRaw(f); entry.lock.lock(); defer { entry.lock.unlock() }
@@ -147,7 +147,7 @@ final class Engine { static let BIG: Int32 = 2200, SMALL: Int32 = 1100, THUMB: I
     func camera(_ ex: J, _ i: Info) -> String { ex["unique"].string ?? i.make + " " + i.model }
     func camXYZ(_ j: J) -> [Double] { (j["cam_xyz"].array ?? []).compactMap(\.number) }
     if let m = try? J(parse: Data(contentsOf: URL(fileURLWithPath: s.cache + ".json"))), m["v"].int == Engine.CV, m["size"].int == size, let t = readPic(s.cache + ".t", m["thumb"]) { let i = Info(m["i"]); return Read(info: i, ex: m["ex"], prof: try profile(camera(m["ex"], i), camXYZ: camXYZ(m["i"])), small: nil, thumb: t) }
-    return try withRaw(s.file) { r, j in let ex = exifCamera(s.file), p = try profile(camera(ex, r.info), camXYZ: camXYZ(j)), a = try shrink(r.h, r.info, Engine.SMALL), t = try picShrink(a, Engine.THUMB); try? FileManager.default.createDirectory(atPath: (s.cache as NSString).deletingLastPathComponent, withIntermediateDirectories: true); let u = { (e: String) in URL(fileURLWithPath: s.cache + e) }; do { try a.data.write(to: u(".s")); try t.data.write(to: u(".t")); try Data(J.obj(["v": J(Engine.CV), "size": J(size), "ex": ex, "i": j, "small": .arr([J(a.w), J(a.h)]), "thumb": .arr([J(t.w), J(t.h)])]).text.utf8).write(to: u(".json")) } catch {}; return Read(info: r.info, ex: ex, prof: p, small: a, thumb: t) } }
+    return try withRaw(s.file) { r, j in let ex = exifCamera(s.file), p = try profile(camera(ex, r.info), camXYZ: camXYZ(j)), a = try shrink(r.h, r.info, Engine.SMALL), t = try picShrink(a, Engine.THUMB); try? FileManager.default.createDirectory(atPath: (s.cache as NSString).deletingLastPathComponent, withIntermediateDirectories: true); let u = { (e: String) in URL(fileURLWithPath: s.cache + e) }; let meta = Data(J.obj(["v": J(Engine.CV), "size": J(size), "ex": ex, "i": j, "small": .arr([J(a.w), J(a.h)]), "thumb": .arr([J(t.w), J(t.h)])]).text.utf8); do { try t.data.write(to: u(".t"), options: .atomic); try meta.write(to: u(".json"), options: .atomic) } catch {}; self.io.add { try? a.data.write(to: u(".s"), options: .atomic) }; return Read(info: r.info, ex: ex, prof: p, small: a, thumb: t) } }
   // MARK: photos
   func add(_ s: Source, rot: Int?, snap: String?) async throws -> Shot { let r = try await raw.run { try self.read(s) }; return try await on { [self] in let i = r.info, n = i.neutral, tt = xy2tt(r.prof.neutral2xy(n)), p = Photo(s, i, r.prof, n, rot ?? [3: 2, 5: 3, 6: 1][i.flip] ?? 0), f = { (v: Double) in J.num((v + 0.5).rounded(.down)) }; p.small = r.small; photos.append(p)
       let id = Int(try eval("return tostring(LR.add(" + J.obj(["name": .str(p.name), "width": J(i.crop[2]), "height": J(i.crop[3]), "make": .str(r.ex["make"].string ?? i.make), "model": .str(r.ex["model"].string ?? i.model), "iso": .num(i.iso), "aperture": .num(i.aperture), "shutter": .num(i.shutter), "focal": .num(i.focal), "lens": .str(i.lens), "temperature": f(tt[0]), "tint": f(tt[1])]).lua + "))")) ?? photos.count

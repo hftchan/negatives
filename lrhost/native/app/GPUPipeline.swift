@@ -109,9 +109,10 @@ kernel void bayer_demosaic_k(
 }
 
 /* ============================================================================
- * 3. X-TRANS MARKESTEIJN (1-PASS & 3-PASS) GPU DEMOSAIC — FP16 LAB/DRV + 3D FUSED
- * Uses large strips (180 rows), single command buffer, half-precision Lab & sqrt(drv)
- * for 2x DRAM bandwidth & 6x fewer kernel dispatches on A17 Pro GPU.
+ * 3. X-TRANS MARKESTEIJN (1-PASS & 3-PASS) GPU DEMOSAIC — THREADGROUP SRAM FUSED
+ * Fuses Lab + directional slope in 1.9 KB on-chip SRAM (deletes 66 MB bLab buffer!),
+ * uses 648 B / 400 B threadgroup tiles in homo & finish (9x-25x fewer DRAM reads),
+ * and keeps stripH = 60 cache-resident in A17 Pro SLC with a single command buffer.
  * ============================================================================ */
 struct XTP {
   int pitch, w, h;
@@ -328,76 +329,92 @@ static inline float lab_cbrt_fast(float r) {
   return r > 0.008856f ? powr(r, 1.f / 3.f) : (7.787f * r + 16.f / 116.f);
 }
 
-/* 3D fused Lab across ALL directions d in 0..<nd at once, stored as half (unscaled by 64x -> fits half cleanly, 2x less DRAM!) */
-kernel void xt_lab_3d_k(
+/* Fused Lab + Directional Slope in 18x18 threadgroup SRAM (1.9 KB): ZERO bLab DRAM reads/writes! */
+kernel void xt_lab_slope_tg_k(
   constant XTP &p [[buffer(0)]],
   device const ushort *planes [[buffer(1)]],
-  device half *lab [[buffer(2)]],
-  uint3 gid [[thread_position_in_grid]])
-{
-  int b = p.edge - 4;
-  int c = int(gid.x) + b, r = int(gid.y) + b, d = int(gid.z);
-  if (d >= p.nd || c >= p.sw - b || r >= p.sh - b) return;
-  uint stride = uint(p.sw) * uint(p.sh);
-  uint pbase = uint(d) * 3 * stride;
-  uint i = uint(r) * uint(p.sw) + uint(c);
-  float R = float(planes[pbase + i]);
-  float G = float(planes[pbase + stride + i]);
-  float B = float(planes[pbase + 2 * stride + i]);
-  float x0 = clamp(0.5f + p.cam[0] * R + p.cam[1] * G + p.cam[2] * B, 0.f, 65535.f) * (1.f / 65535.f);
-  float x1 = clamp(0.5f + p.cam[3] * R + p.cam[4] * G + p.cam[5] * B, 0.f, 65535.f) * (1.f / 65535.f);
-  float x2 = clamp(0.5f + p.cam[6] * R + p.cam[7] * G + p.cam[8] * B, 0.f, 65535.f) * (1.f / 65535.f);
-  float f0 = lab_cbrt_fast(x0), f1 = lab_cbrt_fast(x1), f2 = lab_cbrt_fast(x2);
-  lab[pbase + i]              = half(116.f * f1 - 16.f);
-  lab[pbase + stride + i]     = half(500.f * (f0 - f1));
-  lab[pbase + 2 * stride + i] = half(200.f * (f1 - f2));
-}
-
-/* 3D fused Slope across ALL directions d in 0..<nd at once, stored as half(sqrt(drv)) -> 2x less DRAM! */
-kernel void xt_slope_3d_k(
-  constant XTP &p [[buffer(0)]],
-  device const half *lab [[buffer(1)]],
   device half *drv [[buffer(2)]],
-  uint3 gid [[thread_position_in_grid]])
+  uint3 tgid [[threadgroup_position_in_grid]],
+  uint2 tid [[thread_position_in_threadgroup]])
 {
+  threadgroup half tL[324], tA[324], tB[324];
   int b = p.edge - 3;
-  int c = int(gid.x) + b, r = int(gid.y) + b, d = int(gid.z);
-  if (d >= p.nd || c >= p.sw - b || r >= p.sh - b) return;
-  int dirs[4] = {1, p.sw, p.sw + 1, p.sw - 1};
-  int f = dirs[d & 3];
+  int d = int(tgid.z);
+  if (d >= p.nd) return;
+  int c0 = b + int(tgid.x) * 16;
+  int r0 = b + int(tgid.y) * 16;
   uint stride = uint(p.sw) * uint(p.sh);
-  uint pbase = uint(d) * 3 * stride;
-  int i = r * p.sw + c;
-  device const half *L = lab + pbase, *A = lab + pbase + stride, *B = lab + pbase + 2 * stride;
-  float g  = 2.f * float(L[i]) - float(L[i + f]) - float(L[i - f]);
-  float a  = 2.f * float(A[i]) - float(A[i + f]) - float(A[i - f]) + g * (500.f / 232.f);
-  float bb = 2.f * float(B[i]) - float(B[i + f]) - float(B[i - f]) - g * (500.f / 580.f);
-  drv[uint(d) * stride + uint(i)] = half(sqrt(g * g + a * a + bb * bb));
+  uint pbase = uint(d) * 3u * stride;
+  uint lid = tid.y * 16u + tid.x;
+  for (uint idx = lid; idx < 324u; idx += 256u) {
+    int ty = int(idx / 18u), tx = int(idx % 18u);
+    int cc = clamp(c0 - 1 + tx, 0, p.sw - 1);
+    int rr = clamp(r0 - 1 + ty, 0, p.sh - 1);
+    uint i = uint(rr) * uint(p.sw) + uint(cc);
+    float R = float(planes[pbase + i]);
+    float G = float(planes[pbase + stride + i]);
+    float B = float(planes[pbase + 2u * stride + i]);
+    float x0 = clamp(0.5f + p.cam[0] * R + p.cam[1] * G + p.cam[2] * B, 0.f, 65535.f) * (1.f / 65535.f);
+    float x1 = clamp(0.5f + p.cam[3] * R + p.cam[4] * G + p.cam[5] * B, 0.f, 65535.f) * (1.f / 65535.f);
+    float x2 = clamp(0.5f + p.cam[6] * R + p.cam[7] * G + p.cam[8] * B, 0.f, 65535.f) * (1.f / 65535.f);
+    float f0 = lab_cbrt_fast(x0), f1 = lab_cbrt_fast(x1), f2 = lab_cbrt_fast(x2);
+    tL[idx] = half(116.f * f1 - 16.f);
+    tA[idx] = half(500.f * (f0 - f1));
+    tB[idx] = half(200.f * (f1 - f2));
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+  int c = c0 + int(tid.x), r = r0 + int(tid.y);
+  if (c >= p.sw - b || r >= p.sh - b) return;
+  const int steps[4] = {1, 18, 19, 17};
+  int f = steps[d & 3];
+  int ti = (int(tid.y) + 1) * 18 + (int(tid.x) + 1);
+  float g  = 2.f * float(tL[ti]) - float(tL[ti + f]) - float(tL[ti - f]);
+  float a  = 2.f * float(tA[ti]) - float(tA[ti + f]) - float(tA[ti - f]) + g * (500.f / 232.f);
+  float bb = 2.f * float(tB[ti]) - float(tB[ti + f]) - float(tB[ti - f]) - g * (500.f / 580.f);
+  drv[uint(d) * stride + uint(r) * uint(p.sw) + uint(c)] = half(sqrt(g * g + a * a + bb * bb));
 }
 
 kernel void xt_homo_k(
   constant XTP &p [[buffer(0)]],
   device const half *drv [[buffer(1)]],
   device uchar *homo [[buffer(2)]],
-  uint2 gid [[thread_position_in_grid]])
+  uint2 tgid [[threadgroup_position_in_grid]],
+  uint2 tid [[thread_position_in_threadgroup]])
 {
+  threadgroup half dTile[324];
   int b = p.edge - 2;
-  int c = int(gid.x) + b, r = int(gid.y) + b;
-  if (c >= p.sw - b || r >= p.sh - b) return;
+  int c0 = b + int(tgid.x) * 16;
+  int r0 = b + int(tgid.y) * 16;
+  int c = c0 + int(tid.x), r = r0 + int(tid.y);
+  bool valid = (c < p.sw - b && r < p.sh - b);
   uint stride = uint(p.sw) * uint(p.sh);
-  int i = r * p.sw + c;
-  half least = drv[i];
-  for (int d = 1; d < p.nd; d++) least = min(least, drv[uint(d) * stride + uint(i)]);
-  // sqrt(8) = 2.82842712 -> exact match to drv^2 <= 8 * least^2
-  half thresh = least * half(2.828427h);
+  uint i = valid ? (uint(r) * uint(p.sw) + uint(c)) : 0u;
+  half thresh = half(0.h);
+  if (valid) {
+    half least = drv[i];
+    for (int d = 1; d < p.nd; d++) least = min(least, drv[uint(d) * stride + i]);
+    thresh = least * half(2.828427h);
+  }
+  uint lid = tid.y * 16u + tid.x;
+  int ti = (int(tid.y) + 1) * 18 + (int(tid.x) + 1);
   for (int d = 0; d < p.nd; d++) {
     device const half *dd = drv + uint(d) * stride;
-    uint s = 0;
-    for (int dy = -1; dy <= 1; dy++) {
-      int row = i + dy * p.sw;
-      s += uint(dd[row - 1] <= thresh) + uint(dd[row] <= thresh) + uint(dd[row + 1] <= thresh);
+    for (uint idx = lid; idx < 324u; idx += 256u) {
+      int ty = int(idx / 18u), tx = int(idx % 18u);
+      int cc = clamp(c0 - 1 + tx, 0, p.sw - 1);
+      int rr = clamp(r0 - 1 + ty, 0, p.sh - 1);
+      dTile[idx] = dd[uint(rr) * uint(p.sw) + uint(cc)];
     }
-    homo[uint(d) * stride + uint(i)] = uchar(s);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (valid) {
+      uint s = 0;
+      for (int dy = -1; dy <= 1; dy++) {
+        int row = ti + dy * 18;
+        s += uint(dTile[row - 1] <= thresh) + uint(dTile[row] <= thresh) + uint(dTile[row + 1] <= thresh);
+      }
+      homo[uint(d) * stride + i] = uchar(s);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
 }
 
@@ -406,23 +423,39 @@ kernel void xt_finish_k(
   device const ushort *planes [[buffer(1)]],
   device const uchar *homo [[buffer(2)]],
   texture2d<float, access::write> dst [[texture(0)]],
-  uint2 gid [[thread_position_in_grid]])
+  uint2 tgid [[threadgroup_position_in_grid]],
+  uint2 tid [[thread_position_in_threadgroup]])
 {
-  int x = int(gid.x), y = int(gid.y);
-  if (x >= p.w || y >= p.ch) return;
-  int r = y + p.edge, c = x + p.edge;
-  int i = r * p.sw + c;
+  threadgroup uchar hTile[400];
+  int x0 = int(tgid.x) * 16;
+  int y0 = int(tgid.y) * 16;
+  int x = x0 + int(tid.x), y = y0 + int(tid.y);
+  bool valid = (x < p.w && y < p.ch);
+  int c0 = x0 + p.edge, r0 = y0 + p.edge;
   uint stride = uint(p.sw) * uint(p.sh);
+  uint lid = tid.y * 16u + tid.x;
+  int ti = (int(tid.y) + 2) * 20 + (int(tid.x) + 2);
   uchar sum[8];
   for (int d = 0; d < p.nd; d++) {
     device const uchar *hm = homo + uint(d) * stride;
-    uint s = 0;
-    for (int dy = -2; dy <= 2; dy++) {
-      int row = i + dy * p.sw;
-      s += uint(hm[row - 2]) + uint(hm[row - 1]) + uint(hm[row]) + uint(hm[row + 1]) + uint(hm[row + 2]);
+    for (uint idx = lid; idx < 400u; idx += 256u) {
+      int ty = int(idx / 20u), tx = int(idx % 20u);
+      int cc = clamp(c0 - 2 + tx, 0, p.sw - 1);
+      int rr = clamp(r0 - 2 + ty, 0, p.sh - 1);
+      hTile[idx] = hm[uint(rr) * uint(p.sw) + uint(cc)];
     }
-    sum[d] = uchar(s);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (valid) {
+      uint s = 0;
+      for (int dy = -2; dy <= 2; dy++) {
+        int row = ti + dy * 20;
+        s += uint(hTile[row - 2]) + uint(hTile[row - 1]) + uint(hTile[row]) + uint(hTile[row + 1]) + uint(hTile[row + 2]);
+      }
+      sum[d] = uchar(s);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
   }
+  if (!valid) return;
   if (p.nd == 8) {
     for (int d = 0; d < 4; d++) {
       uchar e = sum[d], f = sum[d + 4];
@@ -433,13 +466,14 @@ kernel void xt_finish_k(
   uchar top = sum[0];
   for (int d = 1; d < p.nd; d++) top = max(top, sum[d]);
   top = uchar(int(top) - (int(top) >> 3));
+  uint i = uint(y + p.edge) * uint(p.sw) + uint(x + p.edge);
   float a0 = 0, a1 = 0, a2 = 0, cnt = 0;
   for (int d = 0; d < p.nd; d++) {
     if (sum[d] >= top) {
-      uint pbase = uint(d) * 3 * stride + uint(i);
+      uint pbase = uint(d) * 3u * stride + i;
       a0 += float(planes[pbase]);
       a1 += float(planes[pbase + stride]);
-      a2 += float(planes[pbase + 2 * stride]);
+      a2 += float(planes[pbase + 2u * stride]);
       cnt += 1.f;
     }
   }
@@ -680,7 +714,8 @@ kernel void bench_fp32_k(device const float4 *seed [[buffer(0)]], device float4 
 }
 
 kernel void bench_bw_k(device const float4 *src [[buffer(0)]], device float4 *dst [[buffer(1)]], uint gid [[thread_position_in_grid]]) {
-  dst[gid] = src[gid];
+  uint i = gid * 4u;
+  dst[i] = src[i]; dst[i + 1u] = src[i + 1u]; dst[i + 2u] = src[i + 2u]; dst[i + 3u] = src[i + 3u];
 }
 """
 
@@ -729,7 +764,7 @@ final class GPUPipeline {
   static let shared = GPUPipeline()
   let dev: MTLDevice, queue: MTLCommandQueue
   private let pShrink, pBayer: MTLComputePipelineState
-  private let pXtLoad, pXtGreen, pXtIso, pXtRB, pXtGsq, pXtP2Copy, pXtP2G, pXtLab3D, pXtSlope3D, pXtHomo, pXtFin: MTLComputePipelineState
+  private let pXtLoad, pXtGreen, pXtIso, pXtRB, pXtGsq, pXtP2Copy, pXtP2G, pXtLabSlope, pXtHomo, pXtFin: MTLComputePipelineState
   private let pDevColor, pDevSharpH, pDevOutBuf, pDevOutTex: MTLComputePipelineState
   private let pBenchFP16, pBenchFP32, pBenchBW: MTLComputePipelineState
   private let demosaicLock = NSLock()
@@ -747,7 +782,7 @@ final class GPUPipeline {
       pShrink = try mk("raw_shrink_k"); pBayer = try mk("bayer_demosaic_k")
       pXtLoad = try mk("xt_load_k"); pXtGreen = try mk("xt_green_k"); pXtIso = try mk("xt_spread_iso_k")
       pXtRB = try mk("xt_spread_rb_k"); pXtGsq = try mk("xt_spread_gsq_k"); pXtP2Copy = try mk("xt_pass2_copy_k")
-      pXtP2G = try mk("xt_pass2_g_k"); pXtLab3D = try mk("xt_lab_3d_k"); pXtSlope3D = try mk("xt_slope_3d_k")
+      pXtP2G = try mk("xt_pass2_g_k"); pXtLabSlope = try mk("xt_lab_slope_tg_k")
       pXtHomo = try mk("xt_homo_k"); pXtFin = try mk("xt_finish_k")
       pDevColor = try mk("dev_color_k"); pDevSharpH = try mk("dev_sharp_h_k")
       pDevOutBuf = try mk("dev_out_buf_k"); pDevOutTex = try mk("dev_out_tex_k")
@@ -777,6 +812,12 @@ final class GPUPipeline {
     let tw = min(16, p.threadExecutionWidth)
     let th = min(8, max(1, p.maxTotalThreadsPerThreadgroup / tw))
     e.dispatchThreads(MTLSize(width: w, height: h, depth: d), threadsPerThreadgroup: MTLSize(width: tw, height: th, depth: 1))
+  }
+
+  private func dispatchTG16(_ e: MTLComputeCommandEncoder, _ p: MTLComputePipelineState, _ w: Int, _ h: Int, _ d: Int = 1) {
+    guard w > 0, h > 0, d > 0 else { return }
+    e.setComputePipelineState(p)
+    e.dispatchThreadgroups(MTLSize(width: (w + 15) / 16, height: (h + 15) / 16, depth: d), threadsPerThreadgroup: MTLSize(width: 16, height: 16, depth: 1))
   }
 
   private func copyCFA(_ s: NRSensor) -> ([Int32], [UInt32]) {
@@ -888,7 +929,7 @@ final class GPUPipeline {
     let nd = passes > 1 ? 8 : 4
     let m = passes > 1 ? 18 : 12
     let edge = m + 6
-    let stripH = 180 // multiple of 6 -> 3x larger strips = 3x fewer dispatches & 3x less halo work!
+    let stripH = 60 // cache-resident in A17 Pro SLC with bLab eliminated!
     let sw = w + 2 * edge, maxSh = stripH + 2 * edge
     let maxStride = sw * maxSh
     guard
@@ -896,7 +937,6 @@ final class GPUPipeline {
       let bLo = dev.makeBuffer(length: maxStride * 2, options: .storageModePrivate),
       let bHi = dev.makeBuffer(length: maxStride * 2, options: .storageModePrivate),
       let bPlanes = dev.makeBuffer(length: nd * 3 * maxStride * 2, options: .storageModePrivate),
-      let bLab = dev.makeBuffer(length: nd * 3 * maxStride * 2, options: .storageModePrivate), // FP16 half!
       let bDrv = dev.makeBuffer(length: nd * maxStride * 2, options: .storageModePrivate),     // FP16 half!
       let bHomo = dev.makeBuffer(length: nd * maxStride, options: .storageModePrivate)
     else { return nil }
@@ -959,28 +999,24 @@ final class GPUPipeline {
           dispatch3D(enc, pXtGsq, sw, sh, 4)
         }
       }
-      // 5. Fused 3D CIELab + directional slope across ALL nd directions in just 2 dispatches (vs 16 before!)
-      let labW = sw - 2 * (edge - 4), labH = sh - 2 * (edge - 4)
+      // 5. Fused 3D CIELab + directional slope in 1.9 KB threadgroup SRAM (zero bLab buffer!)
       let slpW = sw - 2 * (edge - 3), slpH = sh - 2 * (edge - 3)
       enc.setBytes(&p, length: MemoryLayout<XTParams>.size, index: 0)
       enc.setBuffer(bPlanes, offset: 0, index: 1)
-      enc.setBuffer(bLab, offset: 0, index: 2)
-      dispatch3D(enc, pXtLab3D, labW, labH, nd)
-      enc.setBuffer(bLab, offset: 0, index: 1)
       enc.setBuffer(bDrv, offset: 0, index: 2)
-      dispatch3D(enc, pXtSlope3D, slpW, slpH, nd)
-      // 6. Homogeneity 3x3 count
+      dispatchTG16(enc, pXtLabSlope, slpW, slpH, nd)
+      // 6. Homogeneity 3x3 count in 648 B threadgroup SRAM
       let homW = sw - 2 * (edge - 2), homH = sh - 2 * (edge - 2)
       enc.setBytes(&p, length: MemoryLayout<XTParams>.size, index: 0)
       enc.setBuffer(bDrv, offset: 0, index: 1)
       enc.setBuffer(bHomo, offset: 0, index: 2)
-      dispatch2D(enc, pXtHomo, homW, homH)
-      // 7. 5x5 sum + best direction average -> outTex
+      dispatchTG16(enc, pXtHomo, homW, homH)
+      // 7. 5x5 sum in 400 B threadgroup SRAM + best direction average -> outTex
       enc.setBytes(&p, length: MemoryLayout<XTParams>.size, index: 0)
       enc.setBuffer(bPlanes, offset: 0, index: 1)
       enc.setBuffer(bHomo, offset: 0, index: 2)
       enc.setTexture(outTex, index: 0)
-      dispatch2D(enc, pXtFin, w, ch)
+      dispatchTG16(enc, pXtFin, w, ch)
     }
     enc.endEncoding()
     if mipmapped, outTex.mipmapLevelCount > 1, let blit = cmd.makeBlitCommandEncoder() {
@@ -1027,7 +1063,7 @@ final class GPUPipeline {
     var dp = makeDevParams(plan, texScale, crop: crop, uw: uw, uh: uh, outW: outW, outH: outH, rot: rot, space: space, bits: bits, stride: channels, sharpen: sharpen)
     let workDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: bits > 8 ? .rgba32Float : .rgba16Float, width: uw, height: uh, mipmapped: false)
     workDesc.usage = [.shaderWrite, .shaderRead]; workDesc.storageMode = .private
-    let blurDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Float, width: sharpen > 0 ? uw : 1, height: sharpen > 0 ? uh : 1, mipmapped: false)
+    let blurDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Float, width: sharpen > 0 ? uw : 1, height: sharpen > 0 ? uh : 1, mipmapped: false)
     blurDesc.usage = [.shaderWrite, .shaderRead]; blurDesc.storageMode = .private
     let outBytes = outW * outH * channels * (bits / 8)
     guard
@@ -1056,7 +1092,8 @@ final class GPUPipeline {
     dispatch2D(enc, pDevOutBuf, uw, uh)
     enc.endEncoding()
     cmd.commit(); cmd.waitUntilCompleted()
-    let data = Data(bytes: outBuf.contents(), count: outBytes)
+    // Zero-copy view backed directly by shared MTLBuffer (saves 96-122 MB alloc + memcpy on 24MP exports!)
+    let data = Data(bytesNoCopy: outBuf.contents(), count: outBytes, deallocator: .custom { _, _ in _ = outBuf })
     return Engine.Bitmap(w: outW, h: outH, bits: bits, channels: channels, data: data)
   }
 
@@ -1073,7 +1110,7 @@ final class GPUPipeline {
     var dp = makeDevParams(plan, texScale, crop: crop, uw: uw, uh: uh, outW: outW, outH: outH, rot: rot, space: space, bits: bits, stride: 4, sharpen: sharpen)
     let workDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: bits > 8 ? .rgba32Float : .rgba16Float, width: uw, height: uh, mipmapped: false)
     workDesc.usage = [.shaderWrite, .shaderRead]; workDesc.storageMode = .private
-    let blurDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r32Float, width: sharpen > 0 ? uw : 1, height: sharpen > 0 ? uh : 1, mipmapped: false)
+    let blurDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .r16Float, width: sharpen > 0 ? uw : 1, height: sharpen > 0 ? uh : 1, mipmapped: false)
     blurDesc.usage = [.shaderWrite, .shaderRead]; blurDesc.storageMode = .private
     let outDesc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: bits > 8 ? .rgba16Unorm : .rgba8Unorm, width: outW, height: outH, mipmapped: false)
     outDesc.usage = [.shaderWrite, .shaderRead]; outDesc.storageMode = .private
@@ -1139,14 +1176,14 @@ final class GPUPipeline {
         fp32TF = (flopsPerDispatch * 4.0) / sec / 1e12
       }
     }
-    // Unified Memory Bandwidth (64 MB read + 64 MB write = 128 MB * 4 = 512 MB)
+    // Unified Memory Bandwidth (64 MB private read + 64 MB private write = 128 MB * 4 = 512 MB, 4x unrolled float4)
     let count = 4 * 1024 * 1024
-    if let a = dev.makeBuffer(length: count * 16, options: .storageModeShared),
-       let b = dev.makeBuffer(length: count * 16, options: .storageModeShared),
+    if let a = dev.makeBuffer(length: count * 16, options: .storageModePrivate),
+       let b = dev.makeBuffer(length: count * 16, options: .storageModePrivate),
        let cmd = queue.makeCommandBuffer(), let enc = cmd.makeComputeCommandEncoder() {
       enc.setComputePipelineState(pBenchBW); enc.setBuffer(a, offset: 0, index: 0); enc.setBuffer(b, offset: 0, index: 1)
       let tg = MTLSize(width: min(256, pBenchBW.maxTotalThreadsPerThreadgroup), height: 1, depth: 1)
-      let grid = MTLSize(width: count, height: 1, depth: 1)
+      let grid = MTLSize(width: count / 4, height: 1, depth: 1)
       let t0 = ms()
       for _ in 0..<4 { enc.dispatchThreads(grid, threadsPerThreadgroup: tg) }
       enc.endEncoding(); cmd.commit(); cmd.waitUntilCompleted()

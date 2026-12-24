@@ -140,16 +140,18 @@ final class GPU { static let shared = GPU(); let dev: MTLDevice, queue: MTLComma
 
 struct Preview: UIViewRepresentable { let photo: Photo, view: Viewport; var bare = false; var tapped: ((CGPoint) -> Void)?; var swiped: ((Int) -> Void)?; var hold: ((Bool) -> Void)?
   func makeUIView(context c: Context) -> Canvas { Canvas(photo, view) }
-  func updateUIView(_ v: Canvas, context c: Context) { _ = (photo.rot, view.cropping, photo.shot?.id, view.size, photo.version); v.bare = bare; v.hold = hold; v.tapped = tapped; v.swiped = swiped; v.show(photo); v.drawNow() } }
+  func updateUIView(_ v: Canvas, context c: Context) { _ = (photo.rot, view.cropping, photo.shot?.id, view.size, photo.version); v.bare = bare; v.hold = hold; v.tapped = tapped; v.swiped = swiped; v.show(photo); v.drawIfNeeded() } }
 
-final class Canvas: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate { private var photo: Photo; private let port: Viewport; var tapped: ((CGPoint) -> Void)?, swiped: ((Int) -> Void)?, hold: ((Bool) -> Void)?, bare = false; private var asked: [String: Int] = [:]; private weak var pan: UIPanGestureRecognizer?
+final class Canvas: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate { private var photo: Photo; private let port: Viewport; var tapped: ((CGPoint) -> Void)?, swiped: ((Int) -> Void)?, hold: ((Bool) -> Void)?, bare = false; private var asked: [String: Int] = [:]; private weak var pan: UIPanGestureRecognizer?; private var lastSig = ""
   init(_ p: Photo, _ v: Viewport) { photo = p; port = v; super.init(frame: .zero, device: GPU.shared?.dev); colorPixelFormat = GPU.shared?.format ?? .bgra8Unorm
     if let ml = layer as? CAMetalLayer { ml.colorspace = CGColorSpace(name: CGColorSpace.displayP3); ml.maximumDrawableCount = 3; ml.presentsWithTransaction = false }
     clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1); isPaused = true; enableSetNeedsDisplay = false; delegate = self; presentsWithTransaction = false; preferredFramesPerSecond = 120; isMultipleTouchEnabled = true; isAccessibilityElement = true; accessibilityIdentifier = "preview"
     let a = UIPinchGestureRecognizer(target: self, action: #selector(pinch)), b = UIPanGestureRecognizer(target: self, action: #selector(drag)), d = UITapGestureRecognizer(target: self, action: #selector(double)), t = UITapGestureRecognizer(target: self, action: #selector(tap)), h = UILongPressGestureRecognizer(target: self, action: #selector(press)); h.minimumPressDuration = 0.35; d.numberOfTapsRequired = 2; t.require(toFail: d); for g in [a, b, d, t, h] { g.delegate = self; addGestureRecognizer(g) }; pan = b
     NotificationCenter.default.addObserver(forName: .redraw, object: nil, queue: .main) { [weak self] _ in self?.drawNow() } }
   required init(coder: NSCoder) { fatalError() }
-  func drawNow() { if window != nil, bounds.width > 0, bounds.height > 0 { draw() } }
+  private func sig() -> String { "\(photo.id)|\(photo.version)|\(photo.rot)|\(port.cropping)|\(bare)|\(Int(port.size.width))x\(Int(port.size.height))|\(GPU.shared?.size(photo.id) ?? 0)" }
+  func drawIfNeeded() { let s = sig(); if s != lastSig { drawNow() } }
+  func drawNow() { if window != nil, bounds.width > 0, bounds.height > 0 { lastSig = sig(); draw() } }
   func gestureRecognizer(_ a: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith b: UIGestureRecognizer) -> Bool { a.view === self && b.view === self }
   override func layoutSubviews() { super.layoutSubviews(); if port.size != bounds.size { let s = bounds.size; DispatchQueue.main.async { [self] in port.size = s; port.clamp(photo); drawNow() } } }
   func show(_ p: Photo) { let changed = (photo !== p); photo = p; accessibilityLabel = p.title; want(); if changed { prewarmNeighbors(p) } }
@@ -193,19 +195,15 @@ final class Canvas: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate { priv
           let m = try await e.small(i)
           tex = await Task.detached { g.texture(m) }.value
         } else if need == 2 {
-          if let gp = GPUPipeline.shared {
-            tex = (try? await e.raw.run(urgent: true) { try e.withRawSensor(p.src.file) { s, _ in gp.shrinkTexture(s, maxLong: Int(Engine.BIG)) } }) ?? nil
-          }
+          tex = (try? await e.raw.run(urgent: true) { guard let gp = GPUPipeline.shared else { return nil }; return try e.withRawSensor(p.src.file) { s, _ in gp.shrinkTexture(s, maxLong: Int(Engine.BIG)) } }) ?? nil
           if tex == nil { let m = try await e.pixels(p.src); tex = await Task.detached { g.texture(m) }.value }
         } else {
-          if let gp = GPUPipeline.shared {
-            if let res = (try? await e.raw.run(urgent: true) { try e.withRawSensor(p.src.file) { s, info -> (MTLTexture, SIMD3<Float>, CGRect)? in
-              guard let dm = gp.demosaicTexture(s, best: false, mipmapped: true) else { return nil }
-              let ic = CGRect(x: Double(info.crop[0]) / Double(info.w), y: Double(info.crop[1]) / Double(info.h), width: Double(info.crop[2]) / Double(info.w), height: Double(info.crop[3]) / Double(info.h))
-              return (dm.tex, dm.scale, ic)
-            } }) ?? nil {
-              tex = res.0; scale = res.1; inset = res.2
-            }
+          if let res = (try? await e.raw.run(urgent: true) { guard let gp = GPUPipeline.shared else { return nil }; return try e.withRawSensor(p.src.file) { s, info -> (MTLTexture, SIMD3<Float>, CGRect)? in
+            guard let dm = gp.demosaicTexture(s, best: false, mipmapped: true) else { return nil }
+            let ic = CGRect(x: Double(info.crop[0]) / Double(info.w), y: Double(info.crop[1]) / Double(info.h), width: Double(info.crop[2]) / Double(info.w), height: Double(info.crop[3]) / Double(info.h))
+            return (dm.tex, dm.scale, ic)
+          } }) ?? nil {
+            tex = res.0; scale = res.1; inset = res.2
           }
           if tex == nil { let m = try await e.full(p.src).0; tex = await Task.detached { g.texture(m) }.value }
         }

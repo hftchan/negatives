@@ -93,11 +93,13 @@ function H.refresh() if not win then return end local ch={}
   if win.roots then for _,r in ipairs(win.roots) do if r then walk(r) end end else for id in ipairs(nodes) do walk(id) end end
   if #ch>0 then js('update',J(ch)) end end
 local revs={}
--- photo settings are pushed IMMEDIATELY for 120Hz slider responsiveness; UI widget diffs are coalesced slightly
+-- photo settings are pushed IMMEDIATELY for 120Hz slider responsiveness; UI widget diffs are coalesced during active slider drags
 local last,since=0,nil
 H.afterstep=function(soon,now)
   for _,p in ipairs(H.catalog.photos) do if revs[p.localIdentifier]~=(rawget(p,'rev') or 0) then revs[p.localIdentifier]=rawget(p,'rev') or 0; js('settings',J{id=p.localIdentifier,settings=plain(p.settings)}) end end
-  since=since or now; local working=now-(H.heavy or 0)<.2; if now-last<(working and .04 or .008) then return last+(working and .04 or .008) end; if soon and now-since<.025 then return now end; last,since=now,nil
+  since=since or now; local working=now-(H.heavy or 0)<.2; local sliding=now-(H.sliding or 0)<.15
+  local gap=sliding and .06 or (working and .04 or .008)
+  if now-last<gap then return last+gap end; if soon and not sliding and now-since<.025 then return now end; last,since=now,nil
   H.refresh() end
 ---- what the page can do
 local function task(f) LrTasks.startAsyncTask(f) end
@@ -110,7 +112,7 @@ function H.event(id,what,v)
       if type(d.string_to_value)=='function' then v=d.string_to_value(d,v) elseif n.numeric then v=tonumber(v); if not v then shown[id]=nil return end; local lo,hi=tonumber(get(d.min,n.obj)),tonumber(get(d.max,n.obj)); if lo then v=math.max(lo,v) end if hi then v=math.min(hi,v) end end
       if type(d.validate)=='function' then local ok,nv,msg=d.validate(d,v); if not ok then shown[id]=nil; if msg then js('toast',tostring(msg)) end return end if nv~=nil then v=nv end end
       set(n,'value',v)
-    elseif k=='slider' then if d.integral then v=math.floor(v+.5) end set(n,'value',v)
+    elseif k=='slider' then H.sliding=H.now; if d.integral then v=math.floor(v+.5) end set(n,'value',v)
     elseif k=='checkbox' then local on,off=d.checked_value,d.unchecked_value; if on==nil then on=true end if off==nil then off=false end; if v then set(n,'value',on) else set(n,'value',off) end; if d.action then d.action(d) end
     elseif k=='radio_button' then set(n,'value',d.checked_value); if d.action then d.action(d) end
     elseif k=='tab_view' then n.tab=v; local c=nodes[n.kids[v]]; if c and c.node.identifier~=nil then set(n,'value',c.node.identifier) end
