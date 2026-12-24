@@ -71,7 +71,7 @@ import SwiftUI
     ("Exporting ten", { [self] in guard let r = roll else { throw Fail("no roll") }; let l = Array(r.photos.filter { $0.shot != nil }.prefix(10)); var x = ExportOptions(); x.long = 2048; let j = ExportJob(l, x, .files), t = ms(); await m.produce(j); return (j.failed.isEmpty && j.files.count == l.count, ["perPhotoMs": J(Int((ms() - t) / Double(max(1, l.count)))), "failed": .str(j.failed.first ?? "")]) }),
     // MARK: Hardware Potential & Optimization Lab
     ("Lab 1: A17 Pro GPU Roofline & UMA Bandwidth", { [self] in
-      guard let gp = GPUPipeline.shared else { return (nil, ["note": "no Metal"]) }
+      guard let gp = GPUPipeline.shared else { return (false, ["error": .str(GPUPipeline.initError ?? "no Metal")]) }
       let roof = await Task.detached { gp.benchmarkRoofline() }.value
       let cpuBW = await Task.detached { nr_bench_memcpy(32 << 20, 8) }.value
       return (roof.umaGBps > 0, ["fp16TFLOPS": round2(roof.fp16TFLOPS), "fp32TFLOPS": round2(roof.fp32TFLOPS), "gpuGBps": round1(roof.umaGBps), "cpuGBps": round1(cpuBW)])
@@ -106,7 +106,7 @@ import SwiftUI
     }),
     ("Lab 3: GPU vs CPU Demosaic & 24MP Develop Shootout", { [self] in
       let p = try need(), i = p.eid!
-      guard let gp = GPUPipeline.shared, let q = m.plan(p) else { return (nil, ["note": "no Metal"]) }
+      guard let gp = GPUPipeline.shared, let q = m.plan(p) else { return (false, ["error": .str(GPUPipeline.initError ?? "no Metal")]) }
       let st = try await m.engine.photoState(i)
       let crop = st.info.crop
       let eng = m.engine!

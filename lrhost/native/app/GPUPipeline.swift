@@ -337,7 +337,9 @@ kernel void xt_lab_slope_tg_k(
   uint3 tgid [[threadgroup_position_in_grid]],
   uint2 tid [[thread_position_in_threadgroup]])
 {
-  threadgroup half tL[324], tA[324], tB[324];
+  threadgroup half tL[324];
+  threadgroup half tA[324];
+  threadgroup half tB[324];
   int b = p.edge - 3;
   int d = int(tgid.z);
   if (d >= p.nd) return;
@@ -365,7 +367,7 @@ kernel void xt_lab_slope_tg_k(
   threadgroup_barrier(mem_flags::mem_threadgroup);
   int c = c0 + int(tid.x), r = r0 + int(tid.y);
   if (c >= p.sw - b || r >= p.sh - b) return;
-  const int steps[4] = {1, 18, 19, 17};
+  int steps[4] = {1, 18, 19, 17};
   int f = steps[d & 3];
   int ti = (int(tid.y) + 1) * 18 + (int(tid.x) + 1);
   float g  = 2.f * float(tL[ti]) - float(tL[ti + f]) - float(tL[ti - f]);
@@ -389,7 +391,7 @@ kernel void xt_homo_k(
   bool valid = (c < p.sw - b && r < p.sh - b);
   uint stride = uint(p.sw) * uint(p.sh);
   uint i = valid ? (uint(r) * uint(p.sw) + uint(c)) : 0u;
-  half thresh = half(0.h);
+  half thresh = half(0.0f);
   if (valid) {
     half least = drv[i];
     for (int d = 1; d < p.nd; d++) least = min(least, drv[uint(d) * stride + i]);
@@ -761,6 +763,7 @@ private struct DevParams {
 }
 
 final class GPUPipeline {
+  static var initError: String?
   static let shared = GPUPipeline()
   let dev: MTLDevice, queue: MTLCommandQueue
   private let pShrink, pBayer: MTLComputePipelineState
@@ -787,7 +790,7 @@ final class GPUPipeline {
       pDevColor = try mk("dev_color_k"); pDevSharpH = try mk("dev_sharp_h_k")
       pDevOutBuf = try mk("dev_out_buf_k"); pDevOutTex = try mk("dev_out_tex_k")
       pBenchFP16 = try mk("bench_fp16_k"); pBenchFP32 = try mk("bench_fp32_k"); pBenchBW = try mk("bench_bw_k")
-    } catch { NSLog("Negatives GPUPipeline: \(error)"); return nil }
+    } catch { GPUPipeline.initError = "\(error)"; NSLog("Negatives GPUPipeline: \(error)"); return nil }
   }
 
   /// Copy sensor data into a shared Metal buffer (~0.9ms on 51 GB/s LPDDR5; 100% safe on both iPhone and Simulator).
