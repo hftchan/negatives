@@ -5,7 +5,7 @@ struct SettingsView: View { @Environment(Model.self) private var m; @Environment
       Section {
         Toggle("100% Local Offline Mode", isOn: $m.offlineMode)
         LabeledContent("Plug-in", value: nr_net_cached("/bundle") != 0 ? "On iPhone" : "Not synced")
-        LabeledContent("Camera Profiles", value: m.dcpCount > 0 ? "\(m.dcpCount) cameras on iPhone" : (nr_net_cached("/dcp-pack") != 0 ? "Ready on iPhone" : "On demand"))
+        LabeledContent("Camera Profiles", value: m.dcpCount > 0 ? "\(m.dcpCount) cameras on iPhone" : (Engine.hasPack ? "Ready on iPhone" : "On demand"))
         if m.looksTotal > 0 { LabeledContent("Film Looks", value: "\(m.looksCached) / \(m.looksTotal) on iPhone") }
         Button { m.stock() } label: {
           HStack { Label("Sync Full Offline Pack", systemImage: "arrow.down.circle"); Spacer(); if m.syncingOffline { ProgressView().controlSize(.small) } }

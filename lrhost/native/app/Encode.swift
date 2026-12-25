@@ -65,11 +65,14 @@ extension Model {
   /// Full-GPU accelerated develop + zero-copy hardware encode with:
   /// 1) Always full-resolution edge-directed demosaic (Markesteijn 1-pass for <=50% exports -> 63.7 dB PSNR & 99.9% sharpness; 3-pass for >50% / full-size -> 100% reference quality; Bayer 5x5 Malvar-He-Cutler)
   /// 2) Heterogeneous CPU+GPU dual-engine scheduler: Lane 1 demosaics on GPU while Lane 2 simultaneously demosaics on 6-core CPU (guarded by cpuDemosaicLock to prevent CPU oversubscription)
-  func developGPU(_ id: Int, _ o: ExportOptions, best: Bool) async throws -> Data? {
+  func developGPU(_ id: Int, photoID: String, _ o: ExportOptions, best: Bool) async throws -> Data? {
     guard let gp = GPUPipeline.shared else { return nil }
     let st = try await engine.photoState(id)
     let bits = o.bits > 8 ? 16 : 8
     let long: Int? = o.long == 0 ? nil : o.long
+    // Zoom uses a one-pass full-sensor texture. Bayer has only one quality
+    // setting. A high-quality X-Trans export must still use all three passes.
+    let zoom = (!best || st.info.period == 2) ? GPU.shared?.fullSensor(photoID) : nil
     let plan = Plan(st.prof, st.neutral, st.settings, st.look)
     let b = box(st.settings), c = st.info.crop.map(Double.init)
     let x0 = Int(c[0] + b[0] * c[2]), y0 = Int(c[1] + b[1] * c[3])
@@ -83,7 +86,9 @@ extension Model {
       let t0 = ms()
       var srcTex: MTLTexture?, srcScale = SIMD3<Float>(1, 1, 1), mode = "gpu"
       // Heterogeneous scheduler: try GPU demosaic without blocking; if GPU is busy and CPU demosaic slot is free, run 6-core CPU in parallel!
-      if let dm = (try? self.engine.withRawSensor(st.src.file, { s, _ in gp.tryDemosaicTexture(s, best: best, mipmapped: false) })) ?? nil {
+      if let zoom, zoom.tex.width == st.info.w, zoom.tex.height == st.info.h {
+        srcTex = zoom.tex; srcScale = zoom.scale; mode = "zoom"
+      } else if let dm = (try? self.engine.withRawSensor(st.src.file, { s, _ in gp.tryDemosaicTexture(s, best: best, mipmapped: false) })) ?? nil {
         srcTex = dm.tex; srcScale = dm.scale; mode = "gpu"
       } else if Model.cpuDemosaicLock.try() {
         defer { Model.cpuDemosaicLock.unlock() }
@@ -118,15 +123,46 @@ extension Model {
     }
   }
 
+  @MainActor private func exportStem(_ p: Photo, _ o: ExportOptions, _ number: Int) -> String {
+    let stem: String
+    if o.naming == 1 {
+      let name = p.roll.name.replacingOccurrences(of: "[/:\\\\]", with: "-", options: .regularExpression)
+      stem = name + String(format: " %02d", number)
+    } else { stem = p.title }
+    return stem + (o.format == .dng && o.mask ? "-mask" : "")
+  }
+
+  /// Reserve names before starting any asynchronous work. Different RAW
+  /// extensions can map to the same JPEG, even on a case-insensitive volume.
+  @MainActor private func destinations(_ j: ExportJob) -> [URL] {
+    var names = ExportNames()
+    var numbers = [ObjectIdentifier: Int]()
+    if j.options.naming == 1 {
+      for roll in Set(j.photos.map(\.roll)) {
+        for (index, photo) in roll.photos.enumerated() { numbers[ObjectIdentifier(photo)] = index + 1 }
+      }
+    }
+    return j.photos.map { p in
+      let stem = exportStem(p, j.options, numbers[ObjectIdentifier(p)] ?? 1)
+      let file = names.reserve(stem, extension: j.options.format.ext)
+      return URL(fileURLWithPath: Model.dir("d/out/" + p.roll.id)).appendingPathComponent(file)
+    }
+  }
   /// one finished photo as a file in d/out/<roll>
   @MainActor func write(_ p: Photo, _ o: ExportOptions, number: Int) async throws -> URL {
+    let file = exportStem(p, o, number) + "." + o.format.ext
+    let url = URL(fileURLWithPath: Model.dir("d/out/" + p.roll.id)).appendingPathComponent(file)
+    _ = try await write(p, o, to: url)
+    return url
+  }
+  @MainActor private func write(_ p: Photo, _ o: ExportOptions, to url: URL) async throws -> Int {
     guard let i = p.eid else { throw Fail("not loaded yet") }
     let d: Data
     if o.format == .dng {
       d = try await engine.dng(i, merged: !o.mask, jpeg: smallJPEG)
     } else {
       let best = o.long == 0 || o.long * 2 > max(p.pixels.0, p.pixels.1)
-      if let gpuData = try await developGPU(i, o, best: best) {
+      if let gpuData = try await developGPU(i, photoID: p.id, o, best: best) {
         d = gpuData
       } else {
         let ch = o.format == .jxl ? 3 : 4
@@ -134,7 +170,13 @@ extension Model {
         d = try await engine.raw.run { try Encoder.encode(b, o, o.facts ? info : nil) }
       }
     }
-    let dir = Model.dir("d/out/" + p.roll.id); try FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true); let clean = p.roll.name.replacingOccurrences(of: "[/:\\\\]", with: "-", options: .regularExpression), f = URL(fileURLWithPath: dir + "/" + (o.naming == 1 ? "\(clean) \(String(format: "%02d", number))" : p.title) + (o.format == .dng && o.mask ? "-mask" : "") + "." + o.format.ext); try d.write(to: f); return f }
+    guard !p.roll.gone else { throw Fail("Roll was removed") }
+    return try await engine.io.run(urgent: true) {
+      try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try d.write(to: url, options: .atomic)
+      return d.count
+    }
+  }
   func export(_ l: [Photo], _ o: ExportOptions, _ to: Destination) { guard exporting == nil || exporting!.over else { return }; let j = ExportJob(l, o, to); exporting = j; Task { @MainActor in await run(j) } }
   @MainActor func run(_ j: ExportJob) async { Keeper.shared.work("export", true); defer { Keeper.shared.work("export", false) }; let t = ms(); if j.to == .photos { let a = await PHPhotoLibrary.requestAuthorization(for: .addOnly); if a != .authorized && a != .limited { j.failed = ["Allow Negatives to add photos: Settings > Privacy & Security > Photos."]; j.over = true; return } }
     await produce(j)
@@ -143,13 +185,36 @@ extension Model {
   @MainActor func produce(_ j: ExportJob, lanes forcedLanes: Int? = nil) async {
     let big = j.photos.map { ($0.shot?.info.w ?? 0) * ($0.shot?.info.h ?? 0) }.max() ?? 0
     let avail = Int(os_proc_available_memory())
-    let autoLanes = big * 90 < avail ? 3 : (big * 55 < avail ? 2 : 1)
+    let memoryLimit = big * 90 < avail ? 3 : (big * 55 < avail ? 2 : 1)
+    let thermalLimit: Int
+    switch ProcessInfo.processInfo.thermalState {
+    case .critical: thermalLimit = 1
+    case .serious: thermalLimit = 2
+    default: thermalLimit = 3
+    }
+    let autoLanes = min(memoryLimit, thermalLimit)
     let count = max(1, min(j.photos.count, forcedLanes ?? autoLanes))
+    let urls = destinations(j)
     var tasks: [Task<Void, Never>] = []
-    for _ in 1..<count { tasks.append(Task { @MainActor in await self.lane(j) }) }
-    await lane(j)
+    for _ in 1..<count { tasks.append(Task { @MainActor in await self.lane(j, urls) }) }
+    await lane(j, urls)
     for t in tasks { await t.value }
     j.files = j.made.keys.sorted().map { j.made[$0]! } }
-  @MainActor private func lane(_ j: ExportJob) async { while j.next < j.photos.count, !j.stop { let i = j.next; j.next += 1; let p = j.photos[i], k = (p.roll.photos.firstIndex(of: p) ?? 0) + 1; do { let f = try await write(p, j.options, number: k); j.bytes += (try? f.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0; if j.to == .photos { try await Model.toPhotos(f, j.options.format, p); try? FileManager.default.removeItem(at: f) } else { j.made[i] = f } } catch { j.failed.append(p.name + ": " + error.localizedDescription) }; j.n += 1 } }
+  @MainActor private func lane(_ j: ExportJob, _ urls: [URL]) async {
+    while j.next < j.photos.count, !j.stop {
+      let i = j.next
+      j.next += 1
+      let p = j.photos[i], url = urls[i]
+      do {
+        let bytes = try await write(p, j.options, to: url)
+        if j.to == .photos {
+          defer { try? FileManager.default.removeItem(at: url) }
+          try await Model.toPhotos(url, j.options.format, p)
+        } else { j.made[i] = url }
+        j.bytes += bytes
+      } catch { j.failed.append(p.name + ": " + error.localizedDescription) }
+      j.n += 1
+    }
+  }
   func present(_ j: ExportJob) { if j.to == .files { Pickers.shared.save(j.files) } else { Pickers.shared.share(j.files) } }
   static func toPhotos(_ f: URL, _ t: Format, _ p: Photo) async throws { try await PHPhotoLibrary.shared().performChanges { let r = PHAssetCreationRequest.forAsset(), o = PHAssetResourceCreationOptions(); o.uniformTypeIdentifier = t.type; o.originalFilename = f.lastPathComponent; if let d = p.shot?.info.time, d > 0 { r.creationDate = Date(timeIntervalSince1970: Double(d)) }; r.addResource(with: .photo, fileURL: f, options: o) } } }

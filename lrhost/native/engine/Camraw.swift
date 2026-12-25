@@ -13,6 +13,23 @@ enum Space: String, CaseIterable, Codable, Identifiable { case sRGB, p3 = "Displ
   var curve: Int32 { self == .adobe ? 1 : self == .proPhoto ? 2 : 0 } }
 /// 4096 steps between 0 and 1
 final class Table { static let N = 4096; let p = UnsafeMutablePointer<Float>.allocate(capacity: Table.N + 2)
+  private static let identity = Table { $0 }
+  private static let compositions = Locked([(inputs: [Table], result: Table)]())
+  // Source tables are immutable and already interned by curve(). Keep the inputs
+  // alive so an allocator reusing an old address can never cause a false hit.
+  static func compose(_ inputs: [Table]) -> Table {
+    if inputs.isEmpty { return identity }
+    if inputs.count == 1 { return inputs[0] }
+    if let hit = compositions.use({ entries in
+      entries.last { $0.inputs.elementsEqual(inputs, by: { $0 === $1 }) }?.result
+    }) { return hit }
+    let result = Table { x in inputs.reduce(x) { $1.at($0) } }
+    compositions.use {
+      if $0.count >= 16 { $0.removeFirst() }
+      $0.append((inputs, result))
+    }
+    return result
+  }
   init(_ f: (Double) -> Double) { for i in 0...(Table.N + 1) { p[i] = Float(f(min(Double(i) / Double(Table.N), 1))) } }
   init(spline pts: [Double]) { pts.withUnsafeBufferPointer { nr_spline($0.baseAddress, Int32($0.count), p) } }
   deinit { p.deallocate() }
@@ -89,18 +106,28 @@ final class Plan { let n: [Double], M: M3, e: Double, main: Table?, rgb: [Table]
     var mains: [Table] = []
     if !tc.isEmpty, tc != [0, 0, 255, 255] { mains.append(curve(tc)) }
     for mk in M { let mc = flat(mk["MainCurve"]); if !mc.isEmpty, mc != [0, 0, 255, 255] { mains.append(curve(mc)) } }
-    main = mains.isEmpty ? nil : (mains.count == 1 ? mains[0] : Table { x in mains.reduce(x) { $1.at($0) } })
-    rgb = channels(s).map { c in if c.count == 1 { return c[0] }; return Table { x in c.reduce(x) { $1.at($0) } } }
+    main = mains.isEmpty ? nil : Table.compose(mains)
+    rgb = channels(s).map(Table.compose)
     e = pow(2, p.bl + num(s, "Exposure2012")); sat = s["ConvertToGrayscale"]?.bool == true ? 0 : max(0, min(2, 1 + num(s, "Saturation") / 100))
     let prim = look.map { [Space.xyz[.sRGB]!, Space.xyz[.adobe]!, Space.toPP][min(2, $0.prim)] } ?? Space.toPP; to = mul(prim, Space.fromPP); from = inv3(to) }
   func with<T>(_ f: (UnsafePointer<NRPlan>) -> T) -> T { var c = NRPlan(); func put(_ a: [Double], _ k: WritableKeyPath<NRPlan, (Float, Float, Float, Float, Float, Float, Float, Float, Float)>) { let v = a.map(Float.init); c[keyPath: k] = (v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]) }
     c.n = (Float(n[0]), Float(n[1]), Float(n[2])); put(M, \.M); c.e = Float(e); c.curve = prof.curve.map { UnsafePointer($0.p) }; c.main = main.map { UnsafePointer($0.p) }; c.rgb = (UnsafePointer(rgb[0].p), UnsafePointer(rgb[1].p), UnsafePointer(rgb[2].p)); if let h = prof.hsv { c.H = prof.H; c.S = prof.S; c.V = prof.V; c.srgb = prof.srgb ? 1 : 0; c.hsv = UnsafePointer(h.p) }
     if let l = look { c.N = Int32(l.n); c.gamma = Int32(l.gamma); c.gamut = Int32(l.gamut); c.amount = Float(amount); put(to, \.to); put(from, \.from); c.lut = UnsafePointer(l.lut.p) }; c.sat = Float(sat); return withExtendedLifetime(self) { withUnsafePointer(to: &c, f) } } }
 /// a picture in camera colour, half-float RGBA
-final class Pic { let p: UnsafeMutablePointer<UInt16>, w: Int, h: Int; init(take p: UnsafeMutablePointer<UInt16>, _ w: Int, _ h: Int) { self.p = p; self.w = w; self.h = h }; var bytes: Int { w * h * 8 }; var data: Data { Data(bytes: p, count: bytes) }; deinit { free(p) }
-  convenience init?(_ d: Data, _ w: Int, _ h: Int) { guard w > 0, h > 0, d.count == w * h * 8, let p = malloc(d.count) else { return nil }; d.copyBytes(to: UnsafeMutableRawBufferPointer(start: p, count: d.count)); self.init(take: p.assumingMemoryBound(to: UInt16.self), w, h) } }
+final class Pic { let p: UnsafeMutablePointer<UInt16>, w: Int, h: Int; init(take p: UnsafeMutablePointer<UInt16>, _ w: Int, _ h: Int) { self.p = p; self.w = w; self.h = h }; var bytes: Int { w * h * 8 }; func writeCache(to url: URL) throws {
+    // The picture owns this allocation. Borrow it only for this synchronous write.
+    try withExtendedLifetime(self) {
+      try Data(bytesNoCopy: p, count: bytes, deallocator: .none).write(to: url, options: .atomic)
+    }
+  }; deinit { free(p) }
+  convenience init?(_ d: Data, _ w: Int, _ h: Int) { guard w > 0, h > 0, w <= 65535, h <= 65535, d.count == w * h * 8, let p = malloc(d.count) else { return nil }; d.copyBytes(to: UnsafeMutableRawBufferPointer(start: p, count: d.count)); self.init(take: p.assumingMemoryBound(to: UInt16.self), w, h) } }
 struct Pixels { let w: Int, h: Int, a: Data }
-func box(_ s: Obj) -> [Double] { [num(s, "CropLeft"), num(s, "CropTop"), num(s, "CropRight", 1), num(s, "CropBottom", 1)] }
+func box(_ s: Obj) -> [Double] {
+  let b = [num(s, "CropLeft"), num(s, "CropTop"), num(s, "CropRight", 1), num(s, "CropBottom", 1)]
+  guard b.allSatisfy({ $0.isFinite }) else { return [0, 0, 1, 1] }
+  let c = b.map { min(1, max(0, $0)) }
+  return c[0] < c[2] && c[1] < c[3] ? c : [0, 0, 1, 1]
+}
 /// crop, average down to fit `size`, develop, convert. stride 3 or 4 bytes per pixel
 func render(_ im: Pic, _ plan: Plan, _ b: [Double], size: (Int, Int)?, space: Space, stride: Int = 3) -> Pixels { let x0 = min(im.w - 1, Int(b[0] * Double(im.w))), y0 = min(im.h - 1, Int(b[1] * Double(im.h))), cw = max(1, Int(b[2] * Double(im.w)) - x0), ch = max(1, Int(b[3] * Double(im.h)) - y0), f = size.map { min(1, Double($0.0) / Double(cw), Double($0.1) / Double(ch)) } ?? 1, W = max(1, Int((Double(cw) * f + 0.5).rounded(.down))), H = max(1, Int((Double(ch) * f + 0.5).rounded(.down)))
   let t = UnsafeMutablePointer<Float>.allocate(capacity: W * H * 3); defer { t.deallocate() }; nr_cut(im.p, Int32(im.w), Int32(im.h), Int32(x0), Int32(y0), Int32(cw), Int32(ch), Int32(W), Int32(H), t); plan.with { nr_render($0, t, t, W * H) }

@@ -27,7 +27,7 @@ enum Route: Hashable { case roll(Roll), editor(Roll) }
         for case .roll(let r) in path { open(r) }; if !Model.testing { for r in rolls where r.photos.contains(where: { $0.thumb == nil }) { open(r) }; stock() } } catch { phase = error.localizedDescription == "address" ? .address : .failed(error.localizedDescription) } } }
   func setServer(_ a: String) -> Bool { let ok = nr_net_set(a.trimmingCharacters(in: .whitespaces)) != 0; if ok, phase != .ready { start() }; return ok }
   func measure(_ what: String, _ d: Obj) { if Model.testing || offlineMode { return }; let b = Data(("APP " + what + " " + J.obj(d).text).utf8); engine.net.add { let r = Reply.post("/log", b); DispatchQueue.main.async { self.online = r.code == 200 } } }
-  /// Pre-fetch the universal 1,131-camera DCP pack (~500 KB) + every film look quietly so 100% of cameras and looks work completely offline!
+  /// Cache the camera pack and film looks for offline editing.
   func stock() {
     guard !syncingOffline else { return }
     syncingOffline = true
@@ -38,7 +38,7 @@ enum Route: Hashable { case roll(Roll), editor(Roll) }
       var cached = 0
       for k in list {
         if let s = k.string {
-          let r = Reply.get("/look?id=" + s)
+          let r = Reply.get("/look?id=" + enc(s))
           if r.code == 200 { cached += 1 }
         }
       }
@@ -52,7 +52,7 @@ enum Route: Hashable { case roll(Roll), editor(Roll) }
   }
   func refreshOfflineStatus() {
     dcpCount = engine?.dcpPackCount ?? 0
-    if dcpCount == 0, nr_net_cached("/dcp-pack") != 0 {
+    if dcpCount == 0, Engine.hasPack {
       engine?.net.add { let n = self.engine.loadDCPPack(); DispatchQueue.main.async { self.dcpCount = n } }
     }
   }

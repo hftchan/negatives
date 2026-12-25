@@ -801,8 +801,9 @@ final class GPUPipeline {
 
   /// Copy sensor data into a shared Metal buffer (~0.9ms on 51 GB/s LPDDR5; 100% safe on both iPhone and Simulator).
   private func sensorBuffer(_ s: NRSensor) -> (MTLBuffer, Int)? {
-    let needed = Int(s.h) * Int(s.pitch) * 2
-    guard let rawPtr = s.raw, needed > 0 else { return nil }
+    // raw already includes both margins. Only the visible columns of the last
+    // row are guaranteed to exist when there is no bottom padding.
+    guard let rawPtr = s.raw, let needed = sensorByteCount(s) else { return nil }
     guard let b = dev.makeBuffer(bytes: rawPtr, length: needed, options: .storageModeShared) else { return nil }
     return (b, 0)
   }
@@ -836,7 +837,7 @@ final class GPUPipeline {
     return (col, blk)
   }
 
-  /// Sensor crop -> rgba16Float MTLTexture directly on GPU (~4ms; zero demosaic artifacts for <=2048px exports & previews!)
+  /// Average sensor cells for the intermediate screen preview only.
   func shrinkTexture(_ s: NRSensor, crop customCrop: [Int]? = nil, maxLong: Int, mipmapped: Bool = true) -> MTLTexture? {
     let cr = customCrop ?? [Int(s.crop.0), Int(s.crop.1), Int(s.crop.2), Int(s.crop.3)]
     let P = Int(s.period), cell = P == 6 ? 3 : 2
@@ -860,8 +861,9 @@ final class GPUPipeline {
     enc.setTexture(tex, index: 0)
     dispatch2D(enc, pShrink, w, h)
     enc.endEncoding()
-    if mipmapped, tex.mipmapLevelCount > 1, let blit = cmd.makeBlitCommandEncoder() { blit.generateMipmaps(for: tex); blit.endEncoding() }
+    if mipmapped, tex.mipmapLevelCount > 1 { guard let blit = cmd.makeBlitCommandEncoder() else { return nil }; blit.generateMipmaps(for: tex); blit.endEncoding() }
     cmd.commit(); cmd.waitUntilCompleted()
+    guard cmd.status == .completed else { return nil }
     return tex
   }
 
@@ -911,8 +913,9 @@ final class GPUPipeline {
       enc.setTexture(outTex, index: 0)
       dispatch2D(enc, pBayer, w, h)
       enc.endEncoding()
-      if mipmapped, outTex.mipmapLevelCount > 1, let blit = cmd.makeBlitCommandEncoder() { blit.generateMipmaps(for: outTex); blit.endEncoding() }
+      if mipmapped, outTex.mipmapLevelCount > 1 { guard let blit = cmd.makeBlitCommandEncoder() else { return nil }; blit.generateMipmaps(for: outTex); blit.endEncoding() }
       cmd.commit(); cmd.waitUntilCompleted()
+      guard cmd.status == .completed else { return nil }
       return (outTex, scale)
     }
 
@@ -1032,10 +1035,11 @@ final class GPUPipeline {
       dispatchTG16(enc, pXtFin, w, ch)
     }
     enc.endEncoding()
-    if mipmapped, outTex.mipmapLevelCount > 1, let blit = cmd.makeBlitCommandEncoder() {
+    if mipmapped, outTex.mipmapLevelCount > 1 { guard let blit = cmd.makeBlitCommandEncoder() else { return nil };
       blit.generateMipmaps(for: outTex); blit.endEncoding()
     }
     cmd.commit(); cmd.waitUntilCompleted()
+    guard cmd.status == .completed else { return nil }
     return (outTex, scale)
   }
 
@@ -1105,6 +1109,7 @@ final class GPUPipeline {
     dispatch2D(enc, pDevOutBuf, uw, uh)
     enc.endEncoding()
     cmd.commit(); cmd.waitUntilCompleted()
+    guard cmd.status == .completed else { return nil }
     // Zero-copy view backed directly by shared MTLBuffer (saves 96-122 MB alloc + memcpy on 24MP exports!)
     let data = Data(bytesNoCopy: outBuf.contents(), count: outBytes, deallocator: .custom { _, _ in _ = outBuf })
     return Engine.Bitmap(w: outW, h: outH, bits: bits, channels: channels, data: data)
@@ -1150,6 +1155,7 @@ final class GPUPipeline {
     dispatch2D(enc, pDevOutTex, uw, uh)
     enc.endEncoding()
     cmd.commit(); cmd.waitUntilCompleted()
+    guard cmd.status == .completed else { return nil }
     return outTex
   }
 
