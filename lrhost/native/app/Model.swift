@@ -14,7 +14,9 @@ import UniformTypeIdentifiers
   var done: Int { photos.filter(\.done).count }; var date: Date? { Int(id.prefix(8), radix: 36).map { Date(timeIntervalSince1970: Double($0) / 1000) } } }
 enum Route: Hashable { case roll(Roll), editor(Roll) }
 @Observable final class Model { static let shared = Model(); enum Phase: Equatable { case starting, ready, address, failed(String) }
-  var phase = Phase.starting; var rolls: [Roll] = []; var path: [Route] = []; var windows: [PlugWindow] = []; var toast: String?; var plugBusy = false; var progress = ""; var managing = false; var convertSet: [Photo] = []; var exporting: ExportJob?; var showSettings = false; var choosing: [Photo]?; var current: Photo?; var online = false
+  var phase = Phase.starting; var rolls: [Roll] = []; var path: [Route] = []; var windows: [PlugWindow] = []; var toast: String?; var plugBusy = false; var progress = ""; var managing = false; var convertSet: [Photo] = []; var exporting: ExportJob?; var showSettings = false; var choosing: [Photo]?; var current: Photo? {
+    didSet { if current == nil, oldValue != nil { GPU.shared?.trim() } }
+  }; var online = false
   var offlineMode = UserDefaults.standard.bool(forKey: "offlineMode") { didSet { UserDefaults.standard.set(offlineMode, forKey: "offlineMode"); nr_net_offline(offlineMode ? 1 : 0); if !offlineMode { nr_net_flush() } } }
   var dcpCount = 0; var looksTotal = 0; var looksCached = 0; var syncingOffline = false
   @ObservationIgnored private(set) var engine: Engine!; @ObservationIgnored private var byID: [Int: Photo] = [:]; @ObservationIgnored private var early: [Int: Obj] = [:]; @ObservationIgnored private var saving: [String: Task<Void, Never>] = [:]; @ObservationIgnored private var drawing = Workers("thumb", 2, .utility); @ObservationIgnored private var looksCache: [String: Look?] = [:]; @ObservationIgnored private var toastTask: Task<Void, Never>?; @ObservationIgnored private var starting = false
@@ -73,11 +75,14 @@ enum Route: Hashable { case roll(Roll), editor(Roll) }
   func newRoll() -> Roll { let r = Roll(String(Int(Date().timeIntervalSince1970 * 1000), radix: 36) + String((0..<3).map { _ in "abcdefghijklmnopqrstuvwxyz".randomElement()! }), nextName()); rolls.insert(r, at: 0); return r }
   /// files that are already in d/raw/<roll>
   func arrived(_ r: Roll, last: Bool) { guard !r.gone else { return }; scan(r); if r.photos.isEmpty { if last { delete(r) } } else { write(r); open(r) } }
-  private func took(_ p: Photo, _ s: Obj) { p.s = s; p.done = Model.converted(flat(s["ToneCurvePV2012Red"] ?? .null)); redraw(p) }
+  private func took(_ p: Photo, _ s: Obj) { p.s = s; let done = Model.converted(flat(s["ToneCurvePV2012Red"] ?? .null))
+    if p.done != done { p.done = done }
+    redraw(p) }
   func photo(_ eid: Int) -> Photo? { byID[eid] }
   /// O(1) version-checked Plan lookup: zero JSON serialization on the 120 Hz draw path!
-  func plan(_ p: Photo) -> Plan? { guard let h = p.shot else { return nil }; let u = lookId(p.s); if !u.isEmpty, looksCache[u] == nil { let s = p.s; looksCache[u] = .some(nil); Task { @MainActor in let l = await engine.look(for: s); looksCache[u] = .some(l); for q in byID.values where lookId(q.s) == u { q.plan = nil; q.version &+= 1; redraw(q) }; NotificationCenter.default.post(name: .redraw, object: nil) } }
+  func plan(_ p: Photo) -> Plan? {
     if let c = p.plan, c.ver == p.version { return c.plan }
+    guard let h = p.shot else { return nil }; let u = lookId(p.s); if !u.isEmpty, looksCache[u] == nil { let s = p.s; looksCache[u] = .some(nil); Task { @MainActor in let l = await engine.look(for: s); looksCache[u] = .some(l); for q in byID.values where lookId(q.s) == u { q.plan = nil; q.version &+= 1; redraw(q) }; NotificationCenter.default.post(name: .redraw, object: nil) } }
     let l = looksCache[u] ?? nil, q = Plan(h.profile, h.neutral, p.s, l); p.plan = (p.version, l, q); return q }
   /// small pictures for the grids: debounced while live editing so CPU never fights 120 Hz Metal preview
   func redraw(_ p: Photo) { guard !p.dirty, p.shot?.thumb != nil else { return }; p.dirty = true; DispatchQueue.main.asyncAfter(deadline: .now() + (windows.isEmpty ? 0.02 : 0.35)) { [self] in p.dirty = false; guard let pic = p.shot?.thumb, let q = plan(p) else { return }; let b = box(p.s), rot = p.rot, live = !windows.isEmpty, file = p.src.cache + ".jpg"; drawing.add { let im = UIImage(pixels: render(pic, q, b, size: nil, space: .sRGB, stride: 4), rot: rot); if !live, let j = im?.jpegData(compressionQuality: 0.85) { try? j.write(to: URL(fileURLWithPath: file)) }; DispatchQueue.main.async { p.thumb = im } } } }
@@ -103,7 +108,7 @@ enum Route: Hashable { case roll(Roll), editor(Roll) }
     case .progress(let t): progress = t; case .busy(let b): plugBusy = b; if !b { progress = ""; if windows.isEmpty { Keeper.shared.work("plug", false) } }
     case .select(let i): if let p = byID[i], current != nil, current != p { current = p }
     case .open(let u): if let l = URL(string: u), l.scheme == "https" { ask("Open a web page?", u, [("Open", false, { UIApplication.shared.open(l) }), ("Cancel", true, {})]) }
-    case .settings(let i, let s): if let p = byID[i] { took(p, s); keep(p); NotificationCenter.default.post(name: .redraw, object: nil) } else { early[i] = s }
+    case .settings(let i, let s): if let p = byID[i] { took(p, s); keep(p); if current === p { NotificationCenter.default.post(name: .redraw, object: p) } } else { early[i] = s }
     case .window(let j): let w = PlugWindow(j, engine); if let l = windows.last, l.closed { windows[windows.count - 1] = w } else { windows.append(w) }; progress = ""; case .update(let l): windows.last { !$0.closed }?.update(l)
     /* the plug-in often closes its window only to open it again with new controls: wait a moment, so nothing jumps */
     case .closeWindow: guard let w = windows.last else { return }; w.closed = true; if windows.count > 1 { windows.removeLast() } else { closing(w) }

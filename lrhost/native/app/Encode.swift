@@ -59,7 +59,7 @@ enum Encoder {
     if o.format.lossy { p[kCGImageDestinationLossyCompressionQuality] = o.quality }; if o.format == .tiff { var t = p[kCGImagePropertyTIFFDictionary] as? [CFString: Any] ?? [:]; t[kCGImagePropertyTIFFCompression] = o.compress ? 5 : 1; p[kCGImagePropertyTIFFDictionary] = t }
     let d = NSMutableData(); guard let w = CGImageDestinationCreateWithData(d, o.format.type as CFString, 1, nil) else { throw Fail("This iPhone cannot write " + o.format.rawValue) }; CGImageDestinationAddImage(w, im, p as CFDictionary); guard CGImageDestinationFinalize(w) else { throw Fail(o.format.rawValue + " could not be written") }; return d as Data } }
 enum Destination { case photos, files, share }
-@Observable final class ExportJob: Identifiable { let photos: [Photo], options: ExportOptions, to: Destination; @ObservationIgnored var next = 0; @ObservationIgnored var made: [Int: URL] = [:]; var n = 0; var bytes = 0; var failed: [String] = []; var files: [URL] = []; var over = false; var stop = false; let began = Date(); init(_ p: [Photo], _ o: ExportOptions, _ d: Destination) { photos = p; options = o; to = d }; var done: Int { n } }
+@Observable final class ExportJob: Identifiable { let photos: [Photo], options: ExportOptions, to: Destination; @ObservationIgnored var peakLanes = 0; @ObservationIgnored var made: [Int: URL] = [:]; var n = 0; var bytes = 0; var failed: [String] = []; var files: [URL] = []; var over = false; var stop = false; let began = Date(); init(_ p: [Photo], _ o: ExportOptions, _ d: Destination) { photos = p; options = o; to = d }; var done: Int { n } }
 extension Model {
   private static let cpuDemosaicLock = NSLock()
   /// Full-GPU accelerated develop + zero-copy hardware encode with:
@@ -180,41 +180,53 @@ extension Model {
   func export(_ l: [Photo], _ o: ExportOptions, _ to: Destination) { guard exporting == nil || exporting!.over else { return }; let j = ExportJob(l, o, to); exporting = j; Task { @MainActor in await run(j) } }
   @MainActor func run(_ j: ExportJob) async { Keeper.shared.work("export", true); defer { Keeper.shared.work("export", false) }; let t = ms(); if j.to == .photos { let a = await PHPhotoLibrary.requestAuthorization(for: .addOnly); if a != .authorized && a != .limited { j.failed = ["Allow Negatives to add photos: Settings > Privacy & Security > Photos."]; j.over = true; return } }
     await produce(j)
-    measure("exported", ["photos": J(j.n), "format": .str(j.options.format.rawValue), "failed": J(j.failed.count), "ms": J(Int(ms() - t)), "MB": J(j.bytes >> 20)]); j.over = true; if j.failed.isEmpty { UINotificationFeedbackGenerator().notificationOccurred(.success) }; if j.to != .photos, !j.files.isEmpty, !j.stop { present(j) } }
-  /// adaptive concurrency: up to 3 lanes overlapping raw unpack, GPU demosaic/develop, and hardware encoding when RAM permits
+    measure("exported", ["photos": J(j.n), "format": .str(j.options.format.rawValue), "failed": J(j.failed.count), "ms": J(Int(ms() - t)), "MB": J(j.bytes >> 20)]); j.over = true; if !j.stop, j.failed.isEmpty { UINotificationFeedbackGenerator().notificationOccurred(.success) }; if j.to != .photos, !j.files.isEmpty, !j.stop { present(j) } }
   @MainActor func produce(_ j: ExportJob, lanes forcedLanes: Int? = nil) async {
     let big = j.photos.map { ($0.shot?.info.w ?? 0) * ($0.shot?.info.h ?? 0) }.max() ?? 0
-    let avail = Int(os_proc_available_memory())
-    let memoryLimit = big * 90 < avail ? 3 : (big * 55 < avail ? 2 : 1)
-    let thermalLimit: Int
-    switch ProcessInfo.processInfo.thermalState {
-    case .critical: thermalLimit = 1
-    case .serious: thermalLimit = 2
-    default: thermalLimit = 3
-    }
-    let autoLanes = min(memoryLimit, thermalLimit)
-    let count = max(1, min(j.photos.count, forcedLanes ?? autoLanes))
+    let large = j.options.long == 0 || j.options.long > 2048 || j.options.format == .dng
     let urls = destinations(j)
-    var tasks: [Task<Void, Never>] = []
-    for _ in 1..<count { tasks.append(Task { @MainActor in await self.lane(j, urls) }) }
-    await lane(j, urls)
-    for t in tasks { await t.value }
-    j.files = j.made.keys.sorted().map { j.made[$0]! } }
-  @MainActor private func lane(_ j: ExportJob, _ urls: [URL]) async {
-    while j.next < j.photos.count, !j.stop {
-      let i = j.next
-      j.next += 1
-      let p = j.photos[i], url = urls[i]
-      do {
-        let bytes = try await write(p, j.options, to: url)
-        if j.to == .photos {
-          defer { try? FileManager.default.removeItem(at: url) }
-          try await Model.toPhotos(url, j.options.format, p)
-        } else { j.made[i] = url }
-        j.bytes += bytes
-      } catch { j.failed.append(p.name + ": " + error.localizedDescription) }
-      j.n += 1
+    var schedule = ExportSchedule(count: urls.count)
+    await withTaskGroup(of: Void.self) { group in
+      while true {
+        // The self-test can pin the lane count for its controlled timing sweep.
+        if !j.stop && !Task.isCancelled {
+          let limit = forcedLanes ?? exportLimit(pixels: big, large: large)
+          for i in schedule.start(upTo: limit) {
+            group.addTask { @MainActor in
+              await self.exportOne(j, i, urls[i])
+            }
+          }
+          j.peakLanes = max(j.peakLanes, schedule.running)
+        }
+        guard await group.next() != nil else { break }
+        schedule.finishedOne()
+      }
     }
+    j.files = j.made.keys.sorted().map { j.made[$0]! }
+  }
+  private func exportLimit(pixels: Int, large: Bool) -> Int {
+    let system = ProcessInfo.processInfo
+    let heat: ExportSchedule.Heat
+    switch system.thermalState {
+    case .critical: heat = .critical
+    case .serious: heat = .serious
+    default: heat = .normal
+    }
+    return ExportSchedule.limit(pixels: pixels, available: Int(os_proc_available_memory()),
+                                heat: heat, lowPower: system.isLowPowerModeEnabled, large: large)
+  }
+  @MainActor private func exportOne(_ j: ExportJob, _ i: Int, _ url: URL) async {
+    guard !j.stop, !Task.isCancelled else { return }
+    let p = j.photos[i]
+    do {
+      let bytes = try await write(p, j.options, to: url)
+      if j.to == .photos {
+        defer { try? FileManager.default.removeItem(at: url) }
+        try await Model.toPhotos(url, j.options.format, p)
+      } else { j.made[i] = url }
+      j.bytes += bytes
+    } catch { j.failed.append(p.name + ": " + error.localizedDescription) }
+    j.n += 1
   }
   func present(_ j: ExportJob) { if j.to == .files { Pickers.shared.save(j.files) } else { Pickers.shared.share(j.files) } }
   static func toPhotos(_ f: URL, _ t: Format, _ p: Photo) async throws { try await PHPhotoLibrary.shared().performChanges { let r = PHAssetCreationRequest.forAsset(), o = PHAssetResourceCreationOptions(); o.uniformTypeIdentifier = t.type; o.originalFilename = f.lastPathComponent; if let d = p.shot?.info.time, d > 0 { r.creationDate = Date(timeIntervalSince1970: Double(d)) }; r.addResource(with: .photo, fileURL: f, options: o) } } }

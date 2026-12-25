@@ -83,7 +83,7 @@ final class GPU { static let shared = GPU(); let dev: MTLDevice, queue: MTLComma
     return (x.t, x.scale)
   }
   func drop(_ id: String) { lock.lock(); defer { lock.unlock() }; pics.removeAll { $0.id == id } }
-  func trim() { lock.lock(); defer { lock.unlock() }; pics = pics.suffix(2).filter { $0.level < 3 }; curveCache = Array(curveCache.suffix(4)) }
+  func trim() { lock.lock(); defer { lock.unlock() }; pics = pics.suffix(2).filter { $0.level < 3 }; curveCache.removeAll(); cubes.removeAll() }
   func resetFrameStats() { lastFrameT = 0; frameIntervals.removeAll(keepingCapacity: true) }
 
   /// make a texture off the main thread, then hand it over with take()
@@ -159,24 +159,49 @@ struct Preview: UIViewRepresentable { let photo: Photo, view: Viewport; var bare
   func makeUIView(context c: Context) -> Canvas { Canvas(photo, view) }
   func updateUIView(_ v: Canvas, context c: Context) { _ = (photo.rot, view.cropping, photo.shot?.id, view.size, photo.version); v.bare = bare; v.hold = hold; v.tapped = tapped; v.swiped = swiped; v.show(photo); v.drawIfNeeded() } }
 
-final class Canvas: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate { private var photo: Photo; private let port: Viewport; var tapped: ((CGPoint) -> Void)?, swiped: ((Int) -> Void)?, hold: ((Bool) -> Void)?, bare = false; private var asked: [String: Int] = [:]; private weak var pan: UIPanGestureRecognizer?; private var lastSig = ""
+final class Canvas: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate { private var photo: Photo; private let port: Viewport; var tapped: ((CGPoint) -> Void)?, swiped: ((Int) -> Void)?, hold: ((Bool) -> Void)?, bare = false; private var asked: [String: Int] = [:]; private weak var pan: UIPanGestureRecognizer?; private var lastSig: DrawState?
+  private struct DrawState: Equatable {
+    let id: String
+    let version, rotation, level: Int
+    let cropping, bare: Bool
+    let size: CGSize
+  }
   init(_ p: Photo, _ v: Viewport) { photo = p; port = v; super.init(frame: .zero, device: GPU.shared?.dev); colorPixelFormat = GPU.shared?.format ?? .bgra8Unorm
     if let ml = layer as? CAMetalLayer { ml.colorspace = CGColorSpace(name: CGColorSpace.displayP3); ml.maximumDrawableCount = 3; ml.presentsWithTransaction = false }
     clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1); isPaused = true; enableSetNeedsDisplay = false; delegate = self; presentsWithTransaction = false; preferredFramesPerSecond = 120; isMultipleTouchEnabled = true; isAccessibilityElement = true; accessibilityIdentifier = "preview"
     let a = UIPinchGestureRecognizer(target: self, action: #selector(pinch)), b = UIPanGestureRecognizer(target: self, action: #selector(drag)), d = UITapGestureRecognizer(target: self, action: #selector(double)), t = UITapGestureRecognizer(target: self, action: #selector(tap)), h = UILongPressGestureRecognizer(target: self, action: #selector(press)); h.minimumPressDuration = 0.35; d.numberOfTapsRequired = 2; t.require(toFail: d); for g in [a, b, d, t, h] { g.delegate = self; addGestureRecognizer(g) }; pan = b
     NotificationCenter.default.addObserver(self, selector: #selector(redraw), name: .redraw, object: nil) }
-  @objc private func redraw(_ notification: Notification) { drawNow() }
+  @objc private func redraw(_ notification: Notification) {
+    if let changed = notification.object as? Photo {
+      if changed === photo { drawIfNeeded() }
+    } else {
+      want()
+      drawNow()
+    }
+  }
   required init(coder: NSCoder) { fatalError() }
-  private func sig() -> String { "\(photo.id)|\(photo.version)|\(photo.rot)|\(port.cropping)|\(bare)|\(Int(port.size.width))x\(Int(port.size.height))|\(GPU.shared?.size(photo.id) ?? 0)" }
-  func drawIfNeeded() { let s = sig(); if s != lastSig { drawNow() } }
-  func drawNow() { if window != nil, bounds.width > 0, bounds.height > 0 { lastSig = sig(); draw() } }
+  private func signature() -> DrawState {
+    DrawState(id: photo.id, version: photo.version, rotation: photo.rot, level: GPU.shared?.level(photo.id) ?? 0,
+              cropping: port.cropping, bare: bare, size: port.size)
+  }
+  func drawIfNeeded() {
+    let state = signature()
+    if state != lastSig { drawNow(state) }
+  }
+  private func drawNow(_ state: DrawState? = nil) {
+    guard window != nil, bounds.width > 0, bounds.height > 0 else { return }
+    lastSig = state ?? signature()
+    draw()
+  }
   func gestureRecognizer(_ a: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith b: UIGestureRecognizer) -> Bool { a.view === self && b.view === self }
   override func layoutSubviews() { super.layoutSubviews(); if port.size != bounds.size { let s = bounds.size; DispatchQueue.main.async { [self] in port.size = s; port.clamp(photo); drawNow() } } }
   func show(_ p: Photo) { let changed = (photo !== p); photo = p; accessibilityLabel = p.title; want(); if changed { prewarmNeighbors(p) } }
 
   /// Quietly pre-warm the next and previous photos' GPU textures so swiping across a roll is 0ms instant at 120 Hz
   private func prewarmNeighbors(_ p: Photo) {
-    guard let g = GPU.shared, let e = Model.shared.engine else { return }
+    let system = ProcessInfo.processInfo
+    guard !system.isLowPowerModeEnabled, system.thermalState != .critical, system.thermalState != .serious,
+          let g = GPU.shared, let e = Model.shared.engine else { return }
     let list = p.roll.photos
     guard let idx = list.firstIndex(of: p) else { return }
     for d in [1, -1] where list.indices.contains(idx + d) {
@@ -196,7 +221,8 @@ final class Canvas: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate { priv
   /// Small picture first at once; then GPU-shrunk 2200px sharp; then GPU-demosaiced full-sensor texture on deep zoom (ZERO CPU bounce!)
   private func want() {
     let p = photo
-    guard let g = GPU.shared, let e = Model.shared.engine, let i = p.eid else { return }
+    guard UIApplication.shared.applicationState != .background, Model.shared.current === p,
+          let g = GPU.shared, let e = Model.shared.engine, let i = p.eid else { return }
     guard asked[p.id] == nil else { return }
     let level = g.level(p.id)
     let need: Int
@@ -240,7 +266,8 @@ final class Canvas: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate { priv
         }
         self?.asked[p.id] = nil
         guard let tex else { throw Fail("Could not create the preview texture") }
-        if self?.photo === p, !p.roll.gone, p.roll.photos.contains(p) {
+        if self?.photo === p, Model.shared.current === p, UIApplication.shared.applicationState != .background,
+           !p.roll.gone, p.roll.photos.contains(p) {
           g.take(p.id, tex, level: need, scale: scale, inset: inset)
           self?.port.sharp = tex.width
           self?.drawNow()
@@ -254,7 +281,7 @@ final class Canvas: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate { priv
   }
 
   func mtkView(_ v: MTKView, drawableSizeWillChange s: CGSize) { drawNow() }
-  func draw(in v: MTKView) { guard UIApplication.shared.applicationState != .background, bounds.width > 0 else { return }; let a = port.place(photo), W = bounds.width, H = bounds.height; GPU.shared?.draw(self, photo.id, bare ? photo.shot.map { Plan($0.profile, $0.neutral, photo.s.only(["WhiteBalance", "Temperature", "Tint"]), nil) } : Model.shared.plan(photo), a.src, photo.rot, CGRect(x: a.at.minX / W, y: a.at.minY / H, width: a.at.width / W, height: a.at.height / H)); if port.z > 1.2 { want() } }
+  func draw(in v: MTKView) { guard UIApplication.shared.applicationState != .background, bounds.width > 0 else { return }; let a = port.place(photo), W = bounds.width, H = bounds.height; GPU.shared?.draw(self, photo.id, bare ? photo.shot.map { Plan($0.profile, $0.neutral, photo.s.only(["WhiteBalance", "Temperature", "Tint"]), nil) } : Model.shared.plan(photo), a.src, photo.rot, CGRect(x: a.at.minX / W, y: a.at.minY / H, width: a.at.width / W, height: a.at.height / H)); if port.z > 1.2 || lastSig?.level == 0 { want() } }
   @objc private func pinch(_ g: UIPinchGestureRecognizer) { if port.cropping { return }; port.zoom(photo, g.location(in: self), g.scale); g.scale = 1; drawNow() }
   @objc private func drag(_ g: UIPanGestureRecognizer) { if port.cropping { return }; let t = g.translation(in: self); if port.z > 1 || g.numberOfTouches > 1 { port.o.x += t.x; port.o.y += t.y; g.setTranslation(.zero, in: self); port.clamp(photo); drawNow() } else if g.state == .ended, abs(t.x) > 50, abs(t.x) > 1.5 * abs(t.y) { swiped?(t.x < 0 ? 1 : -1) } }
   @objc private func double(_ g: UITapGestureRecognizer) { if port.cropping || tapped != nil { return }; let at = g.location(in: self), from = port.z, to = from > 1 ? 1 : 3.0; animate(from, to, at) }

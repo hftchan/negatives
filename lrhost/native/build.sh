@@ -10,5 +10,5 @@ xcrun --sdk $K swiftc -O -wmo -swift-version 5 -parse-as-library -target $T -sdk
 [ -x "$A/Negatives" ]
 cp "$H/../web/host.lua" "$H/../web/lrsdk.lua" "$A/";cp -r "$H/../licenses" "$A/licenses"
 for s in 120 180;do n=$([ $s = 120 ]&&echo @2x||echo @3x);sips -s format png -z $s $s "$H/../web/icon.png" --out "$A/Icon60$n.png" >/dev/null;done
-NATIVE=1 python3 "$H/../ios/plist.py" "$A/Info.plist" "$PC" "$(date +%Y%m%d.%H%M)" "$V" $SIM
+NATIVE=1 NATIVE_SDK="$K$(xcrun --sdk "$K" --show-sdk-version)" python3 "$H/../ios/plist.py" "$A/Info.plist" "$PC" "$(date +%Y%m%d.%H%M)" "$V" $SIM
 [ -z "$SIM" ]||codesign -s - -f "$A";[ -n "$SIM" ]||{ strip -x "$A/Negatives";codesign -s - -f "$A/Negatives";(cd "$OUT";rm -f "Negatives$V.ipa";zip -qr -X "Negatives$V.ipa" Payload);};ls -la "$OUT" "$A"

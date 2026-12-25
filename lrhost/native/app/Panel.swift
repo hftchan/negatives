@@ -5,12 +5,20 @@ import SwiftUI
   var hidden: Bool { s["hidden"]?.bool ?? false }; var off: Bool { s["off"]?.bool ?? false }; var title: String { s["title"]?.string ?? "" }; var index: Int { s["index"]?.int ?? 0 }; var tip: String? { s["tip"]?.string }; var on: Bool { s["on"]?.bool ?? false }
   func press() { UIImpactFeedbackGenerator(style: .light).impactOccurred(intensity: 0.6); w.engine.tap(id) }; func send(_ v: J) { w.engine.set(id, v) }
   /// only the newest slider position is sent; the plug-in never falls behind the finger
-  func slide(_ v: Double) { let v = integral ? v.rounded() : v; if v == value { return }; value = v; next = v; if busy { return }; busy = true; Task { @MainActor in while let v = next { next = nil; await w.engine.setNow(id, .num(v)) }; busy = false } }
+  func slide(_ v: Double) { let v = integral ? v.rounded() : v; if v == value { return }; value = v; next = v; if busy { return }; busy = true
+    Task { @MainActor [w] in
+      defer { busy = false }
+      while let v = next, !w.closed {
+        next = nil
+        await w.engine.setNow(id, .num(v))
+      }
+      if !held, !w.closed { w.engine.call("LR.sliding=0") }
+    } }
   func slideNow(_ v: Double) async { let v = integral ? v.rounded() : v; value = v; await w.engine.setNow(id, .num(v)) }
-  func endSlide() { held = false; w.engine.call("LR.sliding=0") } }
+  func endSlide() { held = false; if !busy { w.engine.call("LR.sliding=0") } } }
 @Observable final class PlugWindow: Identifiable { let title: String, action: String, cancel: String, other: String; @ObservationIgnored let engine: Engine; @ObservationIgnored fileprivate(set) var nodes: [Int: Node] = [:]; @ObservationIgnored private(set) var root: Node!; @ObservationIgnored private(set) var accessory: Node?; @ObservationIgnored private(set) var panel = false; @ObservationIgnored var closed = false
   init(_ j: J, _ e: Engine) { engine = e; title = j["title"].string ?? ""; action = j["action"].string ?? "OK"; cancel = j["cancel"].string ?? ""; other = j["other"].string ?? ""; root = Node(j["root"], self); if j["accessory"].object != nil { accessory = Node(j["accessory"], self) }; panel = nodes.values.filter { $0.kind == "slider" }.count > 3 }
-  func update(_ l: [J]) { for j in l { guard let n = j["id"].int.flatMap({ nodes[$0] }), let o = j.object else { continue }; n.s = o; if n.kind == "slider" { if !n.held, n.next == nil { n.value = o["value"]?.number ?? 0 } } else if let v = o["value"]?.string { n.text = v } } }
+  func update(_ l: [J]) { for j in l { guard let n = j["id"].int.flatMap({ nodes[$0] }), let o = j.object else { continue }; n.s = o; if n.kind == "slider" { if !n.held, !n.busy, n.next == nil { n.value = o["value"]?.number ?? 0 } } else if let v = o["value"]?.string { n.text = v } } }
   /// the outer tabs stay in view while their content scrolls
   var tabs: Node? { var n: Node = root; while n.kind == "column" || n.kind == "view" { let k = n.kids.filter { !$0.hidden }; if k.count != 1 { return nil }; n = k[0] }; return n.kind == "tab_view" ? n : nil }
   func find(_ f: (Node) -> Bool) -> Node? { nodes.values.sorted { $0.id < $1.id }.first(where: f) } }

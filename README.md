@@ -57,7 +57,7 @@ An earlier version, a web page inside a small app, can be built on Linux: `ios/b
 
 ### The self-test app
 
-NegativesTest.ipa installs next to the real app and starts by itself. It goes through 26 steps: loading, preview against reference, zoom speed, the plug-in's window, every export format, saving to Photos, a roll of 36, and working in the background. It converts and then cancels, so it uses no trial conversion. It adds six test pictures to Photos. When it asks, go to the Home Screen for half a minute. If iOS stops it, open it again and it goes on.
+NegativesTest.ipa installs next to the real app and starts by itself. It runs 32 checks covering loading, preview against reference, zoom speed, the plug-in's window, every export format, saving to Photos, a roll of 36, and working in the background. It compares the converted preview on the GPU and CPU before cancelling the trial edit. This checks internal consistency. Exact Lightroom colour matching requires an independent reference. It adds six test pictures to Photos. When it asks, go to the Home Screen for half a minute. If iOS stops it, open it again and it goes on.
 
 Its report arrives in `~/.local/share/lrhost/reports/`. `native/sim.sh` runs the same steps in the iPhone simulator, with a stand-in for the plug-in (`native/test/standin.lua`), and takes a picture of every screen.
 
@@ -77,6 +77,8 @@ Then open `https://<your machine>.<your tailnet>.ts.net:8444` and choose Share >
 
 Tap + and pick raw photos: they become a roll. Open a photo → Crop to the picture → Border: tap the clear film edge → Convert → adjust → Apply → Export.
 
+Batch exports adjust concurrency as memory, temperature and Low Power Mode change. These limits leave the selected export size, bit depth and colour processing intact.
+
 Crop and Border can be used for the whole roll at once. Hold the photo to see the negative. Rolls and edits stay in the app until you delete them.
 
 Roll Analysis stops with a question when exposures differ a lot. That is the plug-in's own check: use one roll per film.
@@ -86,7 +88,7 @@ Enter the licence under Settings > Licence and Plug-in Settings. It counts as on
 ## Limits
 
 - Raw files only. Apple ProRAW does not work.
-- The camera needs a Negative Lab Pro profile (1,131 are included with the plug-in).
+- The camera needs a supported Negative Lab Pro profile. The tested offline pack has 1,130 entries, including 1,122 supported RGB profiles and eight unsupported four-channel profiles.
 - The plug-in's files, licence and settings stay in `~/.local/share/lrhost`. Its licence does not allow sharing them, so keep them out of git.
 
 ## Tests

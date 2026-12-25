@@ -43,7 +43,7 @@ function H.step()
   if H.prefsdirty then H.saveprefs() end
   local n=math.huge for _,t in ipairs(H.tasks) do if coroutine.status(t.co)~='dead' then n=math.min(n,t.wake) end end
   if H.afterstep then local now=tonumber(js('time')); local again=H.afterstep(n<=now,now); if again then n=math.min(n,again) end end
-  return n==math.huge and -1 or math.max(0,math.floor((n-tonumber(js('time')))*1000))
+  return n==math.huge and -1 or math.max(0,math.ceil((n-tonumber(js('time')))*1000))
 end
 local Ctx=class('LrFunctionContext',{addCleanupHandler=function(s,f) table.insert(s.clean,1,f) end,addFailureHandler=function(s,f) table.insert(s.fail,1,f) end,addOperationTitleForError=function() end})
 local function withctx(name,f,...)

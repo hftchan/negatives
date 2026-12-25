@@ -11,6 +11,32 @@ import Foundation
     defer { try? FileManager.default.removeItem(at: dir) }
     let engine = Engine(data: dir.path, cores: 6) { _ in }
 
+    let px = 24_000_000
+    for large in [true, false] {
+      for power in [true, false] {
+        for heat in [ExportSchedule.Heat.normal, .serious, .critical] {
+          for budget in [0, 54, 55, 89, 90, 200] {
+            let cap = ExportSchedule.limit(pixels: px, available: px * budget, heat: heat, lowPower: power, large: large)
+            let thermal = heat == .critical ? 1 : ((power || heat == .serious) ? 2 : 3)
+            precondition(cap == min(budget < 55 ? 1 : (budget < 90 ? 2 : 3), max(1, thermal - (large ? 1 : 0))))
+          }
+        }
+      }
+    }
+    precondition(ExportSchedule.limit(pixels: 0, available: 1, heat: .normal, lowPower: false, large: false) == 1)
+    for count in 0...36 {
+      var schedule = ExportSchedule(count: count), assigned = [Int]()
+      for cap in [3, 1, 1, 2, 3] + Array(repeating: 2, count: count) {
+        let work = schedule.start(upTo: cap)
+        precondition(work.isEmpty || schedule.running <= cap)
+        assigned.append(contentsOf: work)
+        if schedule.running == 0 { break }
+        schedule.finishedOne()
+      }
+      precondition(assigned == Array(0..<count) && schedule.running == 0)
+    }
+    print("PASS heat, power, memory, changing concurrency and ordered allocation")
+
     var names = ExportNames()
     let files = ["Photo", "Photo (2)", "photo", "Photo"].map { names.reserve($0, extension: "jpg") }
     precondition(files == ["Photo.jpg", "Photo (2).jpg", "photo (3).jpg", "Photo (4).jpg"])
