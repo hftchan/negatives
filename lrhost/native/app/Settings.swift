@@ -5,12 +5,12 @@ struct SettingsView: View { @Environment(Model.self) private var m; @Environment
       Section {
         Toggle("100% Local Offline Mode", isOn: $m.offlineMode)
         LabeledContent("Plug-in", value: nr_net_cached("/bundle") != 0 ? "On iPhone" : "Not synced")
-        LabeledContent("Camera Profiles", value: m.dcpCount > 0 ? "\(m.dcpCount) cameras on iPhone" : (Engine.hasPack ? "Ready on iPhone" : "On demand"))
+        LabeledContent("Camera Profiles", value: m.dcpCount > 0 ? "\(m.dcpCount) profiles cached" : (Engine.hasPack ? "Ready on iPhone" : "On demand"))
         if m.looksTotal > 0 { LabeledContent("Film Looks", value: "\(m.looksCached) / \(m.looksTotal) on iPhone") }
         Button { m.stock() } label: {
           HStack { Label("Sync Full Offline Pack", systemImage: "arrow.down.circle"); Spacer(); if m.syncingOffline { ProgressView().controlSize(.small) } }
         }.disabled(m.phase != .ready || m.offlineMode || m.syncingOffline)
-      } header: { Text("On-Device Localisation") } footer: { Text("All 1,130 Negative Lab camera profiles pack into under 1 MB on your iPhone. Once synced, Offline Mode runs 100% locally with zero network traffic.") }
+      } header: { Text("On-Device Localisation") } footer: { Text("The offline pack includes 1,130 profiles. Four-channel camera profiles are unsupported. Sync before going offline.") }
       Section { TextField("http://100.1.2.3:8790", text: $address).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled().submitLabel(.done).onSubmit(save); if address != m.server { Button("Save Address", action: save) } } header: { Text("Mini PC") } footer: { Text(m.phase == .ready ? "Negative Lab Pro is on this iPhone. The mini PC is only needed for initial sync and optional settings backup." : "Negative Lab Pro is fetched from here once.") }
       Section { Button { dismiss(); DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { m.managing = true; m.engine.call("LR.manager()") } } label: { Label("Licence and Plug-in Settings", systemImage: "key") }.disabled(m.phase != .ready); if case .failed(let t) = m.phase { Text(t).foregroundStyle(.secondary); Button("Try Again") { m.start() } } } header: { Text("Negative Lab Pro") }
       Section { LabeledContent("Photos and edits", value: used) } header: { Text("Storage") } footer: { Text("Raw photos are copied into the app so rolls open at once. Deleting a roll frees its space.") }

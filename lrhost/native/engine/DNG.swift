@@ -36,7 +36,15 @@ struct Info { let j: J, w: Int, h: Int, crop: [Int], period: Int, white: Int, fl
   var date: String? { guard time > 0 else { return nil }; let f = DateFormatter(); f.locale = Locale(identifier: "en_US_POSIX"); f.timeZone = TimeZone.current /* LibRaw counts from the camera's clock in the local zone */; f.dateFormat = "yyyy:MM:dd HH:mm:ss"; return f.string(from: Date(timeIntervalSince1970: Double(time))) } }
 /// preview: a small uncropped picture, as JPEG when there is one
 func makeDNG(_ i: Info, rot: Int, _ p: Profile, _ neutral: [Double], _ settings: Obj, preview v: Pixels, jpeg: Data?, look: Look?, tiles: [UInt32], tile: Int, size: Int) -> Data { let f = IFD()
-  f.set(254, 4, 1).set(256, 4, v.w).set(257, 4, v.h).set(258, 3, 8, 8, 8).set(259, 3, jpeg != nil ? 7 : 1).set(262, 3, jpeg != nil ? 6 : 2).set(271, i.make).set(272, i.model).set(274, 3, [1, 6, 3, 8][rot & 3]).set(277, 3, 3).set(278, 4, v.h).set(284, 3, 1).set(305, "lrhost").set(700, 1, Data(xmp(settings, look).utf8)).set(50706, 1, 1, 4, 0, 0).set(50707, 1, 1, 3, 0, 0).set(50708, p.camera.isEmpty ? i.make + " " + i.model : p.camera).set(50721, 10, p.CM[0]).set(50722, 10, p.CM[1]).set(50728, 5, neutral).set(50730, 10, 0).set(50731, 5, 1).set(50732, 5, 1).set(50734, 5, 1).set(50778, 3, 17).set(50779, 3, 21)
+  f.set(254, 4, 1).set(256, 4, v.w).set(257, 4, v.h).set(258, 3, 8, 8, 8).set(259, 3, jpeg != nil ? 7 : 1).set(262, 3, jpeg != nil ? 6 : 2).set(271, i.make).set(272, i.model).set(274, 3, [1, 6, 3, 8][rot & 3]).set(277, 3, 3).set(278, 4, v.h).set(284, 3, 1).set(305, "lrhost").set(700, 1, Data(xmp(settings, look).utf8)).set(50706, 1, 1, 4, 0, 0).set(50707, 1, 1, 3, 0, 0).set(50708, p.camera.isEmpty ? i.make + " " + i.model : p.camera).set(50728, 5, neutral).set(50730, 10, 0).set(50731, 5, 1).set(50732, 5, 1).set(50734, 5, 1)
+  // Keep the exact rational coefficients, illuminants and number of calibrations.
+  if p.tags[50721] != nil {
+    for t in [50721, 50722, 50778, 50779] {
+      if let g = p.tags[t] { f.t[t] = IFD.E(type: g.type, n: g.count, d: g.data) }
+    }
+  } else {
+    f.set(50721, 10, p.CM[0]).set(50778, 3, 23)
+  }
   if let j = jpeg { var k = 2, h = [2, 2]; while k < j.count - 20 { let m = j[k + 1]; if m >= 0xC0 && m <= 0xC2 { h = [Int(j[k + 11] >> 4), Int(j[k + 11] & 15)]; break }; k += 2 + Int(j[k + 2]) << 8 + Int(j[k + 3]) }; f.set(530, 3, h[0], h[1]).set(531, 3, 1) }
   for t in [50932, 50936, 50937, 50938, 50939, 50940, 50941, 50942, 50981, 50982, 51107, 51108, 51109, 51110] { if let g = p.tags[t] { f.t[t] = IFD.E(type: g.type, n: g.count, d: g.data) } }
   let r = IFD(), P = i.period, n = { (k: String) in (i.j[k].array ?? []).map { $0.number ?? 0 } }; r.set(254, 4, 0).set(256, 4, i.w).set(257, 4, i.h).set(258, 3, 16).set(259, 3, 7).set(262, 3, 32803).set(277, 3, 1).set(284, 3, 1).set(33421, 3, P, P).set(33422, 1, n("cfa")).set(50710, 1, 0, 1, 2).set(50711, 3, 1).set(50713, 3, P, P).set(50714, 5, n("black")).set(50717, 4, i.white).set(50718, 5, 1, 1).set(50719, 5, i.crop[0], i.crop[1]).set(50720, 5, i.crop[2], i.crop[3]).set(50829, 4, 0, 0, i.h, i.w).set(322, 4, tile).set(323, 4, tile)

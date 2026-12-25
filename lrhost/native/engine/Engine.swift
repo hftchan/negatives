@@ -212,12 +212,20 @@ final class Engine { static let BIG: Int32 = 2200, SMALL: Int32 = 1100, THUMB: I
     if let p = dcps.use({ $0[cam] }) { return p }
     // 1. Try the local pack.
     let nk = normCam(cam)
-    if let p = dcpPack.use({ pack -> Profile? in guard let blobs = pack.blobs, let tags = pack.cams[nk] else { return nil }; return try? Profile(packTags: tags, shared: blobs) }) {
+    func decoded(_ read: () throws -> Profile) throws -> Profile? {
+      do { return try read() }
+      catch let error as Profile.FourChannel { throw error }
+      catch { return nil }
+    }
+    if let (blobs, tags) = dcpPack.use({ pack -> (SharedDCPBlobs, [J])? in
+      guard let blobs = pack.blobs, let tags = pack.cams[nk] else { return nil }
+      return (blobs, tags)
+    }), let p = try decoded({ try Profile(packTags: tags, shared: blobs) }) {
       dcps.use { $0[cam] = p }; return p
     }
     // 2. Try single /dcp?name=... (cached or mini PC / stand-in test server)
     let r = Reply.get("/dcp?name=" + enc(cam))
-    if r.code == 200, let p = try? Profile(r.data) { dcps.use { $0[cam] = p }; return p }
+    if r.code == 200, let p = try decoded({ try Profile(r.data) }) { dcps.use { $0[cam] = p }; return p }
     // 3. Pure-offline fallback: synthesize from LibRaw's embedded cam_xyz + shared NLP negative profile template!
     let tpl = dcps.use { $0.values.first }
     if let p = Profile(synthesized: cam, camXYZ: camXYZ, template: tpl) {

@@ -45,17 +45,28 @@ private let BR: M3 = [0.8951, 0.2664, -0.1614, -0.7502, 1.7135, 0.0367, 0.0389, 
 private func adapt(_ w: [Double]) -> M3 { let a = mv(BR, [0.9642, 1, 0.8249]), b = mv(BR, w); return mul(inv3(BR), mul([a[0] / b[0], 0, 0, 0, a[1] / b[1], 0, 0, 0, a[2] / b[2]], BR)) }
 struct Fail: LocalizedError { let t: String; init(_ t: String) { self.t = t }; var errorDescription: String? { t } }
 extension Data { func u16(_ o: Int) -> Int { Int(self[startIndex + o]) | Int(self[startIndex + o + 1]) << 8 }; func u32(_ o: Int) -> Int { u16(o) | u16(o + 2) << 16 }; func f32(_ o: Int) -> Float { Float(bitPattern: UInt32(u32(o))) }; func i32(_ o: Int) -> Double { Double(Int32(bitPattern: UInt32(u32(o)))) } }
-/// Shared decoded blobs from the universal /dcp-pack (1,131 cameras share 1 HSV Cube + 1 ToneCurve Table!)
+/// Decoded HSV and tone curve data shared across camera profiles.
 final class SharedDCPBlobs { let raw: [Data]; private var curves: [Int: Table] = [:]; private var cubes: [Int: Cube] = [:]; private let lock = NSLock()
   init(_ raw: [Data]) { self.raw = raw }
   func curve(at idx: Int) -> Table? { lock.lock(); defer { lock.unlock() }; if let t = curves[idx] { return t }; guard idx < raw.count else { return nil }; let d = raw[idx], n = d.count / 4; guard n >= 4 else { return nil }; let c = (0..<n).map { Double(d.f32(4 * $0)) }; let t = Table { x in var i = 0; while i < c.count - 4 && x > c[i + 2] { i += 2 }; return c[i + 1] + (c[i + 3] - c[i + 1]) * (x - c[i]) / (c[i + 2] - c[i]) }; curves[idx] = t; return t }
   func cube(at idx: Int, minCount: Int) -> Cube? { lock.lock(); defer { lock.unlock() }; if let c = cubes[idx] { return c }; guard idx < raw.count else { return nil }; let d = raw[idx], n = d.count / 4; guard n >= minCount else { return nil }; let f = (0..<n).map { d.f32(4 * $0) }; let c = Cube(f); cubes[idx] = c; return c } }
 /// a camera profile (.dcp)
 final class Profile { struct Tag { let type: Int, count: Int, data: Data }; var tags: [Int: Tag] = [:], CM: [M3] = [], curve: Table?, bl = 0.0, H: Int32 = 0, S: Int32 = 0, V: Int32 = 0, hsv: Cube?, srgb = false, camera = ""
+  private var temperatures = (2850.0, 6500.0)
+  // EXIF light source codes, with nominal temperatures from DNG SDK
+  // IlluminantToTemperature. Keep the order paired with the matrix tags.
+  private static let kelvin: [Int: Double] = [
+    1: 5500, 2: 4150, 3: 2850, 4: 5500, 9: 5500, 10: 6500, 11: 7500,
+    12: 6400, 13: 5050, 14: 4150, 15: 3525, 16: 2925, 17: 2850, 18: 5500,
+    19: 6500, 20: 5500, 21: 6500, 22: 7500, 23: 5000, 24: 3200
+  ]
+  struct FourChannel: LocalizedError {
+    var errorDescription: String? { "This camera uses a four-channel profile. Negatives currently supports RGB profiles." }
+  }
   init(_ d: Data) throws { let size = [0, 1, 1, 2, 4, 8, 1, 1, 2, 4, 8, 4, 8]; guard d.count > 10 else { throw Fail("The camera profile is damaged") }; let n = d.u16(8); guard d.count >= 10 + 12 * n else { throw Fail("The camera profile is damaged") }
     for i in 0..<n { let o = 10 + 12 * i, t = d.u16(o), y = d.u16(o + 2), c = d.u32(o + 4); guard y < 13 else { continue }; let z = size[y] * c, p = z > 4 ? d.u32(o + 8) : o + 8; guard p + z <= d.count else { throw Fail("The camera profile is damaged") }; tags[t] = Tag(type: y, count: c, data: Data(d[(d.startIndex + p)..<(d.startIndex + p + z)])) }
     try decodeTags(shared: nil, blobIdx: [:]) }
-  /// Bit-identical Profile decoded from the deduplicated universal /dcp-pack, sharing the singleton HSV Cube & ToneCurve Table across all 1,131 cameras!
+  /// Load a packed profile without duplicating shared tables.
   init(packTags arr: [J], shared: SharedDCPBlobs) throws { var bidx: [Int: Int] = [:]
     for e in arr { guard let a = e.array, a.count == 4, let t = a[0].int, let y = a[1].int, let c = a[2].int else { continue }
       if let bi = a[3].int, bi >= 0, bi < shared.raw.count { tags[t] = Tag(type: y, count: c, data: shared.raw[bi]); bidx[t] = bi }
@@ -66,14 +77,33 @@ final class Profile { struct Tag { let type: Int, count: Int, data: Data }; var 
     self.camera = camera; let d65ToD50 = adapt([0.95047, 1, 1.08883]), cmD50 = mul(camXYZ, inv3(d65ToD50)); CM = [cmD50, cmD50]
     if let tpl = template { curve = tpl.curve; H = tpl.H; S = tpl.S; V = tpl.V; hsv = tpl.hsv; srgb = tpl.srgb; for t in [50940, 50981, 50982, 51108] { if let g = tpl.tags[t] { tags[t] = g } } } }
   private func decodeTags(shared: SharedDCPBlobs?, blobIdx: [Int: Int]) throws {
-    func rat(_ t: Int) -> [Double]? { tags[t].map { g in (0..<g.count).map { g.data.i32(8 * $0) / g.data.i32(8 * $0 + 4) } } }
+    func rat(_ t: Int) throws -> [Double] {
+      guard let g = tags[t], g.type == 10 || g.type == 5, g.count > 0, g.count == g.data.count / 8 else { throw Fail("Invalid camera calibration data") }
+      let values = (0..<g.count).map { g.data.i32(8 * $0) / g.data.i32(8 * $0 + 4) }
+      guard values.allSatisfy(\.isFinite) else { throw Fail("Invalid camera calibration value") }
+      return values
+    }
     func fl(_ t: Int) -> [Float] { tags[t].map { g in (0..<g.count).map { g.data.f32(4 * $0) } } ?? [] }
     camera = tags[50708].map { String(decoding: $0.data.prefix { $0 != 0 }, as: UTF8.self) } ?? ""
-    guard let a = rat(50721), let b = rat(50722), a.count == 9, b.count == 9 else { throw Fail("The camera profile has no colour matrix") }
-    CM = [a, b]; bl = rat(51109)?[0] ?? 0
+    if tags[50721]?.count == 12 || tags[50722]?.count == 12 { throw FourChannel() }
+    let a = try rat(50721)
+    let b = tags[50722] == nil ? a : try rat(50722)
+    guard a.count == 9, b.count == 9 else { throw Fail("The camera profile has no RGB colour matrix") }
+    CM = [a, b]
+    if let first = tags[50778], first.data.count == 2, let second = tags[50779], second.data.count == 2,
+       let low = Profile.kelvin[first.data.u16(0)], let high = Profile.kelvin[second.data.u16(0)] {
+      temperatures = (low, high)
+    }
+    if tags[51109] != nil { bl = try rat(51109)[0] }
     if let s = shared, let bi = blobIdx[50940] { curve = s.curve(at: bi) } else { let c = fl(50940).map(Double.init); if c.count >= 4 { curve = Table { x in var i = 0; while i < c.count - 4 && x > c[i + 2] { i += 2 }; return c[i + 1] + (c[i + 3] - c[i + 1]) * (x - c[i]) / (c[i + 2] - c[i]) } } }
     if let g = tags[50981], tags[50982] != nil { H = Int32(g.data.u32(0)); S = Int32(g.data.u32(4)); V = Int32(g.data.u32(8)); if S > 1 { if let s = shared, let bi = blobIdx[50982] { hsv = s.cube(at: bi, minCount: Int(H * S * V) * 3) } else { let f = fl(50982); if f.count >= Int(H * S * V) * 3 { hsv = Cube(f) } } }; srgb = tags[51108].map { $0.data.u32(0) == 1 } ?? false } }
-  func cm(_ xy: [Double]) -> M3 { let T = min(max(xy2tt(xy)[0], 2850), 6500), g = (1 / T - 1 / 6500) / (1 / 2850 - 1 / 6500); return (0..<9).map { CM[0][$0] * g + CM[1][$0] * (1 - g) } }
+  func cm(_ xy: [Double]) -> M3 {
+    let (a, b) = temperatures
+    guard tags[50722] != nil, a != b else { return CM[0] }
+    let t = xy2tt(xy)[0]
+    let g = min(1, max(0, (1 / t - 1 / b) / (1 / a - 1 / b)))
+    return (0..<9).map { CM[0][$0] * g + CM[1][$0] * (1 - g) }
+  }
   func neutral2xy(_ n: [Double]) -> [Double] { var xy = [0.3457, 0.3585]; for _ in 0..<30 { let X = mv(inv3(cm(xy)), n), s = X[0] + X[1] + X[2], q = [X[0] / s, X[1] / s]; if abs(q[0] - xy[0]) + abs(q[1] - xy[1]) < 1e-7 { return q }; xy = q }; return xy } }
 /// Lightroom's point curve: O(N) natural cubic spline in C, cached by point values so slider drags never recompute unchanged curves
 private let curveCache = Locked<[[Double]: Table]>([:])

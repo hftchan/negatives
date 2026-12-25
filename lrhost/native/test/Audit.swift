@@ -38,6 +38,28 @@ import Foundation
       precondition(Table.compose([]).p[i] == Float(x))
     }
 
+    // Camera calibrations can be single, dual, or in descending temperature order.
+    func tag(_ code: Int, _ type: Int, _ numbers: [Int]) -> J {
+      var data = Data()
+      for n in numbers {
+        if type == 3 { data.le16(n) } else { data.le32(n); data.le32(1) }
+      }
+      return .arr([J(code), J(type), J(numbers.count), .str(data.base64EncodedString())])
+    }
+    let first = [1,0,0,0,1,0,0,0,1], second = [2,0,0,0,2,0,0,0,2]
+    let one = [tag(50721, 10, first), tag(50778, 3, [4])]
+    let two = one + [tag(50722, 10, second), tag(50779, 3, [3])]
+    let single = try Profile(packTags: one, shared: SharedDCPBlobs([]))
+    let reversed = try Profile(packTags: two, shared: SharedDCPBlobs([]))
+    precondition(single.cm(tt2xy(3100, 0)) == first.map(Double.init))
+    precondition(reversed.cm(tt2xy(5700, 0)) == first.map(Double.init))
+    precondition(reversed.cm(tt2xy(2600, 0)) == second.map(Double.init))
+    do {
+      _ = try Profile(packTags: [tag(50721, 10, first + [1,0,0])], shared: SharedDCPBlobs([]))
+      preconditionFailure("Four-channel profile was silently reduced to RGB")
+    } catch is Profile.FourChannel {}
+    print("PASS single and reversed calibration, explicit four-channel rejection")
+
     let handles = Locked(Set<OpaquePointer>())
     DispatchQueue.concurrentPerform(iterations: 6) { _ in
       try! engine.withRaw(args[1]) { raw, _ in
