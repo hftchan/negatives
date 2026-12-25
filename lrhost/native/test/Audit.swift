@@ -11,6 +11,28 @@ import Foundation
     defer { try? FileManager.default.removeItem(at: dir) }
     let engine = Engine(data: dir.path, cores: 6) { _ in }
 
+    for ratio in [0.25, 2.0 / 3.0, 1, 1.5, 3, 9] {
+      for angle in [-15.0, -0.1, 0, 0.1, 15] {
+        for stretch in [-30.0, 0, 30] {
+          let map = Framing(angle: angle, stretch: stretch).mapping(aspect: ratio)
+          precondition(map.a * map.d - map.b * map.c > 0)
+          for u in [0.0, 0.5, 1] {
+            for v in [0.0, 0.5, 1] {
+              let (x, y) = map.sample(u, v)
+              precondition(abs(x - 0.5) <= 0.500000001 && abs(y - 0.5) <= 0.500000001)
+              if angle == 0 && stretch == 0 { precondition(x == u && y == v) }
+            }
+          }
+        }
+      }
+    }
+    let entry = SliderPreset.Entry(key: "exposure", low: -5, high: 5, value: 1.5)
+    precondition(!entry.matches(.init(key: "exposure", low: -10, high: 10, value: 1)))
+    precondition(!entry.matches(.init(key: "contrast", low: -5, high: 5, value: 1)))
+    let preset = SliderPreset(name: "Test", entries: [entry])
+    let parsed = try JSONDecoder().decode(SliderPreset.self, from: JSONEncoder().encode(preset))
+    precondition(parsed.entries.count == 1 && parsed.entries[0].matches(entry))
+    print("PASS 810 framing coordinates and preset round trip")
     let px = 24_000_000
     for large in [true, false] {
       for power in [true, false] {
@@ -95,16 +117,68 @@ import Foundation
     precondition(handles.use { $0.count } == 1)
     try engine.withRawSensor(args[1]) { s, _ in precondition(sensorByteCount(s) != nil) }
     let src = Source(file: args[1], cache: dir.path + "/sample")
-    let pic = try engine.withRaw(src.file) { raw, _ -> Pic in
+    let (pic, prof, neutral) = try engine.withRaw(src.file) { raw, j -> (Pic, Profile, [Double]) in
       var w: Int32 = 0, h: Int32 = 0
       guard let data = nr_raw_shrink(raw.h, raw.info.crop.map(Int32.init), Engine.SMALL, &w, &h) else { throw Fail("Preview failed") }
-      return Pic(take: data, Int(w), Int(h))
+      let camXYZ = (j["cam_xyz"].array ?? []).compactMap(\.number)
+      guard let p = Profile(synthesized: raw.info.model, camXYZ: camXYZ, template: nil) else { throw Fail("Synthesized profile failed") }
+      return (Pic(take: data, Int(w), Int(h)), p, raw.info.neutral)
     }
     let file = dir.appendingPathComponent("preview")
     try pic.writeCache(to: file)
     let saved = try Data(contentsOf: file)
     precondition(saved == Data(bytes: pic.p, count: pic.bytes))
     print("PASS names, crop bounds, sensor span, 4098 curve entries, concurrent RAW load, preview bytes")
+
+    // Clean-room FilmLab engine verification (optical density analysis, spline fit, tone profiles, B&W, Codable)
+    let t0 = Date().timeIntervalSinceReferenceDate
+    let analysis = FilmLab.analyze(pic: pic, profile: prof, neutral: neutral, settings: FULL)
+    let analyzeMs = (Date().timeIntervalSinceReferenceDate - t0) * 1000
+    precondition(analysis.density.count == 3 && analysis.densitySpan > 0.1 && analysis.estimatedStops > 0.5)
+    var recipe = FilmLab.Recipe(analysis: analysis)
+    let dev = FilmLab.developSettings(for: recipe)
+    for key in ["ToneCurvePV2012Red", "ToneCurvePV2012Green", "ToneCurvePV2012Blue"] {
+      let pts = flat(dev[key] ?? .null)
+      precondition(pts.count >= 4 && pts.count % 2 == 0)
+      precondition(pts[1] > pts[pts.count - 1], "Negative inversion curve must invert high/low ends")
+      for i in stride(from: 2, to: pts.count, by: 2) {
+        precondition(pts[i] > pts[i - 2], "Spline X must be strictly increasing")
+        precondition(pts[i + 1] <= pts[i - 1] + 0.01, "Inverted spline Y must be non-increasing")
+      }
+    }
+    let recipeData = try JSONEncoder().encode(recipe)
+    let decodedRecipe = try JSONDecoder().decode(FilmLab.Recipe.self, from: recipeData)
+    precondition(decodedRecipe == recipe)
+    recipe.filmType = .bw
+    let bwDev = FilmLab.developSettings(for: recipe)
+    precondition(bwDev["ConvertToGrayscale"]?.bool == true)
+    print(String(format: "PASS FilmLab analysis (%.1f ms, %.2f D / %.1f stops), monotonic splines, B&W & Codable", analyzeMs, analysis.densitySpan, analysis.estimatedStops))
+
+    if let dumpDir = ProcessInfo.processInfo.environment["FILMLAB_DUMP"] {
+      try FileManager.default.createDirectory(atPath: dumpDir, withIntermediateDirectories: true)
+      // Simulate real workflow: crop inside the film frame (excluding the opaque negative holder)
+      let isNeg2 = args[1].contains("-2")
+      let cropObj: Obj = isNeg2
+        ? ["CropLeft": 0.25, "CropTop": 0.07, "CropRight": 0.81, "CropBottom": 0.92]
+        : ["CropLeft": 0.19, "CropTop": 0.09, "CropRight": 0.76, "CropBottom": 0.94]
+      let croppedAnalysis = FilmLab.analyze(pic: pic, profile: prof, neutral: neutral, settings: cropObj)
+      print(String(format: "  Cropped FilmLab analysis: %.2f D / %.1f stops", croppedAnalysis.densitySpan, croppedAnalysis.estimatedStops))
+      for profile in [FilmLab.ToneProfile.standard, .cinematic, .punchy, .warm, .cool] {
+        let r = FilmLab.Recipe(toneProfile: profile, analysis: croppedAnalysis)
+        var s = cropObj
+        s.merge(FilmLab.developSettings(for: r))
+        let px = render(pic, Plan(prof, neutral, s, nil), box(s), size: (900, 900), space: .sRGB, stride: 3)
+        var ppm = Data("P6\n\(px.w) \(px.h)\n255\n".utf8)
+        ppm.append(px.a)
+        try ppm.write(to: URL(fileURLWithPath: "\(dumpDir)/\(profile.rawValue.replacingOccurrences(of: " ", with: "_")).ppm"))
+      }
+      let rBW = FilmLab.Recipe(filmType: .bw, toneProfile: .standard, analysis: croppedAnalysis)
+      var sBW = cropObj; sBW.merge(FilmLab.developSettings(for: rBW))
+      let pxBW = render(pic, Plan(prof, neutral, sBW, nil), box(sBW), size: (900, 900), space: .sRGB, stride: 3)
+      var ppmBW = Data("P6\n\(pxBW.w) \(pxBW.h)\n255\n".utf8)
+      ppmBW.append(pxBW.a)
+      try ppmBW.write(to: URL(fileURLWithPath: "\(dumpDir)/BW.ppm"))
+    }
 
     if args.count == 4 {
       let expected = Int(args[3])!

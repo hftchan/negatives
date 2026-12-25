@@ -19,14 +19,18 @@ struct RollCard: View { let roll: Roll
 struct Thumb: View { let photo: Photo; var fit = false
   var body: some View { Color.card.overlay { if let t = photo.thumb { Image(uiImage: t).resizable().interpolation(.medium).aspectRatio(contentMode: fit ? .fit : .fill) } else if photo.failed != nil { Image(systemName: "exclamationmark.triangle").foregroundStyle(.secondary) } else { ProgressView().controlSize(.small) } }.clipped() } }
 struct StartStatus: View { @Environment(Model.self) private var m
-  var body: some View { Group { switch m.phase { case .starting: HStack(spacing: 10) { ProgressView().controlSize(.small); Text("Starting Negative Lab Pro…").font(.subheadline) }.padding(.horizontal, 18).padding(.vertical, 11).glass()
+  var body: some View { Group { switch m.phase { case .starting: HStack(spacing: 10) { ProgressView().controlSize(.small); Text(m.engineMode == .builtin ? "Starting Film Lab…" : "Starting Negative Lab Pro…").font(.subheadline) }.padding(.horizontal, 18).padding(.vertical, 11).glass()
       case .failed(let t): HStack(spacing: 14) { Text(t).font(.subheadline); Button("Try Again") { m.start() }.font(.subheadline.bold()) }.padding(.horizontal, 18).padding(.vertical, 12).glass(RoundedRectangle(cornerRadius: 22)).padding(.horizontal)
       case .address where !m.rolls.isEmpty: Button("Set the mini PC address to start Negative Lab Pro") { m.showSettings = true }.font(.subheadline.bold()).padding(.horizontal, 18).padding(.vertical, 12).glass(); default: EmptyView() } }.padding(.bottom, 8).animation(.snappy, value: m.phase) } }
 /// asked once, and only when the app was built without an address
 struct AddressView: View { @Environment(Model.self) private var m; @State private var a = ""; @State private var bad = false; @FocusState private var on: Bool
   var body: some View { VStack(spacing: 18) { Image(systemName: "externaldrive.connected.to.line.below").font(.system(size: 44)).foregroundStyle(.film); Text("Connect Your Mini PC").font(.title2.bold()); Text("Negative Lab Pro is fetched from it once. After that the app works without it.").multilineTextAlignment(.center).foregroundStyle(.secondary)
       TextField("http://100.1.2.3:8790", text: $a).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled().focused($on).submitLabel(.go).onSubmit(go).padding(14).background(Color.card, in: RoundedRectangle(cornerRadius: 14)); if bad { Text("That does not look like an address. Example: http://100.1.2.3:8790").font(.footnote).foregroundStyle(.red) }
-      Button(action: go) { Text("Connect").font(.headline).frame(maxWidth: .infinity) }.buttonStyle(.borderedProminent).controlSize(.large).foregroundStyle(.black).disabled(a.isEmpty) }.padding(28).frame(maxWidth: 460) }
+      Button(action: go) { Text("Connect").font(.headline).frame(maxWidth: .infinity) }.buttonStyle(.borderedProminent).controlSize(.large).foregroundStyle(.black).disabled(a.isEmpty)
+      Divider().padding(.vertical, 4)
+      Button { m.useBuiltInEngine() } label: { Label("Use Built-in Film Lab", systemImage: "film.stack").font(.headline).frame(maxWidth: .infinity) }.buttonStyle(.bordered).controlSize(.large)
+      Text("Convert C-41 and B&W negatives natively on-device with no Mini PC or plug-in required.").font(.caption).multilineTextAlignment(.center).foregroundStyle(.secondary)
+    }.padding(28).frame(maxWidth: 460) }
   private func go() { bad = !m.setServer(a); if !bad { on = false } } }
 /// The photos of one roll
 struct RollView: View { let roll: Roll; @Environment(Model.self) private var m; @Environment(\.dismiss) private var dismiss; @State private var selecting = false; @State private var picked = Set<Photo>(); @State private var renaming = false; @State private var name = ""; @State private var deleting = false

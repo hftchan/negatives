@@ -55,6 +55,7 @@ final class Engine { static let BIG: Int32 = 2200, SMALL: Int32 = 1100, THUMB: I
   private let packLoad = NSLock()
   private let dcpPack = Locked<(current: Bool, blobs: SharedDCPBlobs?, cams: [String: [J]])>((false, nil, [:]))
   private(set) var log = Locked([String]()); private var steps = 0, busyMs = 0.0, luaOpen = false
+  private(set) var pluginReady = false
   /// data: the app's own folder; nr_net_start has been called for it
   init(data: String, cores: Int, event: @escaping (Event) -> Void) { self.data = data; root = data + "/root"; self.event = event; nr_cores = Int32(cores); raw = Workers("raw", min(max(cores, 2), 6)); magick = Magick(min(max(cores, 3), 6), tmp: data + "/tmp") }
   func note(_ s: String) { log.use { $0.append(s); if $0.count > 400 { $0.removeFirst(100) } } }
@@ -77,9 +78,28 @@ final class Engine { static let BIG: Int32 = 2200, SMALL: Int32 = 1100, THUMB: I
       }
       /* what the plug-in saved here since: newer than the mini PC's copy */ let own = data + "/own"; for f in tree(own) { let d = try Data(contentsOf: URL(fileURLWithPath: own + "/" + f)); if f.hasSuffix("#gone") { if let r = real("/state/" + f.dropLast(5)) { try? F.removeItem(atPath: r) } } else { try put("/state/" + f, d) } }
       try put("/host/host.lua", host); try put("/host/lrsdk.lua", sdk); for d in ["/state/user/files/temp", "/state/home"] { try F.createDirectory(atPath: real(d)!, withIntermediateDirectories: true) }; presets = (try? J(parse: Reply.get("/presets").data).lua) ?? "{}"; icc = (try? Data(contentsOf: URL(fileURLWithPath: real("/plugin/profiles/ProPhoto.icc")!))) ?? Data()
-      nr_lua_open(hostCall); luaOpen = true; _ = try eval("return assert(loadfile('/host/host.lua'))()"); seen = scan(); _ = try eval("LR.init()")
+      if !luaOpen { nr_lua_open(hostCall); luaOpen = true; _ = try eval("return assert(loadfile('/host/host.lua'))()") }
+      else { _ = try eval("LR.cfg.machine=\(J.luaString(machine)); local r=getmetatable(LR.prefs).__raw; for k,v in pairs(assert(loadstring('return '..'\(prefs.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "'", with: "\\'").replacingOccurrences(of: "\n", with: "\\n"))'))()) do r[k]=v end; LR.prefsdirty=false") }
+      seen = scan(); _ = try eval("LR.init()"); pluginReady = true
       // Quietly load universal /dcp-pack if already cached locally (0ms network)
       if Engine.hasPack { net.add { _ = self.loadDCPPack(cachedOnly: true) } } } }
+  /// Standalone boot for Built-in Film Lab: no Mini PC, network, or commercial plug-in needed.
+  func startStandalone(host: Data, sdk: Data) async throws { try await on { [self] in
+      let F = FileManager.default
+      try F.createDirectory(atPath: root, withIntermediateDirectories: true)
+      withUnsafeMutablePointer(to: &nr_root) { p in _ = p.withMemoryRebound(to: CChar.self, capacity: 1100) { strlcpy2($0, root, 1100) } }
+      running = self
+      try put("/host/host.lua", host); try put("/host/lrsdk.lua", sdk)
+      for d in ["/state/user/files/temp", "/state/home"] { try F.createDirectory(atPath: real(d)!, withIntermediateDirectories: true) }
+      if !luaOpen { nr_lua_open(hostCall); luaOpen = true; _ = try eval("return assert(loadfile('/host/host.lua'))()") }
+      if Engine.hasPack { net.add { _ = self.loadDCPPack(cachedOnly: true) } } } }
+  /// Sensitometric negative density analysis for Built-in Film Lab.
+  func analyzeNegative(_ id: Int, borderBuffer: Double) async throws -> FilmLab.Analysis {
+    let m = try await small(id), (p, settings, _) = try await snapshot(id)
+    return try await raw.run(urgent: true) {
+      FilmLab.analyze(pic: m, profile: p.prof, neutral: p.neutral, settings: settings, borderBuffer: borderBuffer)
+    }
+  }
   func loadDCPPack(cachedOnly: Bool = false) -> Int {
     packLoad.lock(); defer { packLoad.unlock() }
     let existing = dcpPack.use { ($0.current, $0.cams.count) }
@@ -246,9 +266,23 @@ final class Engine { static let BIG: Int32 = 2200, SMALL: Int32 = 1100, THUMB: I
   func pixels(_ s: Source) async throws -> Pic { try await raw.run(urgent: true) { try self.withRaw(s.file) { r, _ in try self.shrink(r.h, r.info, Engine.BIG) } } }
   func select(_ ids: [Int], active: Int) async { _ = try? await on { _ = try self.eval("LR.select{\(ids.map(String.init).joined(separator: ","))} LR.catalog.active=LR.catalog.photos[\(active)]") } }
   func snap(_ ids: [Int]) async -> [Int: String] { (try? await on { try Dictionary(uniqueKeysWithValues: ids.map { ($0, try self.eval("return LR.snap(\($0))")) }) }) ?? [:] }
+  func restoreEdit(_ id: Int, _ snap: String, rotation: Int) async throws {
+    try await lua.run {
+      guard id > 0, id <= self.photos.count, !self.photos[id - 1].gone else { throw Fail("Photo was removed") }
+      _ = try self.eval("LR.unsnap(\(id),\(J.luaString(snap)))")
+      self.photos[id - 1].rot = rotation & 3
+      self.step()
+    }
+  }
   func remove(_ id: Int) { lua.add { _ = try? self.eval("LR.remove(\(id))"); let f = self.photos[id - 1].src.file; self.photos[id - 1].small = nil; self.photos[id - 1].gone = true; self.rawLRU.use { $0.ready.removeAll { $0.path == f }; $0.pending[f] = nil } } }
   func rotate(_ id: Int, _ r: Int) { lua.add { self.photos[id - 1].rot = r & 3 } }
-  func prepare(_ ids: [Int], _ s: Obj) { Task { _ = try? await on { for i in ids { _ = try self.eval("LR.prepare(\(i),\(J.obj(s).lua))") } } } }
+  func prepare(_ ids: [Int], _ s: Obj) {
+    lua.add {
+      let payload = J.obj(s).lua
+      for i in ids { _ = try? self.eval("LR.prepare(\(i),\(payload))") }
+      self.step()
+    }
+  }
   func call(_ s: String) { Task { do { _ = try await on { try self.eval(s) } } catch { emit(.error(error.localizedDescription)) } } }
   func menu(_ f: String) { call("LR.menu(\(J.luaString(f)))") }
   func tap(_ id: Int) { call("LR.event(\(id),'tap')") }

@@ -1,18 +1,36 @@
 import SwiftUI
 struct SettingsView: View { @Environment(Model.self) private var m; @Environment(\.dismiss) private var dismiss; @State private var address = ""; @State private var used = "…"; @State private var sent: Bool?
+  @AppStorage("editor.strip") private var strip = true
+  @AppStorage("editor.largeThumbs") private var large = true
+  @AppStorage("editor.grid") private var grid = CropGrid.thirds
   var body: some View { @Bindable var m = m
     NavigationStack { Form {
       Section {
+        Picker("Engine", selection: $m.engineMode) {
+          ForEach(ConversionEngine.allCases) { Text($0.rawValue).tag($0) }
+        }
+        .pickerStyle(.segmented)
+        if m.engineMode == .plugin && !m.pluginReady {
+          Text("Connect your Mini PC below once to sync Negative Lab Pro, or switch to Built-in Film Lab.")
+            .font(.caption).foregroundStyle(.secondary)
+        }
+      } header: { Text("Conversion Engine") } footer: { Text("Built-in Film Lab runs clean-room optical density film physics natively at 120 Hz with no limits and no Mini PC required. Switch anytime to use your official Negative Lab Pro plug-in.") }
+      Section("Editor") {
+        Toggle("Show filmstrip", isOn: $strip)
+        Toggle("Large thumbnails in wide windows", isOn: $large).disabled(!strip)
+        Picker("Crop grid", selection: $grid) { ForEach(CropGrid.allCases) { Text($0.rawValue).tag($0) } }
+      }
+      Section {
         Toggle("100% Local Offline Mode", isOn: $m.offlineMode)
-        LabeledContent("Plug-in", value: nr_net_cached("/bundle") != 0 ? "On iPhone" : "Not synced")
-        LabeledContent("Camera Profiles", value: m.dcpCount > 0 ? "\(m.dcpCount) profiles cached" : (Engine.hasPack ? "Ready on iPhone" : "On demand"))
-        if m.looksTotal > 0 { LabeledContent("Film Looks", value: "\(m.looksCached) / \(m.looksTotal) on iPhone") }
+        LabeledContent("Plug-in", value: nr_net_cached("/bundle") != 0 ? "On device" : "Not synced")
+        LabeledContent("Camera Profiles", value: m.dcpCount > 0 ? "\(m.dcpCount) profiles cached" : (Engine.hasPack ? "Ready on device" : "On demand"))
+        if m.looksTotal > 0 { LabeledContent("Film Looks", value: "\(m.looksCached) / \(m.looksTotal) on device") }
         Button { m.stock() } label: {
           HStack { Label("Sync Full Offline Pack", systemImage: "arrow.down.circle"); Spacer(); if m.syncingOffline { ProgressView().controlSize(.small) } }
         }.disabled(m.phase != .ready || m.offlineMode || m.syncingOffline)
       } header: { Text("On-Device Localisation") } footer: { Text("The offline pack includes 1,130 profiles. Four-channel camera profiles are unsupported. Sync before going offline.") }
-      Section { TextField("http://100.1.2.3:8790", text: $address).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled().submitLabel(.done).onSubmit(save); if address != m.server { Button("Save Address", action: save) } } header: { Text("Mini PC") } footer: { Text(m.phase == .ready ? "Negative Lab Pro is on this iPhone. The mini PC is only needed for initial sync and optional settings backup." : "Negative Lab Pro is fetched from here once.") }
-      Section { Button { dismiss(); DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { m.managing = true; m.engine.call("LR.manager()") } } label: { Label("Licence and Plug-in Settings", systemImage: "key") }.disabled(m.phase != .ready); if case .failed(let t) = m.phase { Text(t).foregroundStyle(.secondary); Button("Try Again") { m.start() } } } header: { Text("Negative Lab Pro") }
+      Section { TextField("http://100.1.2.3:8790", text: $address).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled().submitLabel(.done).onSubmit(save); if address != m.server { Button("Save Address", action: save) } } header: { Text("Mini PC") } footer: { Text(m.phase == .ready ? "Negative Lab Pro is on this device. The mini PC is only needed for initial sync and optional settings backup." : "Negative Lab Pro is fetched from here once.") }
+      Section { Button { dismiss(); DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { m.managing = true; m.engine.call("LR.manager()") } } label: { Label("Licence and Plug-in Settings", systemImage: "key") }.disabled(!m.pluginReady); if case .failed(let t) = m.phase { Text(t).foregroundStyle(.secondary); Button("Try Again") { m.start() } } } header: { Text("Negative Lab Pro") }
       Section { LabeledContent("Photos and edits", value: used) } header: { Text("Storage") } footer: { Text("Raw photos are copied into the app so rolls open at once. Deleting a roll frees its space.") }
       Section("Help") { Button { Task { sent = await m.report() } } label: { HStack { Label("Send Report to the Mini PC", systemImage: "ladybug"); Spacer(); if let s = sent { Image(systemName: s ? "checkmark" : "xmark").foregroundStyle(.secondary) } } }.disabled(m.engine == nil || m.offlineMode); NavigationLink { Licences() } label: { Label("Acknowledgements", systemImage: "doc.text") } }
       Section {} footer: { Text("Negatives \(Model.version)\nGPU-accelerated Metal pipeline. Previews and exports are close to Lightroom, not identical. A DNG opened in Lightroom is developed by Lightroom itself.").frame(maxWidth: .infinity, alignment: .center).multilineTextAlignment(.center) } }.navigationTitle("Settings").navigationBarTitleDisplayMode(.inline).toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { dismiss() } } } }.toasts()

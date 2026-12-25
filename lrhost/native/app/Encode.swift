@@ -28,11 +28,11 @@ enum Encoder {
   static func facts(_ i: Info) -> [CFString: Any] { var e: [CFString: Any] = [:]; if i.iso > 0 { e[kCGImagePropertyExifISOSpeedRatings] = [Int(i.iso)] }; if i.shutter > 0 { e[kCGImagePropertyExifExposureTime] = i.shutter }; if i.aperture > 0 { e[kCGImagePropertyExifFNumber] = i.aperture }; if i.focal > 0 { e[kCGImagePropertyExifFocalLength] = i.focal }; if !i.lens.isEmpty { e[kCGImagePropertyExifLensModel] = i.lens }; var t: [CFString: Any] = [kCGImagePropertyTIFFMake: i.make, kCGImagePropertyTIFFModel: i.model, kCGImagePropertyTIFFSoftware: "Negatives"]; if let d = i.date { e[kCGImagePropertyExifDateTimeOriginal] = d; t[kCGImagePropertyTIFFDateTime] = d }; return [kCGImagePropertyExifDictionary: e, kCGImagePropertyTIFFDictionary: t] }
 
   /// Zero-copy Metal Texture -> Hardware HEIC 10-bit / HEIC 8-bit / JPEG via CoreImage!
-  static func encodeTexture(_ tex: MTLTexture, _ o: ExportOptions, _ i: Info?) throws -> Data {
+  static func encodeTexture(_ tex: MTLTexture, _ o: ExportOptions, _ i: Info?, framing: Framing) throws -> Data {
     let cs = o.space.cg, p: [CFString: Any] = i.map(facts) ?? [:]
     guard let rawCI = CIImage(mtlTexture: tex, options: [.colorSpace: cs]) else { throw Fail("Texture encode failed") }
     // Metal origin is top-left; CoreImage origin is bottom-left -> oriented(.downMirrored) flips Y in shader graph with zero copy
-    let ciImg = rawCI.oriented(.downMirrored).settingProperties(p as [AnyHashable: Any])
+    let ciImg = framing.apply(to: rawCI.oriented(.downMirrored)).settingProperties(p as [AnyHashable: Any])
     let opts: [CIImageRepresentationOption: Any] = [CIImageRepresentationOption(rawValue: kCGImageDestinationLossyCompressionQuality as String): o.quality]
     if o.format == .heic {
       if o.bits == 10 { return try ci.heif10Representation(of: ciImg, colorSpace: cs, options: opts) }
@@ -65,7 +65,7 @@ extension Model {
   /// Full-GPU accelerated develop + zero-copy hardware encode with:
   /// 1) Always full-resolution edge-directed demosaic (Markesteijn 1-pass for <=50% exports -> 63.7 dB PSNR & 99.9% sharpness; 3-pass for >50% / full-size -> 100% reference quality; Bayer 5x5 Malvar-He-Cutler)
   /// 2) Heterogeneous CPU+GPU dual-engine scheduler: Lane 1 demosaics on GPU while Lane 2 simultaneously demosaics on 6-core CPU (guarded by cpuDemosaicLock to prevent CPU oversubscription)
-  func developGPU(_ id: Int, photoID: String, _ o: ExportOptions, best: Bool) async throws -> Data? {
+  func developGPU(_ id: Int, photoID: String, _ o: ExportOptions, best: Bool, framing: Framing) async throws -> Data? {
     guard let gp = GPUPipeline.shared else { return nil }
     let st = try await engine.photoState(id)
     let bits = o.bits > 8 ? 16 : 8
@@ -109,15 +109,15 @@ extension Model {
       let t1 = ms()
       if useDirectTex, let outTex = gp.developTexture(tex: tex, texScale: srcScale, plan: plan, crop: crop, targetSize: (targetUW, targetUH), long: long, rot: st.rot, space: o.space, bits: bits, sharpen: o.sharpen) {
         let t2 = ms()
-        if let d = try? Encoder.encodeTexture(outTex, o, o.facts ? st.info : nil) {
+        if let d = try? Encoder.encodeTexture(outTex, o, o.facts ? st.info : nil, framing: framing) {
           self.engine.note("export[\(mode)] \(o.format.rawValue): demosaic \(Int(t1 - t0)), dev \(Int(t2 - t1)), enc \(Int(ms() - t2)) ms")
           return d
         }
       }
-      let channels = o.format == .jxl ? 3 : 4
+      let channels = o.format == .jxl && framing == Framing() ? 3 : 4
       guard let bmp = gp.developBitmap(tex: tex, texScale: srcScale, plan: plan, crop: crop, targetSize: (targetUW, targetUH), long: long, rot: st.rot, space: o.space, bits: bits, channels: channels, sharpen: o.sharpen) else { return nil }
       let t2 = ms()
-      let d = try Encoder.encode(bmp, o, o.facts ? st.info : nil)
+      let d = try Encoder.encode(framing.apply(to: bmp, space: o.space), o, o.facts ? st.info : nil)
       self.engine.note("export[\(mode)] \(o.format.rawValue): demosaic \(Int(t1 - t0)), dev \(Int(t2 - t1)), enc \(Int(ms() - t2)) ms")
       return d
     }
@@ -161,13 +161,14 @@ extension Model {
     if o.format == .dng {
       d = try await engine.dng(i, merged: !o.mask, jpeg: smallJPEG)
     } else {
+      let framing = p.framing
       let best = o.long == 0 || o.long * 2 > max(p.pixels.0, p.pixels.1)
-      if let gpuData = try await developGPU(i, photoID: p.id, o, best: best) {
+      if let gpuData = try await developGPU(i, photoID: p.id, o, best: best, framing: framing) {
         d = gpuData
       } else {
-        let ch = o.format == .jxl ? 3 : 4
+        let ch = o.format == .jxl && framing == Framing() ? 3 : 4
         let (b, info) = try await engine.develop(i, long: o.long == 0 ? nil : o.long, space: o.space, bits: o.bits > 8 ? 16 : 8, channels: ch, sharpen: o.sharpen, best: best)
-        d = try await engine.raw.run { try Encoder.encode(b, o, o.facts ? info : nil) }
+        d = try await engine.raw.run { try Encoder.encode(framing.apply(to: b, space: o.space), o, o.facts ? info : nil) }
       }
     }
     guard !p.roll.gone else { throw Fail("Roll was removed") }
@@ -212,8 +213,10 @@ extension Model {
     case .serious: heat = .serious
     default: heat = .normal
     }
-    return ExportSchedule.limit(pixels: pixels, available: Int(os_proc_available_memory()),
+    let limit = ExportSchedule.limit(pixels: pixels, available: Int(os_proc_available_memory()),
                                 heat: heat, lowPower: system.isLowPowerModeEnabled, large: large)
+    if GPU.shared?.conservative == true { return min(limit, large ? 1 : 2) }
+    return limit
   }
   @MainActor private func exportOne(_ j: ExportJob, _ i: Int, _ url: URL) async {
     guard !j.stop, !Task.isCancelled else { return }

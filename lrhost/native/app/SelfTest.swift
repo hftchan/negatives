@@ -39,7 +39,7 @@ import SwiftUI
   private func round2(_ v: Double) -> J { .num((v * 100).rounded() / 100) }
   // MARK: the steps
   @ObservationIgnored private lazy var steps: [(String, @MainActor () async throws -> (Bool?, Obj))] = [
-    ("The app starts with the plug-in", { [self] in let t = ms(); await until(90) { m.phase == .ready || m.phase == .address || { if case .failed = m.phase { return true } else { return false } }() }; return (m.phase == .ready, ["build": .str(Model.version), "phase": .str("\(m.phase)"), "ms": J(Int(ms() - t)), "ios": .str(UIDevice.current.systemVersion), "cores": J(ProcessInfo.processInfo.activeProcessorCount), "GB": round1(Double(ProcessInfo.processInfo.physicalMemory) / 1e9), "memoryLimitMB": J(Int(os_proc_available_memory() >> 20)), "gpu": .str(GPU.shared?.dev.name ?? "none")]) }),
+    ("The app starts with the plug-in", { [self] in let t = ms(); await until(90) { m.phase == .ready || m.phase == .address || { if case .failed = m.phase { return true } else { return false } }() }; return (m.phase == .ready, ["build": .str(Model.version), "phase": .str("\(m.phase)"), "ms": J(Int(ms() - t)), "ios": .str(UIDevice.current.systemVersion), "cores": J(ProcessInfo.processInfo.activeProcessorCount), "GB": round1(Double(ProcessInfo.processInfo.physicalMemory) / 1e9), "memoryLimitMB": J(Int(os_proc_available_memory() >> 20)), "gpu": .str(GPU.shared?.dev.name ?? "none"), "conservative": .bool(GPU.shared?.conservative ?? false)]) }),
     ("Nothing is imported at the start", { [self] in await pause(1); if m.rolls.isEmpty { await shot("1-empty") }; return (Pickers.shared.top?.presentedViewController == nil && m.path.isEmpty, ["rolls": J(m.rolls.count)]) }),
     ("Sample photos arrive", { [self] in let r = try fresh(0), d = Model.dir("d/raw/selftest"); try FileManager.default.createDirectory(atPath: d, withIntermediateDirectories: true); r.coming += 1; let t = ms(); for k in 1...2 { try await fetch("sample-negative-\(k).raf", d + "/DSCF0\(k)1.raf") }; let size = ((try? FileManager.default.attributesOfItem(atPath: d + "/DSCF011.raf"))?[.size] as? NSNumber)?.intValue ?? 0; r.coming -= 1; let ok = await until(5) { true }; return (ok && size > 1 << 20, ["ms": J(Int(ms() - t)), "MBeach": J(size >> 20)]) }),
     ("Photos are read", { [self] in
@@ -292,6 +292,61 @@ import SwiftUI
       }
       let ok = res.spacesMaxMean < 0.8 && res.rotsMaxMean < 0.8 && res.res1200PSNR > 50.0 && res.edgesOK
       return (ok, ["all4SpacesMaxMean": round2(res.spacesMaxMean), "all4RotsMaxMean": round2(res.rotsMaxMean), "crop1200PSNR": round1(res.res1200PSNR), "crop1200Mean": round2(res.res1200Mean), "edges": .str(res.edgesOK ? "ok (\(res.detail))" : "fail")])
+    }),
+    ("Lab 7: Built-in Film Lab, Framing, Versions & Compare", { [self] in
+      let p = try need()
+      guard let gpu = GPU.shared, let id = p.eid else { throw Fail("no Metal") }
+      let origS = p.s, origFraming = p.framing, origRecipe = p.filmLab, origVersions = p.versions
+      defer {
+        p.s = origS; p.framing = origFraming; p.filmLab = origRecipe; p.versions = origVersions
+        p.done = Model.converted(flat(origS["ToneCurvePV2012Red"] ?? .null))
+        m.engine.prepare([id], origS)
+      }
+      // 1. Built-in Film Lab analysis + GPU/CPU curve parity + slider adjustment + B&W
+      let tA = ms()
+      let analysis = try await m.engine.analyzeNegative(id, borderBuffer: 6)
+      let analyzeMs = ms() - tA
+      var recipe = FilmLab.Recipe(toneProfile: .standard, brightness: 8, contrast: 12, warmth: 6, analysis: analysis)
+      m.updateFilmLab(p, recipe: recipe)
+      let pic = try await m.engine.small(id)
+      guard let q = m.plan(p) else { throw Fail("no FilmLab plan") }
+      let gPix = gpu.read(pic, q, pic.w, pic.h)
+      let cPix = render(pic, q, [0, 0, 1, 1], size: nil, space: .sRGB, stride: 4)
+      let flDelta = diff(gPix, [UInt8](cPix.a))
+      let flOK = p.done && analysis.densitySpan > 0.1 && !gPix.isEmpty && flDelta.0 < 1.0
+
+      // 2. Pro Framing (straighten + stretch) through BOTH CoreImage JPEG and 16-bit TIFF Bitmap paths
+      p.framing = Framing(angle: 7.5, stretch: 12)
+      m.engine.prepare([id], p.s)
+      var jx = ExportOptions(); jx.format = .jpeg; jx.long = 1000
+      let ju = try await m.write(p, jx, number: 1)
+      let (jImg, _) = read(try Data(contentsOf: ju))
+      var tx = ExportOptions(); tx.format = .tiff; tx.long = 800
+      let tu = try await m.write(p, tx, number: 2)
+      let (tImg, _) = read(try Data(contentsOf: tu))
+      let frameOK = (jImg?.width ?? 0) > 100 && (tImg?.width ?? 0) > 100 && tImg?.bitsPerComponent == 16
+
+      // 3. Named Edit Versions (save -> mutate -> restore) & A/B Compare toggle
+      try await m.saveVersion(p, name: "FilmLab Check")
+      guard let savedVer = p.versions.last else { throw Fail("version not saved") }
+      recipe.filmType = .bw
+      m.updateFilmLab(p, recipe: recipe)
+      p.framing = Framing()
+      let bwWas = p.s["ConvertToGrayscale"]?.bool == true
+      try await m.restoreVersion(savedVer, to: p)
+      let restoredOK = bwWas && p.framing == Framing(angle: 7.5, stretch: 12) && p.filmLab?.filmType == .color
+      NotificationCenter.default.post(name: .tool, object: "compare")
+      await pause(0.25)
+      NotificationCenter.default.post(name: .tool, object: "single")
+      await pause(0.15)
+      return (flOK && frameOK && restoredOK, [
+        "analyzeMs": round1(analyzeMs),
+        "stops": round1(analysis.estimatedStops),
+        "filmLabMean": round2(flDelta.0),
+        "frameJPEG": .str(jImg.map { "\($0.width)x\($0.height)" } ?? "fail"),
+        "frameTIFF16": .str(tImg.map { "\($0.width)x\($0.height)" } ?? "fail"),
+        "versionRestore": .bool(restoredOK)
+      ])
     }),
     ("Settings and other screens", { [self] in m.showSettings = true; await shot("9-settings"); await pause(0.5); m.showSettings = false; await pause(0.8); return (true, [:]) }),
     ("Work goes on behind other apps", { [self] in m.say("Go to the Home Screen for half a minute, then come back"); Keeper.shared.work("test", true); defer { Keeper.shared.work("test", false) }; let box = Locked((last: ms(), gap: 0.0, stop: false)); Thread.detachNewThread { while true { let s = box.use { b -> Bool in let n = ms(); b.gap = max(b.gap, n - b.last); b.last = n; return b.stop }; if s { return }; usleep(200_000) } }; var left = 0.0, back = 0.0; let N = NotificationCenter.default, a = N.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { _ in left = ms() }, c = N.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: nil) { _ in back = ms() }; defer { N.removeObserver(a); N.removeObserver(c) }; state["wait"] = "background"; save(); defer { box.use { $0.stop = true }; state["wait"] = nil }; guard await until(75, { left > 0 }) else { return (nil, ["note": "the app was not left"]) }; await until(180) { back > left }; let away = (back - left) / 1000, gap = box.use { $0.gap } / 1000; return (gap >= 5 ? false : away > 15 ? true : nil, ["secondsAway": round1(away), "longestPause": round1(gap)]) }),

@@ -2,21 +2,42 @@
 import SwiftUI
 import AVFoundation
 import UniformTypeIdentifiers
-@Observable final class Photo: Identifiable, Hashable { let id: String, src: Source, roll: Roll; var shot: Shot?; var s: Obj = FULL { didSet { version &+= 1 } }; var version = 0; var rot = 0; var snap: String?; var thumb: UIImage?; var done = false; var failed: String?; @ObservationIgnored var plan: (ver: Int, look: Look?, plan: Plan)?; @ObservationIgnored var dirty = false
+@Observable final class Photo: Identifiable, Hashable { let id: String, src: Source, roll: Roll; var shot: Shot?; var s: Obj = FULL { didSet { version &+= 1 } }; var version = 0; var rot = 0; var snap: String?
+  var framing = Framing()
+  var versions: [EditVersion] = []
+  var filmLab: FilmLab.Recipe?
+  var reference = false
+   var thumb: UIImage?; var done = false; var failed: String?; @ObservationIgnored var plan: (ver: Int, look: Look?, plan: Plan)?; @ObservationIgnored var dirty = false
   init(_ r: Roll, _ name: String) { roll = r; id = r.id + "/" + name; src = Source(file: Model.dir("d/raw/" + id), cache: Model.dir("d/c/" + id)) }
   var name: String { src.name }; var title: String { (name as NSString).deletingPathExtension }; var eid: Int? { shot?.id }
   static func == (a: Photo, b: Photo) -> Bool { a === b }; func hash(into h: inout Hasher) { h.combine(id) }
   var crop: CGRect { get { let b = box(s); return CGRect(x: b[0], y: b[1], width: b[2] - b[0], height: b[3] - b[1]) } }
   /// pixels of the finished picture, turned upright
   var pixels: (Int, Int) { guard let h = shot else { return (0, 0) }; let w = Int(crop.width * Double(h.w)), k = Int(crop.height * Double(h.h)); return rot & 1 == 1 ? (k, w) : (w, k) } }
-@Observable final class Roll: Identifiable, Hashable { let id: String; var name: String; var photos: [Photo] = []; @ObservationIgnored var saved: [String: (rot: Int, snap: String?)] = [:]; @ObservationIgnored var gone = false; var coming = 0; var opened = false
+@Observable final class Roll: Identifiable, Hashable { let id: String; var name: String; var photos: [Photo] = []; @ObservationIgnored var saved: [String: (rot: Int, snap: String?, framing: Framing, versions: [EditVersion], filmLab: FilmLab.Recipe?)] = [:]; @ObservationIgnored var gone = false; var coming = 0; var opened = false
   init(_ id: String, _ name: String) { self.id = id; self.name = name }; static func == (a: Roll, b: Roll) -> Bool { a === b }; func hash(into h: inout Hasher) { h.combine(id) }
   var done: Int { photos.filter(\.done).count }; var date: Date? { Int(id.prefix(8), radix: 36).map { Date(timeIntervalSince1970: Double($0) / 1000) } } }
 enum Route: Hashable { case roll(Roll), editor(Roll) }
+final class FilmLabSession {
+  let photos: [Photo]
+  let backups: [String: (settings: Obj, recipe: FilmLab.Recipe?, done: Bool)]
+  init(photos: [Photo]) {
+    self.photos = photos
+    var b: [String: (Obj, FilmLab.Recipe?, Bool)] = [:]
+    for p in photos { b[p.id] = (p.s, p.filmLab, p.done) }
+    self.backups = b
+  }
+}
 @Observable final class Model { static let shared = Model(); enum Phase: Equatable { case starting, ready, address, failed(String) }
-  var phase = Phase.starting; var rolls: [Roll] = []; var path: [Route] = []; var windows: [PlugWindow] = []; var toast: String?; var plugBusy = false; var progress = ""; var managing = false; var convertSet: [Photo] = []; var exporting: ExportJob?; var showSettings = false; var choosing: [Photo]?; var current: Photo? {
+  var phase = Phase.starting; var rolls: [Roll] = []; var path: [Route] = []; var windows: [PlugWindow] = []; var filmLabSession: FilmLabSession?; var toast: String?; var plugBusy = false; var progress = ""; var managing = false; var convertSet: [Photo] = []; var exporting: ExportJob?; var showSettings = false; var choosing: [Photo]?; var current: Photo? {
     didSet { if current == nil, oldValue != nil { GPU.shared?.trim() } }
-  }; var online = false
+  }; var online = false; var pluginReady = false
+  var engineMode: ConversionEngine = {
+    if Model.testing { return .plugin }
+    if let raw = UserDefaults.standard.string(forKey: "conversionEngine"), let mode = ConversionEngine(rawValue: raw) { return mode }
+    return .plugin
+  }() { didSet { UserDefaults.standard.set(engineMode.rawValue, forKey: "conversionEngine") } }
+  var editingFilm: Bool { !windows.isEmpty || filmLabSession != nil }
   var offlineMode = UserDefaults.standard.bool(forKey: "offlineMode") { didSet { UserDefaults.standard.set(offlineMode, forKey: "offlineMode"); nr_net_offline(offlineMode ? 1 : 0); if !offlineMode { nr_net_flush() } } }
   var dcpCount = 0; var looksTotal = 0; var looksCached = 0; var syncingOffline = false
   @ObservationIgnored private(set) var engine: Engine!; @ObservationIgnored private var byID: [Int: Photo] = [:]; @ObservationIgnored private var early: [Int: Obj] = [:]; @ObservationIgnored private var saving: [String: Task<Void, Never>] = [:]; @ObservationIgnored private var drawing = Workers("thumb", 2, .utility); @ObservationIgnored private var looksCache: [String: Look?] = [:]; @ObservationIgnored private var toastTask: Task<Void, Never>?; @ObservationIgnored private var starting = false
@@ -25,9 +46,29 @@ enum Route: Hashable { case roll(Roll), editor(Roll) }
   var server: String { String(cString: nr_net_server()) }; var window: PlugWindow? { windows.last }
   // MARK: starting
   func start() { guard !starting else { return }; starting = true; phase = .starting; if engine == nil { try? FileManager.default.createDirectory(atPath: Model.data, withIntermediateDirectories: true); _ = nr_net_start(Model.data, Model.info["MiniPC"] as? String ?? "", Model.testing ? 1 : 0); if !Model.testing && offlineMode { nr_net_offline(1) }; if !Model.testing { try? FileManager.default.removeItem(atPath: Model.dir("d/out")) }; engine = Engine(data: Model.data, cores: ProcessInfo.processInfo.activeProcessorCount) { [weak self] in self?.on($0) }; restore() }
-    let t = ms(); Task { @MainActor in defer { starting = false }; if server.isEmpty && nr_net_cached("/bundle") == 0 { phase = .address; return }; do { let f = { try Data(contentsOf: Bundle.main.url(forResource: $0, withExtension: "lua")!) }; try await engine.start(host: f("host"), sdk: f("lrsdk")); phase = .ready; let up = Int(ms() - t); measure("started", ["ms": J(up), "rolls": J(rolls.count), "photos": J(rolls.reduce(0) { $0 + $1.photos.count }), "cores": J(ProcessInfo.processInfo.activeProcessorCount), "version": .str(Model.version), "ios": .str(UIDevice.current.systemVersion), "gpu": .str(GPU.shared?.dev.name ?? "none"), "offline": .bool(offlineMode)])
-        for case .roll(let r) in path { open(r) }; if !Model.testing { for r in rolls where r.photos.contains(where: { $0.thumb == nil }) { open(r) }; stock() } } catch { phase = error.localizedDescription == "address" ? .address : .failed(error.localizedDescription) } } }
-  func setServer(_ a: String) -> Bool { let ok = nr_net_set(a.trimmingCharacters(in: .whitespaces)) != 0; if ok, phase != .ready { start() }; return ok }
+    let t = ms(); Task { @MainActor in defer { starting = false }; let f = { try Data(contentsOf: Bundle.main.url(forResource: $0, withExtension: "lua")!) }
+      let hasBundle = nr_net_cached("/bundle") != 0
+      if server.isEmpty && !hasBundle {
+        if !Model.testing && engineMode == .builtin {
+          do { try await engine.startStandalone(host: f("host"), sdk: f("lrsdk")); pluginReady = engine.pluginReady; phase = .ready
+            for case .roll(let r) in path { open(r) }; for r in rolls where r.photos.contains(where: { $0.thumb == nil }) { open(r) }
+          } catch { phase = .failed(error.localizedDescription) }
+        } else { phase = .address }
+        return
+      }
+      do { try await engine.start(host: f("host"), sdk: f("lrsdk")); pluginReady = engine.pluginReady; phase = .ready; let up = Int(ms() - t); measure("started", ["ms": J(up), "rolls": J(rolls.count), "photos": J(rolls.reduce(0) { $0 + $1.photos.count }), "cores": J(ProcessInfo.processInfo.activeProcessorCount), "version": .str(Model.version), "ios": .str(UIDevice.current.systemVersion), "gpu": .str(GPU.shared?.dev.name ?? "none"), "offline": .bool(offlineMode)])
+        for case .roll(let r) in path { open(r) }; if !Model.testing { for r in rolls where r.photos.contains(where: { $0.thumb == nil }) { open(r) }; stock() }
+      } catch {
+        if !Model.testing && engineMode == .builtin {
+          do { try await engine.startStandalone(host: f("host"), sdk: f("lrsdk")); pluginReady = engine.pluginReady; phase = .ready
+            for case .roll(let r) in path { open(r) }; for r in rolls where r.photos.contains(where: { $0.thumb == nil }) { open(r) }
+            return
+          } catch {}
+        }
+        phase = error.localizedDescription == "address" ? .address : .failed(error.localizedDescription)
+      } } }
+  func useBuiltInEngine() { engineMode = .builtin; if phase != .ready { start() } }
+  func setServer(_ a: String) -> Bool { let ok = nr_net_set(a.trimmingCharacters(in: .whitespaces)) != 0; if ok, phase != .ready || !pluginReady { start() }; return ok }
   func measure(_ what: String, _ d: Obj) { if Model.testing || offlineMode { return }; let b = Data(("APP " + what + " " + J.obj(d).text).utf8); engine.net.add { let r = Reply.post("/log", b); DispatchQueue.main.async { self.online = r.code == 200 } } }
   /// Cache the camera pack and film looks for offline editing.
   func stock() {
@@ -58,12 +99,14 @@ enum Route: Hashable { case roll(Roll), editor(Roll) }
       engine?.net.add { let n = self.engine.loadDCPPack(); DispatchQueue.main.async { self.dcpCount = n } }
     }
   }
-  private func restore() { let F = FileManager.default; for f in ((try? F.contentsOfDirectory(atPath: Model.dir("d/s"))) ?? []).sorted() where f.hasSuffix(".json") { guard let j = try? J(parse: Data(contentsOf: URL(fileURLWithPath: Model.dir("d/s/" + f)))), let id = j["id"].string else { continue }; let r = Roll(id, j["name"].string ?? "Roll"); for (k, v) in (j["photos"].object.map { o in o.keys.map { ($0, o[$0]!) } } ?? []) { r.saved[k] = (v["rot"].int ?? 0, v["snap"].string) }; rolls.append(r) }
+  private func restore() { let F = FileManager.default; for f in ((try? F.contentsOfDirectory(atPath: Model.dir("d/s"))) ?? []).sorted() where f.hasSuffix(".json") { guard let j = try? J(parse: Data(contentsOf: URL(fileURLWithPath: Model.dir("d/s/" + f)))), let id = j["id"].string else { continue }; let r = Roll(id, j["name"].string ?? "Roll"); for (k, v) in (j["photos"].object.map { o in o.keys.map { ($0, o[$0]!) } } ?? []) { let versions = v["versions"].string.flatMap { try? JSONDecoder().decode([EditVersion].self, from: Data($0.utf8)) } ?? []
+      let fl = v["filmLab"].string.flatMap { try? JSONDecoder().decode(FilmLab.Recipe.self, from: Data($0.utf8)) }
+      r.saved[k] = (v["rot"].int ?? 0, v["snap"].string, Framing(angle: v["angle"].number ?? 0, stretch: v["stretch"].number ?? 0), versions, fl) }; rolls.append(r) }
     for id in ((try? F.contentsOfDirectory(atPath: Model.dir("d/raw"))) ?? []).sorted() where !rolls.contains(where: { $0.id == id }) && !id.hasPrefix(".") { rolls.append(Roll(id, nextName())) }
     for r in rolls { scan(r) }; for r in rolls where r.photos.isEmpty { delete(r) }; rolls.sort { $0.id > $1.id } }
   private func nextName() -> String { var n = 1; while rolls.contains(where: { $0.name == "Roll \(n)" }) { n += 1 }; return "Roll \(n)" }
   /// photos that are in storage but not in the roll yet
-  @discardableResult func scan(_ r: Roll) -> [Photo] { let have = Set(r.photos.map(\.name)), new = ((try? FileManager.default.contentsOfDirectory(atPath: Model.dir("d/raw/" + r.id))) ?? []).filter { !$0.hasPrefix(".") && !have.contains($0) }.map { n -> Photo in let p = Photo(r, n); if let s = r.saved[n] { p.rot = s.rot; p.snap = s.snap }; p.thumb = UIImage(contentsOfFile: p.src.cache + ".jpg"); p.done = p.snap.map(Model.converted) ?? false; return p }; r.photos = (r.photos + new).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }; return new }
+  @discardableResult func scan(_ r: Roll) -> [Photo] { let have = Set(r.photos.map(\.name)), new = ((try? FileManager.default.contentsOfDirectory(atPath: Model.dir("d/raw/" + r.id))) ?? []).filter { !$0.hasPrefix(".") && !have.contains($0) }.map { n -> Photo in let p = Photo(r, n); if let s = r.saved[n] { p.rot = s.rot; p.snap = s.snap; p.framing = s.framing; p.versions = s.versions; p.filmLab = s.filmLab }; p.thumb = UIImage(contentsOfFile: p.src.cache + ".jpg"); p.done = p.snap.map(Model.converted) ?? false; return p }; r.photos = (r.photos + new).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }; return new }
   /// a saved edit that has a converted curve: the red curve no longer starts at 0
   static func converted(_ snap: String) -> Bool { guard let a = snap.range(of: "ToneCurvePV2012Red\"]={") else { return false }; return converted(snap[a.upperBound...].prefix { $0 != "}" }.split(separator: ",").compactMap { Double($0.split(separator: "=").last ?? "") }) }
   static func converted(_ c: [Double]) -> Bool { c.count > 4 || (c.first ?? 0) > 0 }
@@ -81,23 +124,135 @@ enum Route: Hashable { case roll(Roll), editor(Roll) }
   func photo(_ eid: Int) -> Photo? { byID[eid] }
   /// O(1) version-checked Plan lookup: zero JSON serialization on the 120 Hz draw path!
   func plan(_ p: Photo) -> Plan? {
-    if let c = p.plan, c.ver == p.version { return c.plan }
+    if !p.reference, let c = p.plan, c.ver == p.version { return c.plan }
     guard let h = p.shot else { return nil }; let u = lookId(p.s); if !u.isEmpty, looksCache[u] == nil { let s = p.s; looksCache[u] = .some(nil); Task { @MainActor in let l = await engine.look(for: s); looksCache[u] = .some(l); for q in byID.values where lookId(q.s) == u { q.plan = nil; q.version &+= 1; redraw(q) }; NotificationCenter.default.post(name: .redraw, object: nil) } }
     let l = looksCache[u] ?? nil, q = Plan(h.profile, h.neutral, p.s, l); p.plan = (p.version, l, q); return q }
   /// small pictures for the grids: debounced while live editing so CPU never fights 120 Hz Metal preview
-  func redraw(_ p: Photo) { guard !p.dirty, p.shot?.thumb != nil else { return }; p.dirty = true; DispatchQueue.main.asyncAfter(deadline: .now() + (windows.isEmpty ? 0.02 : 0.35)) { [self] in p.dirty = false; guard let pic = p.shot?.thumb, let q = plan(p) else { return }; let b = box(p.s), rot = p.rot, live = !windows.isEmpty, file = p.src.cache + ".jpg"; drawing.add { let im = UIImage(pixels: render(pic, q, b, size: nil, space: .sRGB, stride: 4), rot: rot); if !live, let j = im?.jpegData(compressionQuality: 0.85) { try? j.write(to: URL(fileURLWithPath: file)) }; DispatchQueue.main.async { p.thumb = im } } } }
+  func redraw(_ p: Photo) { guard !p.dirty, p.shot?.thumb != nil else { return }; p.dirty = true; DispatchQueue.main.asyncAfter(deadline: .now() + (!editingFilm ? 0.02 : 0.35)) { [self] in p.dirty = false; guard let pic = p.shot?.thumb, let q = plan(p) else { return }; let b = box(p.s), rot = p.rot, framing = p.framing, live = editingFilm, file = p.src.cache + ".jpg"; drawing.add { let im = UIImage(pixels: render(pic, q, b, size: nil, space: .sRGB, stride: 4), rot: rot)?.framed(framing); if !live, let j = im?.jpegData(compressionQuality: 0.85) { try? j.write(to: URL(fileURLWithPath: file)) }; DispatchQueue.main.async { p.thumb = im } } } }
   // MARK: edits
   func prepare(_ l: [Photo], _ s: Obj) { let ids = l.compactMap(\.eid); for p in l { p.s.merge(s); redraw(p) }; engine.prepare(ids, s); l.forEach(keep) }
   func rotate(_ l: [Photo]) { for p in l { p.rot = (p.rot + 1) & 3; if let i = p.eid { engine.rotate(i, p.rot) }; redraw(p); keep(p) } }
   func pickBorder(_ p: Photo, _ x: Double, _ y: Double, all: Bool) { guard let i = p.eid else { return }; Task { @MainActor in do { let s = try await engine.pickWhite(i, x, y), l = all ? p.roll.photos.filter { $0.shot != nil } : [p]; prepare(l, s); UIImpactFeedbackGenerator(style: .medium).impactOccurred(); say("White balance \(Int(num(s, "Temperature"))) K, tint \(Int(num(s, "Tint")))" + (l.count > 1 ? " for \(l.count) photos" : "")) } catch { say(error.localizedDescription) } } }
-  func convert(_ l: [Photo], active: Photo) { let ids = l.compactMap(\.eid); guard !ids.isEmpty, let a = active.eid, !plugBusy, windows.isEmpty else { return }; convertSet = l; plugBusy = true; progress = "Opening Negative Lab Pro…"; Keeper.shared.work("plug", true); Task { @MainActor in await engine.select(ids, active: a); engine.menu("NegativeV3.lua") } }
+  func convert(_ l: [Photo], active: Photo) {
+    let ids = l.compactMap(\.eid)
+    guard !ids.isEmpty, let a = active.eid, !plugBusy, !editingFilm else { return }
+    if engineMode == .builtin || !pluginReady {
+      startFilmLab(l, active: active)
+      return
+    }
+    convertSet = l; plugBusy = true; progress = "Opening Negative Lab Pro…"; Keeper.shared.work("plug", true)
+    Task { @MainActor in await engine.select(ids, active: a); engine.menu("NegativeV3.lua") }
+  }
+  func startFilmLab(_ l: [Photo], active: Photo) {
+    let ready = l.filter { $0.eid != nil }
+    guard !ready.isEmpty else { return }
+    convertSet = ready
+    let session = FilmLabSession(photos: ready)
+    filmLabSession = session
+    plugBusy = true
+    progress = ready.count > 1 ? "Analyzing \(ready.count) negatives…" : "Analyzing negative…"
+    Task { @MainActor in
+      defer { plugBusy = false; progress = "" }
+      for p in ready {
+        guard filmLabSession === session, let id = p.eid else { return }
+        var recipe = p.filmLab ?? FilmLab.Recipe()
+        if recipe.analysis == nil {
+          do {
+            recipe.analysis = try await engine.analyzeNegative(id, borderBuffer: recipe.borderBuffer)
+          } catch {
+            say("\(p.name): \(error.localizedDescription)")
+            continue
+          }
+        }
+        updateFilmLab(p, recipe: recipe)
+      }
+      if current == nil || !ready.contains(current!) { current = active }
+    }
+  }
+  func updateFilmLab(_ p: Photo, recipe: FilmLab.Recipe) {
+    p.filmLab = recipe
+    let dev = FilmLab.developSettings(for: recipe)
+    guard !dev.keys.isEmpty else { return }
+    var merged = p.s
+    merged.merge(dev)
+    p.s = merged
+    p.done = Model.converted(flat(merged["ToneCurvePV2012Red"] ?? .null))
+    redraw(p)
+    if current === p { NotificationCenter.default.post(name: .redraw, object: p) }
+  }
+  func reanalyzeFilmLab(_ p: Photo) async {
+    guard let id = p.eid else { return }
+    var recipe = p.filmLab ?? FilmLab.Recipe()
+    do {
+      recipe.analysis = try await engine.analyzeNegative(id, borderBuffer: recipe.borderBuffer)
+      updateFilmLab(p, recipe: recipe)
+    } catch {
+      say(error.localizedDescription)
+    }
+  }
+  func syncFilmLabLook(from source: Photo) {
+    guard let session = filmLabSession, let srcRecipe = source.filmLab else { return }
+    for p in session.photos where p !== source {
+      var r = p.filmLab ?? FilmLab.Recipe()
+      r.applyLook(from: srcRecipe)
+      updateFilmLab(p, recipe: r)
+    }
+    say("Synced Film Lab look to \(session.photos.count) photos")
+  }
+  func commitFilmLab() {
+    guard let session = filmLabSession else { return }
+    filmLabSession = nil
+    for p in session.photos {
+      if let id = p.eid { engine.prepare([id], p.s) }
+      redraw(p)
+      keep(p)
+    }
+  }
+  func cancelFilmLab() {
+    guard let session = filmLabSession else { return }
+    filmLabSession = nil
+    for p in session.photos {
+      if let b = session.backups[p.id] {
+        p.s = b.settings
+        p.filmLab = b.recipe
+        p.done = b.done
+        redraw(p)
+      }
+    }
+    if let cur = current { NotificationCenter.default.post(name: .redraw, object: cur) }
+  }
   func activate(_ p: Photo) { if let i = p.eid { engine.call("LR.catalog.active=LR.catalog.photos[\(i)]") } }
   // MARK: saving: names and edits of a roll in one file
   @ObservationIgnored private var changed = Set<Photo>()
-  func keep(_ p: Photo) { guard !p.roll.gone else { return }; changed.insert(p); let r = p.roll; guard saving[r.id] == nil else { return }; saving[r.id] = Task { @MainActor in repeat { try? await Task.sleep(nanoseconds: 700_000_000) } while !windows.isEmpty /* what the plug-in shows before Apply or Cancel is not kept */; saving[r.id] = nil; await save(r) } }
-  func save(_ r: Roll) async { guard !r.gone else { return }; let l = changed.filter { $0.roll == r && $0.eid != nil }; changed.subtract(l); let s = await engine.snap(l.compactMap(\.eid)); for p in l { if let t = s[p.eid!] { p.snap = t; r.saved[p.name] = (p.rot, t) } }; write(r) }
-  func flush() async { guard windows.isEmpty else { return }; for r in Set(changed.map(\.roll)) { await save(r) } }
-  private func write(_ r: Roll) { guard !r.gone else { return }; var o = Obj(); for k in r.saved.keys.sorted() { let v = r.saved[k]!; o[k] = .obj(["rot": J(v.rot), "snap": v.snap.map { .str($0) } ?? .null]) }; do { try Data(J.obj(["id": .str(r.id), "name": .str(r.name), "photos": .obj(o)]).text.utf8).write(to: URL(fileURLWithPath: Model.dir("d/s/\(r.id).json")), options: .atomic) } catch { say("Your edits could not be saved: " + error.localizedDescription) } }
+  func keep(_ p: Photo) { guard !p.roll.gone else { return }; changed.insert(p); let r = p.roll; guard saving[r.id] == nil else { return }; saving[r.id] = Task { @MainActor in repeat { try? await Task.sleep(nanoseconds: 700_000_000) } while editingFilm /* what the editor shows before Apply or Cancel is not kept */; saving[r.id] = nil; await save(r) } }
+  func save(_ r: Roll) async { guard !r.gone else { return }; let l = changed.filter { $0.roll == r && $0.eid != nil }; changed.subtract(l); let s = await engine.snap(l.compactMap(\.eid)); for p in l { if let t = s[p.eid!] { p.snap = t; r.saved[p.name] = (p.rot, t, p.framing, p.versions, p.filmLab) } }; write(r) }
+  func flush() async { guard !editingFilm else { return }; for r in Set(changed.map(\.roll)) { await save(r) } }
+  private func write(_ r: Roll) { guard !r.gone else { return }; var o = Obj(); for k in r.saved.keys.sorted() { let v = r.saved[k]!; var entry: Obj = ["rot": J(v.rot), "snap": v.snap.map { .str($0) } ?? .null,
+        "angle": .num(v.framing.angle), "stretch": .num(v.framing.stretch)]
+      if !v.versions.isEmpty, let data = try? JSONEncoder().encode(v.versions) {
+        entry["versions"] = .str(String(decoding: data, as: UTF8.self))
+      }
+      if let fl = v.filmLab, let data = try? JSONEncoder().encode(fl) {
+        entry["filmLab"] = .str(String(decoding: data, as: UTF8.self))
+      }
+      o[k] = .obj(entry) }; do { try Data(J.obj(["id": .str(r.id), "name": .str(r.name), "photos": .obj(o)]).text.utf8).write(to: URL(fileURLWithPath: Model.dir("d/s/\(r.id).json")), options: .atomic) } catch { say("Your edits could not be saved: " + error.localizedDescription) } }
+  @MainActor func saveVersion(_ p: Photo, name: String) async throws {
+    guard !editingFilm, let id = p.eid, let snap = await engine.snap([id])[id],
+          !editingFilm, !p.roll.gone else { throw Fail("Finish editing before saving a version.") }
+    p.versions.append(EditVersion(name: name, snap: snap, settings: J.obj(p.s).text, rotation: p.rot, framing: p.framing, filmLab: p.filmLab))
+    keep(p)
+    await save(p.roll)
+  }
+  @MainActor func restoreVersion(_ v: EditVersion, to p: Photo) async throws {
+    guard !editingFilm, let id = p.eid, p.versions.contains(where: { $0.id == v.id }) else { throw Fail("Version unavailable") }
+    try await engine.restoreEdit(id, v.snap, rotation: v.rotation)
+    p.rot = v.rotation
+    p.framing = v.framing
+    p.filmLab = v.filmLab
+    redraw(p)
+    keep(p)
+    await save(p.roll)
+  }
   func rename(_ r: Roll, _ n: String) { let t = n.trimmingCharacters(in: .whitespacesAndNewlines); if !t.isEmpty { r.name = String(t.prefix(60)); write(r) } }
   func delete(_ r: Roll) { r.gone = true; if path.contains(.roll(r)) { path = [] }; if current?.roll == r { current = nil }; for p in r.photos { if let i = p.eid { engine.remove(i); byID[i] = nil }; GPU.shared?.drop(p.id) }; rolls.removeAll { $0 == r }; for d in ["s/\(r.id).json", "raw/\(r.id)", "c/\(r.id)", "out/\(r.id)"] { try? FileManager.default.removeItem(atPath: Model.dir("d/" + d)) } }
   func remove(_ p: Photo) { let r = p.roll; if r.photos.count <= 1 { return delete(r) }; if current == p { let k = r.photos.firstIndex(of: p) ?? 0; current = r.photos[k + 1 < r.photos.count ? k + 1 : k - 1] }; if let i = p.eid { engine.remove(i); byID[i] = nil }; r.photos.removeAll { $0 == p }; r.saved[p.name] = nil; GPU.shared?.drop(p.id); try? FileManager.default.removeItem(atPath: p.src.file); for e in ["json", "s", "t", "jpg"] { try? FileManager.default.removeItem(atPath: p.src.cache + "." + e) }; write(r) }

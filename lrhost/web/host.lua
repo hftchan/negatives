@@ -66,6 +66,10 @@ local function build(d,obj,out,inaccessory)
   if type(d)~='table' or not rawget(d,'__kind') or d.__kind=='ignored' then return end
   obj=rawget(d,'bind_to_object') or obj; local id=#nodes+1; local n={node=d,obj=obj,kind=d.__kind,kids={}}; nodes[id]=n
   local o={id=id,kind=d.__kind,kids={}}; if d.mouse_down or d.action then o.tap=true end; if type(d.font)=='string' then o.font=d.font elseif type(d.font)=='table' then o.font=d.font.name end; if d.integral then o.integral=true end; if d.immediate then o.immediate=true end; if type(d.width_in_chars)=='number' then o.chars=d.width_in_chars elseif type(d.width)=='number' then o.chars=d.width/8 end; if d.fill_horizontal then o.fill=true end
+  if d.__kind=='slider' and bound(d.value) then
+    local a=d.value.args; local key=a.key or a[1]
+    if type(key)=='string' then o.sliderKey=key end
+  end
   for i=1,table.maxn(d) do local c=build(d[i],obj,out); if c then o.kids[#o.kids+1]=c; n.kids[#n.kids+1]=c.id end end
   return o
 end
@@ -141,7 +145,7 @@ function H.manager() task(function() js('busy','1'); local ok,e=H.pcall(function
   js('busy','0'); import'LrDialogs'.presentModalDialog{title='Plug-in',contents=f:column(col),actionVerb='Done',cancelVerb='< exclude >'}; if P.endDialog then P.endDialog(t) end end) end); js('busy','0'); if not ok then js('error',tostring(e)) end end) end
 -- a photo's edits and what the plug-in remembers about it, as text; put back the next time the app starts
 function H.snap(id) local p=H.catalog.photos[id]; return H.ser{settings=plain(p.settings),plugin=plain(p.plugin),fmt=p.fmt.croppedDimensions,w=p.raw.croppedWidth,h=p.raw.croppedHeight} end
-function H.unsnap(id,s) local p,f=H.catalog.photos[id],loadstring('return '..s); local t=f and f(); if type(t)~='table' or type(t.settings)~='table' then return end; p.settings=t.settings; for k,v in pairs(t.plugin or {}) do p.plugin[k]=v end
+function H.unsnap(id,s) local p,f=H.catalog.photos[id],loadstring('return '..s); local t=f and f(); if type(t)~='table' or type(t.settings)~='table' then return end; p.settings=t.settings; p.plugin=t.plugin or {}
   if t.w then p.fmt.croppedDimensions=t.fmt; p.raw.croppedDimensions={width=t.w,height=t.h}; p.raw.croppedWidth,p.raw.croppedHeight=t.w,t.h end; p.rev=(rawget(p,'rev') or 0)+1 end
 function H.remove(id) local p=H.catalog.photos[id]; p.gone=true; if H.catalog.active==p then H.catalog.active=nil end end
 function H.report() return table.concat(H.log,'\n') end
