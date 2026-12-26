@@ -4,7 +4,7 @@
 
 Created in [T3 Code](https://t3.codes).
 
-Negative Lab Pro and Lightroom on an iPhone 15 Pro, without Windows.
+Negative Lab Pro and Lightroom on an iPhone 15 Pro and an iPad Pro, without Windows.
 
 **Download:** [Negatives.ipa](https://github.com/hftchan/negatives/releases/latest/download/Negatives.ipa) · [NegativesTest.ipa](https://github.com/hftchan/negatives/releases/latest/download/NegativesTest.ipa) (tests itself and keeps a log)
 
@@ -44,7 +44,7 @@ The service is gone after a reboot: run the last line again. The app needs it th
 
 ### The app
 
-Install [Negatives.ipa](https://github.com/hftchan/negatives/releases/latest/download/Negatives.ipa) in LiveContainer or with SideStore. It needs iOS 17. On the first start it asks for the address of your computer (its Tailscale address, such as `http://100.1.2.3:8790`), fetches your plug-in once, and from then on works without it. If picking photos does nothing, turn on Fix File Picker in LiveContainer's settings for the app.
+Install [Negatives.ipa](https://github.com/hftchan/negatives/releases/latest/download/Negatives.ipa) with [iLoader](https://iloader.app) (plug the device into a computer and choose Import IPA), with SideStore, or in LiveContainer. LiveContainer needs a signing certificate; without one every app in it closes at once. The app needs iOS or iPadOS 17. On the first start it asks for the address of your computer (its Tailscale address, such as `http://100.1.2.3:8790`, or an https address, see Sync), fetches your plug-in once, and from then on works without it. If picking photos does nothing, turn on Fix File Picker in LiveContainer's settings for the app.
 
 Building it needs a Mac with Xcode; GitHub's do (`.github/workflows/native.yml`):
 
@@ -53,13 +53,21 @@ native/deps.sh iphoneos libs                 # the C libraries, about 10 minutes
 native/build.sh iphoneos libs ask '' out     # out/Negatives.ipa
 ```
 
+### Sync
+
+Every device with the same address has the same rolls, edits, versions, presets and export settings. It happens by itself when the app opens and after each edit; the newest edit of a photo wins. Your originals are copied to your computer once.
+
+A roll from another device shows its small pictures at once. Its originals are fetched when you open it; rolls above 1.6 GB ask first, and a tap on one photo fetches just that one. *Remove Downloads Only* frees the space again. Deleting a roll deletes it on all devices, and `serve.mjs` keeps the originals in `sync/trash`.
+
+To sync without Tailscale on the phone, set `"publicPort": 8791` in `config.json` and publish that port with Tailscale Funnel (`tailscale funnel --bg --https=10000 http://127.0.0.1:8791`). The address is then `https://<machine>.<tailnet>.ts.net:10000/<token>`, with the token the server wrote next to its settings. Whoever has the address has your photos: keep it private.
+
 An earlier version, a web page inside a small app, can be built on Linux: `ios/build.sh http://100.1.2.3:8790`.
 
 ### The self-test app
 
-NegativesTest.ipa installs next to the real app and starts by itself. It runs 32 checks covering loading, preview against reference, zoom speed, the plug-in's window, every export format, saving to Photos, a roll of 36, and working in the background. It compares the converted preview on the GPU and CPU before cancelling the trial edit. This checks internal consistency. Exact Lightroom colour matching requires an independent reference. It adds six test pictures to Photos. When it asks, go to the Home Screen for half a minute. If iOS stops it, open it again and it goes on.
+NegativesTest.ipa installs next to the real app and starts by itself. It runs 35 checks covering loading, syncing with the mini PC as two devices would, preview against reference, zoom speed, the plug-in's window, every export format, saving to Photos, a roll of 36, and working in the background. It compares the converted preview on the GPU and CPU before cancelling the trial edit. This checks internal consistency. Exact Lightroom colour matching requires an independent reference. It adds six test pictures to Photos. When it asks, go to the Home Screen for half a minute. If iOS stops it, open it again and it goes on.
 
-Its report arrives in `~/.local/share/lrhost/reports/`. `native/sim.sh` runs the same steps in the iPhone simulator, with a stand-in for the plug-in (`native/test/standin.lua`), and takes a picture of every screen.
+Its report arrives in `~/.local/share/lrhost/reports/`. `native/sim.sh` runs the same steps in the iPhone and iPad simulators, over a Tailscale-style address or https, with a stand-in for the plug-in (`native/test/standin.lua`), and takes a picture of every screen.
 
 ### Safari
 

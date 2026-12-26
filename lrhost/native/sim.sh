@@ -15,7 +15,8 @@ RT=$(xcrun simctl list runtimes -j | python3 -c "import json,sys;print([r['ident
 U=$(xcrun simctl create negtest "$DEV" "$RT")||exit 1;trap 'kill $PC $(jobs -p) 2>/dev/null;xcrun simctl shutdown $U;xcrun simctl delete $U' EXIT
 xcrun simctl boot "$U";(xcrun simctl bootstatus "$U" >/dev/null) & B=$!;for i in $(seq 300);do kill -0 $B 2>/dev/null||break;sleep 1;done;kill $B 2>/dev/null;say "simulator started"
 [ $WAY != public ]||xcrun simctl keychain "$U" add-root-cert "$W/tls/ca.pem"||exit 1
-curl -sf --max-time 10 $([ $WAY != public ]||echo --cacert "$W/tls/ca.pem") "$ADDR/sync/ping"||{ say "the stand-in mini PC does not answer at $WAY";exit 1;}
+CA=();[ $WAY != public ]||CA=(--cacert "$W/tls/ca.pem");for i in $(seq 12);do curl -sS -f --noproxy '*' --max-time 20 ${CA[@]+"${CA[@]}"} "$ADDR/sync/ping" && break;kill -0 $PC || cat "$OUT/mini-pc.log";sleep 5;done;echo
+curl -s -f --noproxy '*' --max-time 20 ${CA[@]+"${CA[@]}"} -o /dev/null "$ADDR/sync/ping"||{ say "the stand-in mini PC does not answer at $WAY";exit 1;}
 xcrun simctl install "$U" "$A"||{ say "did not install";exit 1;};xcrun simctl privacy "$U" grant photos-add $ID;xcrun simctl status_bar "$U" override --time 9:41 --batteryState charged --batteryLevel 100 --wifiBars 3 --cellularBars 4 2>/dev/null
 go(){ local o=();[ -z "${SAN:-}" ]||[ "$1" != $ID ]||o=(--stderr="$OUT/sanitizer-$SECONDS.log");SIMCTL_CHILD_TSAN_OPTIONS=halt_on_error=0:report_signal_unsafe=0 SIMCTL_CHILD_ASAN_OPTIONS=detect_leaks=0 xcrun simctl launch ${o[@]+"${o[@]}"} "$U" "$1"; };go $ID||{ say "did not launch";exit 1;};D=$(xcrun simctl get_app_container "$U" $ID data)/Library/Negatives/d/out/test
 stops=0;last=;bg=0;T0=$SECONDS;while [ $((SECONDS-T0)) -lt ${MAX:-1100} ];do
