@@ -50,7 +50,7 @@ struct SettingsView: View { @Environment(Model.self) private var m; @Environment
             .disabled(m.server.isEmpty || m.offlineMode || m.syncingRolls || !m.downloadingRolls.isEmpty)
             .confirmationDialog("Download all missing RAW files?", isPresented: $confirmAll, titleVisibility: .visible) {
               Button("Download Originals") { m.syncNow(verbose: true, originals: true) }
-            } message: { Text("Large libraries can use many gigabytes. Keep the app open on Wi-Fi. You can pause and resume without downloading completed files again.") }
+            } message: { Text("Large libraries can use many gigabytes. Downloads continue in the background on Wi-Fi, and you can pause and resume without downloading completed files again.") }
         }
       } header: { Text("Mini PC Sync Server") } footer: {
         Text(Model.testing ? "The benchmark uses a separate sample roll." : "Syncing happens by itself: rolls, edits, versions, presets and export settings are the same on every device with this address. Originals are fetched when you open a roll; very large rolls ask first.")

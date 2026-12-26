@@ -3,7 +3,7 @@ name: Native app
 on:
   push:
     branches: [native, main]
-    paths: ['lrhost/native/**', 'lrhost/web/*.lua', 'lrhost/ios/plist.py', 'lrhost/test/stand-in.mjs', 'lrhost/test/sync.mjs', 'lrhost/test/tls.*', 'lrhost/serve.mjs', '.github/workflows/native.yml']
+    paths: ['lrhost/native/**', 'lrhost/web/*.lua', 'lrhost/ios/plist.py', 'lrhost/test/stand-in.mjs', 'lrhost/test/sync.mjs', 'lrhost/test/tls.*', 'lrhost/serve.mjs', 'lrhost/preview.mjs', '.github/workflows/native.yml']
   workflow_dispatch:
     inputs:
       san:

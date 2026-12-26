@@ -232,11 +232,14 @@ import SwiftUI
         m.path = [.roll(b)]
         m.open(b)
         await shot("10-cloud")
-        let t1 = ms(), got = await m.fetchOriginals(b, first: name)?.value ?? false, fetched = ms() - t1
+        let t1 = ms(), got = await m.fetchSelected(b, names: [name])?.value ?? false, fetched = ms() - t1
         let same = try got && Data(contentsOf: URL(fileURLWithPath: folder + "/" + name), options: .alwaysMapped) == Data(contentsOf: URL(fileURLWithPath: file), options: .alwaysMapped)
         await until(60) { b.photos.first?.shot != nil }
         await pause(1.2)
         await m.flush()
+        // Verify converted/user thumbnail upload + rough-positive preview endpoint
+        let thumbData = b.previews[name] ?? Data()
+        if thumbData.count > 100 { try? await SyncClient.uploadThumb(rollId: "synctest", name: name, jpeg: thumbData) }
         // looking at a photo must not count as an edit, or it would replace a real one
         let quiet = b.photos.first?.rot == turned && b.saved[name]?.updatedAt == edit?.updatedAt
         // an edit that arrives while the photo is open

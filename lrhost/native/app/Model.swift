@@ -7,7 +7,7 @@ import UniformTypeIdentifiers
   var versions: [EditVersion] = []
   var filmLab: FilmLab.Recipe?
   var reference = false
-   var thumb: UIImage?; var done = false; var failed: String?; @ObservationIgnored var plan: (ver: Int, look: Look?, plan: Plan)?; @ObservationIgnored var dirty = false
+   var thumb: UIImage?; var done = false; var failed: String?; @ObservationIgnored var plan: (ver: Int, look: Look?, plan: Plan)?; @ObservationIgnored var dirty = false; @ObservationIgnored var thumbUploadedVersion = -1
   init(_ r: Roll, _ name: String) { roll = r; id = r.id + "/" + name; src = Source(file: Model.dir("d/raw/" + id), cache: Model.dir("d/c/" + id)) }
   var name: String { src.name }; var title: String { (name as NSString).deletingPathExtension }; var eid: Int? { shot?.id }
   static func == (a: Photo, b: Photo) -> Bool { a === b }; func hash(into h: inout Hasher) { h.combine(id) }
@@ -20,6 +20,9 @@ import UniformTypeIdentifiers
   var cloud = Set<String>()
   var previews: [String: Data] = [:]
   var waiting = Set<String>()
+  var downloadBatchTotal = 0
+  var downloadBatchDone = 0
+  @ObservationIgnored var needsScan = false
   @ObservationIgnored var sizes: [String: Int64] = [:]
   @ObservationIgnored var removed: [String: Int64] = [:]
   @ObservationIgnored var queue: [String] = []
@@ -56,6 +59,7 @@ final class FilmLabSession {
   var offlineMode = UserDefaults.standard.bool(forKey: "offlineMode") { didSet { UserDefaults.standard.set(offlineMode, forKey: "offlineMode"); nr_net_offline(offlineMode ? 1 : 0); if !offlineMode { nr_net_flush(); syncNow() } } }
   var dcpCount = 0; var looksTotal = 0; var looksCached = 0; var syncingOffline = false; var syncingRolls = false; var lastSync: Date?
   var downloadingRolls = Set<String>()
+  var isBackground = false
   var fetchingAll = false
   var stopDownloads = false
   var downloadStatus = ""
@@ -80,11 +84,11 @@ final class FilmLabSession {
         return
       }
       do { try await engine.start(host: f("host"), sdk: f("lrsdk")); pluginReady = engine.pluginReady; phase = .ready; let up = Int(ms() - t); measure("started", ["ms": J(up), "rolls": J(rolls.count), "photos": J(rolls.reduce(0) { $0 + $1.photos.count }), "cores": J(ProcessInfo.processInfo.activeProcessorCount), "version": .str(Model.version), "ios": .str(UIDevice.current.systemVersion), "gpu": .str(GPU.shared?.dev.name ?? "none"), "offline": .bool(offlineMode)])
-        for case .roll(let r) in path { open(r) }; if !Model.testing { for r in rolls where r.photos.contains(where: { $0.thumb == nil }) { loadLocalPhotos(r) }; stock(); syncNow() }
+        for case .roll(let r) in path { open(r) }; if !Model.testing { for r in rolls where r.photos.contains(where: { $0.thumb == nil }) { loadLocalPhotos(r) }; stock(); syncNow(); resumePersistedDownloads() }
       } catch {
         if !Model.testing && engineMode == .builtin {
           do { try await engine.startStandalone(host: f("host"), sdk: f("lrsdk")); pluginReady = engine.pluginReady; phase = .ready
-            for case .roll(let r) in path { open(r) }; for r in rolls where r.photos.contains(where: { $0.thumb == nil }) { loadLocalPhotos(r) }; syncNow()
+            for case .roll(let r) in path { open(r) }; for r in rolls where r.photos.contains(where: { $0.thumb == nil }) { loadLocalPhotos(r) }; syncNow(); resumePersistedDownloads()
             return
           } catch {}
         }
@@ -166,7 +170,7 @@ final class FilmLabSession {
     guard let h = p.shot else { return nil }; let u = lookId(p.s); if !u.isEmpty, looksCache[u] == nil { let s = p.s; looksCache[u] = .some(nil); Task { @MainActor in let l = await engine.look(for: s); looksCache[u] = .some(l); for q in byID.values where lookId(q.s) == u { q.plan = nil; q.version &+= 1; redraw(q) }; NotificationCenter.default.post(name: .redraw, object: nil) } }
     let l = looksCache[u] ?? nil, q = Plan(h.profile, h.neutral, p.s, l); p.plan = (p.version, l, q); return q }
   /// small pictures for the grids: debounced while live editing so CPU never fights 120 Hz Metal preview
-  func redraw(_ p: Photo) { guard !p.dirty, p.shot?.thumb != nil else { return }; p.dirty = true; DispatchQueue.main.asyncAfter(deadline: .now() + (!editingFilm ? 0.02 : 0.35)) { [self] in p.dirty = false; guard let pic = p.shot?.thumb, let q = plan(p) else { return }; let b = box(p.s), rot = p.rot, framing = p.framing, live = editingFilm, file = p.src.cache + ".jpg"; drawing.add { let im = UIImage(pixels: render(pic, q, b, size: nil, space: .sRGB, stride: 4), rot: rot)?.framed(framing); if !live, let j = im?.jpegData(compressionQuality: 0.85) { try? j.write(to: URL(fileURLWithPath: file)) }; DispatchQueue.main.async { p.thumb = im } } } }
+  func redraw(_ p: Photo) { guard !isBackground, !p.dirty, p.shot?.thumb != nil else { return }; p.dirty = true; DispatchQueue.main.asyncAfter(deadline: .now() + (!editingFilm ? 0.02 : 0.35)) { [self] in p.dirty = false; guard !isBackground, let pic = p.shot?.thumb, let q = plan(p) else { return }; let b = box(p.s), rot = p.rot, framing = p.framing, live = editingFilm, file = p.src.cache + ".jpg", ver = p.version, shouldUpload = !live && p.done && canSync && syncable(p.roll.id) && p.thumbUploadedVersion != ver, rollId = p.roll.id, name = p.name; drawing.add { let im = UIImage(pixels: render(pic, q, b, size: nil, space: .sRGB, stride: 4), rot: rot)?.framed(framing); let jpeg = !live ? im?.jpegData(compressionQuality: 0.82) : nil; if let jpeg { try? jpeg.write(to: URL(fileURLWithPath: file)) }; DispatchQueue.main.async { p.thumb = im; if shouldUpload, let jpeg, !p.roll.gone { p.thumbUploadedVersion = ver; p.roll.previews[name] = jpeg; Task { try? await SyncClient.uploadThumb(rollId: rollId, name: name, jpeg: jpeg) } } } } } }
   // MARK: edits
   func prepare(_ l: [Photo], _ s: Obj) { let ids = l.compactMap(\.eid); for p in l { p.s.merge(s); redraw(p) }; engine.prepare(ids, s); l.forEach(keep) }
   func rotate(_ l: [Photo]) { for p in l { p.rot = (p.rot + 1) & 3; if let i = p.eid { engine.rotate(i, p.rot) }; redraw(p); keep(p) } }
@@ -319,7 +323,7 @@ final class FilmLabSession {
     await save(p.roll)
   }
   func rename(_ r: Roll, _ n: String) { let t = n.trimmingCharacters(in: .whitespacesAndNewlines); if !t.isEmpty { r.name = String(t.prefix(60)); r.nameUpdatedAt = max(r.nameUpdatedAt + 1, Int64(Date().timeIntervalSince1970 * 1000)); r.updatedAt = max(r.updatedAt, r.nameUpdatedAt); writeLocalMetadata(r); pushRollToServer(r) } }
-  func delete(_ r: Roll) { r.gone = true; if path.contains(.roll(r)) { path = [] }; if current?.roll == r { current = nil }; for p in r.photos { if let i = p.eid { engine.remove(i); byID[i] = nil }; GPU.shared?.drop(p.id) }; rolls.removeAll { $0 == r }; for d in ["s/\(r.id).json", "raw/\(r.id)", "c/\(r.id)", "out/\(r.id)", "p/\(r.id).json"] { try? FileManager.default.removeItem(atPath: Model.dir("d/" + d)) } }
+  func delete(_ r: Roll) { pauseDownloads(r); r.gone = true; if path.contains(.roll(r)) { path = [] }; if current?.roll == r { current = nil }; for p in r.photos { if let i = p.eid { engine.remove(i); byID[i] = nil }; GPU.shared?.drop(p.id) }; rolls.removeAll { $0 == r }; for d in ["s/\(r.id).json", "raw/\(r.id)", "c/\(r.id)", "out/\(r.id)", "p/\(r.id).json", "p/\(r.id)-v2.json"] { try? FileManager.default.removeItem(atPath: Model.dir("d/" + d)) } }
   /// takes a photo off this device
   func discard(_ p: Photo) { let r = p.roll; if current == p { let k = r.photos.firstIndex(of: p) ?? 0, l = r.photos.count > 1 ? r.photos[k + 1 < r.photos.count ? k + 1 : k - 1] : nil; current = l; if l == nil, path.last == .editor(r) { path.removeLast() } }; if let i = p.eid { engine.remove(i); byID[i] = nil }; changed.remove(p); r.photos.removeAll { $0 == p }; GPU.shared?.drop(p.id); try? FileManager.default.removeItem(atPath: p.src.file); for e in ["json", "s", "t", "jpg"] { try? FileManager.default.removeItem(atPath: p.src.cache + "." + e) } }
   func remove(_ p: Photo) { let r = p.roll; if r.photos.count <= 1, r.ghosts.isEmpty { return deleteEverywhere(r) }; discard(p); r.removed[p.name] = max(Model.stamp, (r.saved[p.name]?.updatedAt ?? 0) + 1); r.saved[p.name] = nil; r.updatedAt = Model.stamp; tally(r); writeLocalMetadata(r); pushRollToServer(r) }

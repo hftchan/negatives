@@ -7,7 +7,8 @@ struct LibraryView: View { @Environment(Model.self) private var m; @State privat
     Group { if m.phase == .address, m.rolls.isEmpty { AddressView() } else if m.rolls.isEmpty { ContentUnavailableView { Label("No Rolls Yet", systemImage: "film.stack") } description: { Text("Add the raw photos you took of your negatives. Each import becomes a roll.") } actions: { AddMenu { Label("Add Photos", systemImage: "plus").font(.headline).padding(.horizontal, 8) }.buttonStyle(.borderedProminent).controlSize(.large).foregroundStyle(.black) } } else { list } }
       .navigationTitle("Rolls").toolbar { ToolbarItem(placement: .topBarLeading) { Button("Settings", systemImage: "gearshape") { m.showSettings = true } }; ToolbarItemGroup(placement: .topBarTrailing) { if !Model.testing && !m.server.isEmpty && !m.offlineMode { Button { m.syncNow(verbose: true) } label: { if m.syncingRolls { ProgressView().controlSize(.small) } else { Label("Sync", systemImage: "arrow.triangle.2.circlepath") } }.disabled(m.syncingRolls) }; AddMenu { Label("Add Photos", systemImage: "plus") } } }
       .safeAreaInset(edge: .bottom) {
-        VStack {
+        VStack(spacing: 6) {
+          DownloadBanner(excludingRollId: nil)
           if let issue = m.syncIssue { Text(issue).font(.footnote).foregroundStyle(.orange) }
           StartStatus()
         }
@@ -31,20 +32,49 @@ extension RollCard {
     if i < p.count { Thumb(photo: p[i]) } else if i - p.count < roll.ghosts.count { GhostThumb(roll: roll, name: roll.ghosts[i - p.count]) } else { Color.card }
   }
 }
-/// A photo whose original is still on the mini PC: the small picture from inside the raw file
-struct GhostThumb: View { let roll: Roll, name: String; var badge = false
+/// A photo whose original is still on the mini PC: rough-positive contact-sheet preview
+struct GhostThumb: View { let roll: Roll, name: String; var badge = false; var selected: Bool? = nil
   var body: some View {
     Color.card.overlay {
       if let d = roll.previews[name], let im = UIImage(data: d) {
-        Image(uiImage: im).resizable().interpolation(.high).scaledToFill().scaleEffect(1.15) /* cuts off the black bars the camera adds */ .rotationEffect(.degrees(Double(roll.saved[name]?.rot ?? 0) * 90))
+        Image(uiImage: im).resizable().interpolation(.high).scaledToFill().rotationEffect(.degrees(Double(roll.saved[name]?.rot ?? 0) * 90))
       } else { Image(systemName: "photo").foregroundStyle(.tertiary) }
-    }.clipped().overlay(alignment: .bottomTrailing) {
-      if badge {
+    }.clipped().overlay {
+      if selected == true { Color.black.opacity(0.35) }
+    }.overlay(alignment: .bottomTrailing) {
+      if let on = selected {
+        Image(systemName: on ? "checkmark.circle.fill" : "circle")
+          .symbolRenderingMode(.palette)
+          .foregroundStyle(on ? .black : .white, on ? .film : .clear)
+          .font(.title3).shadow(radius: 2).padding(6)
+      } else if badge {
         Group {
           if roll.waiting.contains(name) { ProgressView().controlSize(.mini) }
           else { Image(systemName: roll.cloud.contains(name) ? "icloud.and.arrow.down" : "clock").font(.caption2.weight(.semibold)) }
         }.padding(5).background(.black.opacity(0.55), in: Circle()).padding(5)
       }
+    }
+  }
+}
+/// Persistent banner showing active background downloads even after navigating away from a roll.
+struct DownloadBanner: View { @Environment(Model.self) private var m; var excludingRollId: String?
+  private var active: [Roll] { m.rolls.filter { m.downloadingRolls.contains($0.id) && $0.id != excludingRollId } }
+  var body: some View {
+    if let r = active.first {
+      let total = max(1, r.downloadBatchTotal > 0 ? r.downloadBatchTotal : r.totalCount)
+      let done = r.downloadBatchTotal > 0 ? min(r.downloadBatchDone, total) : r.photos.count
+      HStack(spacing: 12) {
+        ProgressView().controlSize(.small)
+        VStack(alignment: .leading, spacing: 3) {
+          Text(active.count == 1 ? "Downloading \(r.name)" : "Downloading \(active.count) rolls").font(.subheadline.weight(.semibold)).lineLimit(1)
+          ProgressView(value: Double(done), total: Double(total)).tint(.film)
+          Text("\(done) of \(total) · keeps downloading in background").font(.caption2).foregroundStyle(.secondary).lineLimit(1)
+        }
+        Button("Pause") { m.pauseAllDownloads() }.buttonStyle(.bordered).controlSize(.small)
+      }
+      .padding(.horizontal, 14).padding(.vertical, 10)
+      .glass(RoundedRectangle(cornerRadius: 18))
+      .padding(.horizontal, 14)
     }
   }
 }
@@ -66,41 +96,96 @@ struct AddressView: View { @Environment(Model.self) private var m; @State privat
     } }.padding(28).frame(maxWidth: 460) }
   private func go() { bad = !m.setServer(a); if !bad { on = false } } }
 /// The photos of one roll
-struct RollView: View { let roll: Roll; @Environment(Model.self) private var m; @Environment(\.dismiss) private var dismiss; @State private var selecting = false; @State private var picked = Set<Photo>(); @State private var renaming = false; @State private var name = ""; @State private var deleting = false
+struct RollView: View { let roll: Roll; @Environment(Model.self) private var m; @Environment(\.dismiss) private var dismiss; @State private var selecting = false; @State private var picked = Set<Photo>(); @State private var pickedGhosts = Set<String>(); @State private var renaming = false; @State private var name = ""; @State private var deleting = false
   private let columns = [GridItem(.adaptive(minimum: 112), spacing: 3)]; private var chosen: [Photo] { selecting ? roll.photos.filter(picked.contains) : roll.photos }
+  private var downloadableGhosts: [String] { roll.ghosts.filter(roll.cloud.contains) }
+  private var totalSelected: Int { picked.count + pickedGhosts.count }
+  private var allSelectableCount: Int { roll.photos.count + downloadableGhosts.count }
   var body: some View { ScrollView { LazyVGrid(columns: columns, spacing: 3) { ForEach(roll.photos) { p in cell(p) }; ForEach(roll.ghosts, id: \.self) { ghost($0) } }.padding(.bottom, 12)
       if m.downloadingRolls.contains(roll.id) {
+        let total = max(1, roll.downloadBatchTotal > 0 ? roll.downloadBatchTotal : roll.totalCount)
+        let done = roll.downloadBatchTotal > 0 ? min(roll.downloadBatchDone, total) : roll.photos.count
         VStack(spacing: 10) {
-          ProgressView("Downloading originals · \(roll.photos.count) of \(roll.totalCount)", value: Double(roll.photos.count), total: Double(max(1, roll.totalCount)))
+          ProgressView("Downloading originals · \(done) of \(total)", value: Double(done), total: Double(total))
+          Text("Downloads continue in the background if you leave this screen or app.").font(.caption).foregroundStyle(.secondary).multilineTextAlignment(.center)
           Button("Pause") { m.pauseDownloads(roll) }.buttonStyle(.bordered)
         }.font(.footnote).padding(.horizontal, 24).padding(.bottom, 8)
       } else if !roll.ghosts.isEmpty {
         VStack(spacing: 8) {
           let n = m.missing(roll).count
           if n > 0 {
-            Button { roll.paused = false; m.fetchOriginals(roll) } label: {
-              Label("Download \(n) Original\(n == 1 ? "" : "s") · \(ByteCountFormatter.string(fromByteCount: m.missingBytes(roll), countStyle: .file))", systemImage: "arrow.down.circle")
-            }.buttonStyle(.bordered).foregroundStyle(.film).disabled(!m.canSync)
-            Text(m.canSync ? "Or tap a photo to fetch only that one." : "Turn off Offline Mode to download.")
+            HStack(spacing: 10) {
+              Button { selecting = true } label: {
+                Label("Choose Photos", systemImage: "checkmark.circle")
+              }.buttonStyle(.bordered).disabled(!m.canSync)
+              Button { roll.paused = false; m.fetchOriginals(roll) } label: {
+                Label("All \(n) · \(ByteCountFormatter.string(fromByteCount: m.missingBytes(roll), countStyle: .file))", systemImage: "arrow.down.circle")
+              }.buttonStyle(.bordered).foregroundStyle(.film).disabled(!m.canSync)
+            }
+            Text(m.canSync ? "Rough-positive previews. Tap a photo to download & open it, or Choose Photos to pick specific frames." : "Turn off Offline Mode to download.")
           } else { Text("These photos are still on their way from your other device.") }
         }.font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal, 24).padding(.bottom, 8)
       }
       Text(footer).font(.footnote).foregroundStyle(.secondary).padding(.bottom, 24) }
-      .navigationTitle(selecting ? (picked.isEmpty ? "Select Photos" : "\(picked.count) Selected") : roll.name).navigationBarTitleDisplayMode(.inline).navigationBarBackButtonHidden(selecting)
-      .toolbar { if selecting { ToolbarItem(placement: .topBarLeading) { Button(picked.count == roll.photos.count ? "None" : "All") { picked = picked.count == roll.photos.count ? [] : Set(roll.photos) } }; ToolbarItem(placement: .topBarTrailing) { Button("Done") { leave() }.bold() } } else { ToolbarItemGroup(placement: .topBarTrailing) { AddMenu(roll: roll) { Label("Add Photos", systemImage: "plus") }; Menu { Button("Select", systemImage: "checkmark.circle") { selecting = true }; Button("Rename", systemImage: "pencil") { name = roll.name; renaming = true }; Button("Rotate All", systemImage: "rotate.right") { m.rotate(roll.photos) }; Divider(); Button("Delete Roll", systemImage: "trash", role: .destructive) { deleting = true } } label: { Label("More", systemImage: "ellipsis.circle") } } } }
+      .navigationTitle(selecting ? (totalSelected == 0 ? "Select Photos" : "\(totalSelected) Selected") : roll.name).navigationBarTitleDisplayMode(.inline).navigationBarBackButtonHidden(selecting)
+      .toolbar { if selecting { ToolbarItem(placement: .topBarLeading) { Button(totalSelected == allSelectableCount && allSelectableCount > 0 ? "None" : "All") { if totalSelected == allSelectableCount { picked = []; pickedGhosts = [] } else { picked = Set(roll.photos); pickedGhosts = Set(downloadableGhosts) } } }; ToolbarItem(placement: .topBarTrailing) { Button("Done") { leave() }.bold() } } else { ToolbarItemGroup(placement: .topBarTrailing) { AddMenu(roll: roll) { Label("Add Photos", systemImage: "plus") }; Menu { Button("Select", systemImage: "checkmark.circle") { selecting = true }; Button("Rename", systemImage: "pencil") { name = roll.name; renaming = true }; Button("Rotate All", systemImage: "rotate.right") { m.rotate(roll.photos) }; Divider(); Button("Delete Roll", systemImage: "trash", role: .destructive) { deleting = true } } label: { Label("More", systemImage: "ellipsis.circle") } } } }
       .alert("Rename Roll", isPresented: $renaming) { TextField("Name", text: $name); Button("Cancel", role: .cancel) {}; Button("Rename") { m.rename(roll, name) } }
       .confirmationDialog(selecting ? "Delete \(picked.count) photo\(picked.count == 1 ? "" : "s")?" : "Delete “\(roll.name)”?", isPresented: $deleting, titleVisibility: .visible) { Button("Delete", role: .destructive) { withAnimation { if selecting { chosen.forEach(m.remove); leave() } else { m.deleteEverywhere(roll) } } }; if !selecting, !roll.photos.isEmpty, !roll.cloud.isEmpty { Button("Remove Downloads Only") { withAnimation { m.removeDownloads(roll) } } } } message: { Text(DeleteText.of(m)) }
-      .safeAreaInset(edge: .bottom) { HStack(spacing: 10) { Button { let l = chosen; leave(); convert(l) } label: { Label(selecting ? "Convert" : "Convert All", systemImage: "wand.and.stars").font(.headline).frame(maxWidth: .infinity) }.buttonStyle(.borderedProminent).foregroundStyle(cannotConvert ? Color.gray : .black).disabled(cannotConvert); if selecting { Button { m.rotate(chosen) } label: { Image(systemName: "rotate.right").frame(minWidth: 22) }.buttonStyle(.bordered).disabled(picked.isEmpty).accessibilityLabel("Rotate"); Button(role: .destructive) { deleting = true } label: { Image(systemName: "trash").frame(minWidth: 22) }.buttonStyle(.bordered).disabled(picked.isEmpty).accessibilityLabel("Delete") }; Button { m.choosing = chosen; leave() } label: { Label(selecting ? "Export" : "Export All", systemImage: "square.and.arrow.up").font(.headline).labelStyle(BarLabel(short: selecting)).frame(maxWidth: selecting ? nil : .infinity) }.buttonStyle(.bordered).disabled(chosen.isEmpty || roll.coming > 0).accessibilityLabel("Export") }.controlSize(.large).lineLimit(1).padding(.horizontal, 16).padding(.vertical, 10).background(.bar) }
+      .safeAreaInset(edge: .bottom) {
+        VStack(spacing: 6) {
+          DownloadBanner(excludingRollId: roll.id)
+          if selecting && !pickedGhosts.isEmpty && picked.isEmpty {
+            let names = roll.ghosts.filter(pickedGhosts.contains)
+            let size = ByteCountFormatter.string(fromByteCount: m.selectedBytes(roll, names: names), countStyle: .file)
+            HStack(spacing: 10) {
+              Button {
+                leave()
+                m.fetchSelected(roll, names: names)
+              } label: {
+                Label("Download \(names.count) · \(size)", systemImage: "arrow.down.circle.fill").font(.headline).frame(maxWidth: .infinity)
+              }.buttonStyle(.borderedProminent).foregroundStyle(m.canSync ? .black : Color.gray).disabled(!m.canSync)
+            }.controlSize(.large).lineLimit(1).padding(.horizontal, 16).padding(.vertical, 10).background(.bar)
+          } else {
+            HStack(spacing: 10) {
+              if selecting && !pickedGhosts.isEmpty {
+                let names = roll.ghosts.filter(pickedGhosts.contains)
+                Button {
+                  leave()
+                  m.fetchSelected(roll, names: names)
+                } label: {
+                  Label("Download (\(names.count))", systemImage: "arrow.down.circle").font(.headline)
+                }.buttonStyle(.borderedProminent).foregroundStyle(m.canSync ? .black : Color.gray).disabled(!m.canSync)
+              }
+              Button { let l = chosen; leave(); convert(l) } label: { Label(selecting ? "Convert" : "Convert All", systemImage: "wand.and.stars").font(.headline).frame(maxWidth: .infinity) }.buttonStyle(.borderedProminent).foregroundStyle(cannotConvert ? Color.gray : .black).disabled(cannotConvert)
+              if selecting {
+                Button { m.rotate(chosen) } label: { Image(systemName: "rotate.right").frame(minWidth: 22) }.buttonStyle(.bordered).disabled(picked.isEmpty).accessibilityLabel("Rotate")
+                Button(role: .destructive) { deleting = true } label: { Image(systemName: "trash").frame(minWidth: 22) }.buttonStyle(.bordered).disabled(picked.isEmpty).accessibilityLabel("Delete")
+              }
+              Button { m.choosing = chosen; leave() } label: { Label(selecting ? "Export" : "Export All", systemImage: "square.and.arrow.up").font(.headline).labelStyle(BarLabel(short: selecting)).frame(maxWidth: selecting ? nil : .infinity) }.buttonStyle(.bordered).disabled(chosen.isEmpty || roll.coming > 0).accessibilityLabel("Export")
+            }.controlSize(.large).lineLimit(1).padding(.horizontal, 16).padding(.vertical, 10).background(.bar)
+          }
+        }
+      }
       .onReceive(NotificationCenter.default.publisher(for: .tool)) { if $0.object as? String == "select" { selecting = true; picked = Set(roll.photos.prefix(3)) } else { leave() } }
       .onAppear { m.current = nil; m.open(roll); m.syncIfOld() }.onChange(of: m.phase) { m.open(roll) } }
   private var footer: String { roll.photos.isEmpty && !roll.ghosts.isEmpty ? "" : roll.coming > 0 ? "Adding \(roll.coming)…" : "\(roll.photos.count) photo\(roll.photos.count == 1 ? "" : "s")" + (roll.done > 0 ? ", \(roll.done) converted" : "") }
   private var cannotConvert: Bool { chosen.isEmpty || m.phase != .ready || roll.coming > 0 || (!selecting && m.downloadingRolls.contains(roll.id)) }
   private func ghost(_ name: String) -> some View {
-    Button { roll.openNext = name; m.fetchOriginals(roll, first: name) } label: { GhostThumb(roll: roll, name: name, badge: true).aspectRatio(1, contentMode: .fit) }
-      .buttonStyle(.plain).contentShape(Rectangle()).disabled(selecting || !roll.cloud.contains(name))
+    let on = pickedGhosts.contains(name)
+    return Button {
+      if selecting {
+        if on { pickedGhosts.remove(name) } else { pickedGhosts.insert(name) }
+      } else {
+        roll.openNext = name
+        m.fetchOriginals(roll, first: name)
+      }
+    } label: {
+      GhostThumb(roll: roll, name: name, badge: true, selected: selecting ? on : nil).aspectRatio(1, contentMode: .fit)
+    }
+      .buttonStyle(.plain).contentShape(Rectangle()).disabled(!roll.cloud.contains(name))
       .accessibilityLabel((name as NSString).deletingPathExtension + ", not downloaded").accessibilityIdentifier("ghost")
   }
-  private func leave() { selecting = false; picked = [] }
+  private func leave() { selecting = false; picked = []; pickedGhosts = [] }
   private func convert(_ l: [Photo]) { guard let f = l.first else { return }; m.edit(f); m.convert(l, active: f) }
   private func cell(_ p: Photo) -> some View { let on = picked.contains(p); return Button { if selecting { if on { picked.remove(p) } else { picked.insert(p) } } else { m.edit(p) } } label: { Thumb(photo: p).aspectRatio(1, contentMode: .fit).overlay { if selecting, on { Color.black.opacity(0.35) } }.overlay(alignment: .bottomTrailing) { if selecting { Image(systemName: on ? "checkmark.circle.fill" : "circle").symbolRenderingMode(.palette).foregroundStyle(on ? .black : .white, on ? .film : .clear).font(.title3).shadow(radius: 2).padding(6) } else if p.done { Image(systemName: "checkmark").font(.system(size: 9, weight: .black)).foregroundStyle(.black).padding(4).background(.film, in: Circle()).padding(6) } } }.buttonStyle(.plain).contentShape(Rectangle()).accessibilityLabel(p.title + (p.done ? ", converted" : "")).accessibilityIdentifier("photo")
       .contextMenu { Button("Convert", systemImage: "wand.and.stars") { convert([p]) }.disabled(p.eid == nil); Button("Rotate", systemImage: "rotate.right") { m.rotate([p]) }; Button("Export…", systemImage: "square.and.arrow.up") { m.choosing = [p] }.disabled(p.eid == nil); Divider(); Button("Delete", systemImage: "trash", role: .destructive) { withAnimation { m.remove(p) } } } preview: { if let t = p.thumb { Image(uiImage: t).resizable().scaledToFit().frame(width: 320) } } } }

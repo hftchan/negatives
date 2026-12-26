@@ -1,6 +1,7 @@
 // Native HTTPS transport (URLSession for Tailscale Funnel public links without needing Tailscale VPN)
-// + seamless two-way cross-device Roll & Edit Sync between iPhone, iPad, and the Mini PC central server.
+// + true iOS background URLSession downloads + seamless two-way cross-device Roll & Edit Sync.
 import Foundation
+import UIKit
 
 /// C-callable synchronous URLSession bridge registered into net.c for `https://` servers (including secret path prefixes).
 private let syncSession: URLSession = {
@@ -10,6 +11,161 @@ private let syncSession: URLSession = {
   cfg.waitsForConnectivity = false
   return URLSession(configuration: cfg)
 }()
+
+/// Foreground fallback transfer session that waits gracefully across Wi-Fi / cellular handoffs.
+private let transferSession: URLSession = {
+  let cfg = URLSessionConfiguration.default
+  cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+  cfg.urlCache = nil
+  cfg.timeoutIntervalForRequest = 90
+  cfg.timeoutIntervalForResource = 3600
+  cfg.waitsForConnectivity = true
+  cfg.httpMaximumConnectionsPerHost = 2
+  return URLSession(configuration: cfg)
+}()
+
+/// Real iOS background URLSession delegate so large RAW transfers continue inside `nsurlsessiond`
+/// when the user leaves the roll screen, switches apps, or locks the device.
+final class BackgroundTransfer: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+  static let shared = BackgroundTransfer()
+  static let sessionId = (Bundle.main.bundleIdentifier ?? "local.lrhost.negatives") + ".rawsync"
+
+  private struct State {
+    var waiters: [Int: CheckedContinuation<Void, Error>] = [:]
+    var dests: [Int: URL] = [:]
+    var results: [Int: Result<Void, Error>] = [:]
+    var byKey: [String: URLSessionDownloadTask] = [:]
+    var keyForId: [Int: String] = [:]
+    var systemHandler: (() -> Void)?
+  }
+
+  private let lock = Locked(State())
+  private lazy var session: URLSession = {
+    let cfg = URLSessionConfiguration.background(withIdentifier: Self.sessionId)
+    cfg.isDiscretionary = false
+    cfg.sessionSendsLaunchEvents = true
+    cfg.waitsForConnectivity = true
+    cfg.allowsCellularAccess = true
+    cfg.timeoutIntervalForRequest = 120
+    cfg.timeoutIntervalForResource = 7200
+    cfg.httpMaximumConnectionsPerHost = 2
+    return URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+  }()
+
+  func ensureReady() { _ = session }
+
+  func handleSystemEvents(identifier: String, completionHandler: @escaping () -> Void) {
+    guard identifier == Self.sessionId else { completionHandler(); return }
+    ensureReady()
+    lock.use { $0.systemHandler = completionHandler }
+  }
+
+  func cancel(rollId: String) {
+    let prefix = rollId + "\t"
+    let tasks: [URLSessionDownloadTask] = lock.use { st in
+      let matched = st.byKey.filter { $0.key.hasPrefix(prefix) }
+      for (k, _) in matched { st.byKey.removeValue(forKey: k) }
+      return Array(matched.values)
+    }
+    for t in tasks { t.cancel() }
+  }
+
+  func download(url: URL, rollId: String, name: String, to destURL: URL) async throws {
+    let key = "\(rollId)\t\(name)"
+    let fm = FileManager.default
+    try fm.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+    var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 120)
+    req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
+
+    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
+      let task = session.downloadTask(with: req)
+      task.taskDescription = key
+      let id = task.taskIdentifier
+      let dup = lock.use { st -> URLSessionDownloadTask? in
+        let old = st.byKey[key]
+        st.byKey[key] = task
+        st.keyForId[id] = key
+        st.dests[id] = destURL
+        st.waiters[id] = cont
+        return old
+      }
+      dup?.cancel()
+      task.resume()
+    }
+  }
+
+  func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+    let id = downloadTask.taskIdentifier
+    let desc = downloadTask.taskDescription ?? ""
+    let parts = desc.split(separator: "\t", maxSplits: 1).map(String.init)
+    let fallbackDest: URL? = parts.count == 2 ? URL(fileURLWithPath: Model.dir("d/raw/\(parts[0])/\(parts[1])")) : nil
+    let dest = lock.use { $0.dests[id] } ?? fallbackDest
+
+    let outcome: Result<Void, Error> = Result {
+      guard let dest else { throw Fail("Missing download destination.") }
+      guard let http = downloadTask.response as? HTTPURLResponse else { throw Fail("The mini PC did not respond.") }
+      guard http.statusCode == 200 else {
+        throw SyncClient.Refused(text: http.statusCode == 404
+          ? "The mini PC does not have this photo, or its address is not right."
+          : "The mini PC answered with error \(http.statusCode).")
+      }
+      let fm = FileManager.default
+      let folder = dest.deletingLastPathComponent()
+      try fm.createDirectory(at: folder, withIntermediateDirectories: true)
+      let part = folder.appendingPathComponent("." + UUID().uuidString)
+      defer { try? fm.removeItem(at: part) }
+      try fm.moveItem(at: location, to: part)
+      let size = try part.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+      guard size > 0 else { throw Fail("The download was empty.") }
+      guard http.expectedContentLength < 0 || Int64(size) == http.expectedContentLength else {
+        throw Fail("The download was cut short.")
+      }
+      try? fm.removeItem(at: dest)
+      try fm.moveItem(at: part, to: dest)
+    }
+
+    let hadWaiter = lock.use { st -> Bool in
+      st.results[id] = outcome
+      return st.waiters[id] != nil
+    }
+    // If the app was woken up by iOS after termination, notify Model directly
+    if !hadWaiter, case .success = outcome, parts.count == 2 {
+      let rollId = parts[0], name = parts[1]
+      Task { @MainActor in Model.shared.backgroundDownloadCompleted(rollId: rollId, name: name) }
+    }
+  }
+
+  func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+    let id = task.taskIdentifier
+    let (cont, stored) = lock.use { st -> (CheckedContinuation<Void, Error>?, Result<Void, Error>?) in
+      if let key = st.keyForId.removeValue(forKey: id), st.byKey[key]?.taskIdentifier == id {
+        st.byKey.removeValue(forKey: key)
+      }
+      st.dests.removeValue(forKey: id)
+      return (st.waiters.removeValue(forKey: id), st.results.removeValue(forKey: id))
+    }
+    guard let cont else { return }
+    if let error {
+      cont.resume(throwing: error)
+    } else if let stored {
+      cont.resume(with: stored)
+    } else {
+      cont.resume(throwing: Fail("The download did not produce a file."))
+    }
+  }
+
+  func urlSessionDidFinishEvents(forBackgroundURLSession session: URLSession) {
+    let handler = lock.use { st -> (() -> Void)? in
+      let h = st.systemHandler
+      st.systemHandler = nil
+      return h
+    }
+    if let handler {
+      DispatchQueue.main.async { handler() }
+    }
+  }
+}
 
 private func swiftHttpRequest(_ methodPtr: UnsafePointer<CChar>?, _ urlPtr: UnsafePointer<CChar>?, _ bodyPtr: UnsafePointer<CChar>?, _ bodyLen: Int) -> NRReply {
   var reply = NRReply(p: nil, n: 0, code: 0)
@@ -131,8 +287,55 @@ enum SyncClient {
     guard code == 200 || code == 409 else { throw Fail(code == 0 ? unreachable : "\(name) could not be sent (\(code)).") }
   }
 
+  static func uploadThumb(rollId: String, name: String, jpeg: Data) async throws {
+    let path = "/sync/thumb?roll=\(enc(rollId))&name=\(enc(name))"
+    let (url, plain) = try address(path)
+    if plain {
+      _ = try await blocking {
+        let reply = jpeg.withUnsafeBytes {
+          nr_net_ask("POST", path, $0.bindMemory(to: CChar.self).baseAddress, $0.count, 8000)
+        }
+        defer { free(reply.p) }
+        return Int(reply.code)
+      }
+      return
+    }
+    var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+    req.httpMethod = "POST"
+    req.httpBody = jpeg
+    req.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")
+    _ = try? await syncSession.data(for: req)
+  }
+
   static func downloadRaw(rollId: String, name: String, to destURL: URL) async throws {
-    try await download(path: "/sync/raw?roll=\(enc(rollId))&name=\(enc(name))", to: destURL)
+    let path = "/sync/raw?roll=\(enc(rollId))&name=\(enc(name))"
+    let (url, plain) = try address(path)
+    if plain {
+      try await download(path: path, to: destURL)
+      return
+    }
+    // Use real iOS background URLSession so transfers continue when switching views/apps or locking screen.
+    var problem: Error = Fail(unreachable)
+    for attempt in 0..<3 {
+      if attempt > 0 { try await Task.sleep(nanoseconds: UInt64(attempt) * 1_500_000_000) }
+      do {
+        try await BackgroundTransfer.shared.download(url: url, rollId: rollId, name: name, to: destURL)
+        return
+      } catch let e as Refused {
+        throw e
+      } catch let e as NSError where e.domain == NSURLErrorDomain && e.code == NSURLErrorCancelled {
+        throw e
+      } catch let e as NSError where e.domain == NSURLErrorDomain &&
+          (e.code == NSURLErrorBackgroundSessionWasDisconnected ||
+           e.code == NSURLErrorBackgroundSessionInUseByAnotherProcess ||
+           e.code == NSURLErrorBackgroundSessionRequiresSharedContainer) {
+        // Fallback if a container environment restricts background daemon sessions
+        return try await download(path: path, to: destURL)
+      } catch {
+        problem = error
+      }
+    }
+    throw problem
   }
 
   /// Fetches a file; tries three times, and only a complete file gets its final name.
@@ -146,7 +349,7 @@ enum SyncClient {
     }
     throw problem
   }
-  private struct Refused: Error { let text: String }
+  struct Refused: Error, LocalizedError { let text: String; var errorDescription: String? { text } }
 
   private static func downloadOnce(path: String, to destURL: URL, sample: Bool, progress: (@Sendable (Int64) -> Void)?) async throws {
     let (url, plain) = try address(path)
@@ -171,7 +374,7 @@ enum SyncClient {
       request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
       let code: Int = try await withCheckedThrowingContinuation { next in
         let watch = Locked(nil as NSKeyValueObservation?)
-        let task = syncSession.downloadTask(with: request) { tmp, response, error in
+        let task = transferSession.downloadTask(with: request) { tmp, response, error in
           watch.use { $0?.invalidate(); $0 = nil }
           next.resume(with: Result { () -> Int in
             if let error { throw error }
@@ -457,7 +660,7 @@ extension Model {
     if list.contains(where: { r.previews[$0] == nil }) { r.previewsTried = false }
     r.ghosts = list
   }
-  private func previewFile(_ r: Roll) -> URL { URL(fileURLWithPath: Model.dir("d/p/" + r.id + ".json")) }
+  private func previewFile(_ r: Roll) -> URL { URL(fileURLWithPath: Model.dir("d/p/" + r.id + "-v2.json")) }
   func loadPreviews(_ r: Roll) {
     let file = previewFile(r)
     Task { @MainActor in
@@ -465,19 +668,21 @@ extension Model {
       if let found, r.previews.isEmpty { r.previews = found }
     }
   }
-  /// One small request for the whole roll: about 12 KB for each photo.
+  /// One small request for the whole roll: rough-positive 320px contact-sheet thumbnails (~12 KB each).
   @MainActor func fetchPreviews(_ r: Roll) async {
-    guard canSync, let (code, data) = try? await SyncClient.request(path: "/sync/previews?roll=" + enc(r.id)), code == 200,
+    guard canSync, let (code, data) = try? await SyncClient.request(path: "/sync/previews?roll=" + enc(r.id) + "&invert=1", timeout: 120), code == 200,
           let found = await Task.detached(operation: { try? JSONDecoder().decode([String: Data].self, from: data) }).value, !r.gone else { return }
     r.previewsTried = true
     r.previews = found
     let file = previewFile(r)
     try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
     try? data.write(to: file, options: .atomic)
+    try? FileManager.default.removeItem(atPath: Model.dir("d/p/" + r.id + ".json"))
   }
 
   func missing(_ r: Roll) -> [String] { r.ghosts.filter(r.cloud.contains) }
   func missingBytes(_ r: Roll) -> Int64 { missing(r).reduce(0) { $0 + (r.sizes[$1] ?? 32_000_000) } }
+  func selectedBytes(_ r: Roll, names: [String]) -> Int64 { names.reduce(0) { $0 + (r.sizes[$1] ?? 32_000_000) } }
   static func freeBytes() -> Int64 {
     let home = URL(fileURLWithPath: NSHomeDirectory())
     return (try? home.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage) ?? .max
@@ -485,22 +690,110 @@ extension Model {
   /// One film is fetched when you open it. Anything much larger waits until you ask for it.
   func fetchIfSmall(_ r: Roll) { if !r.paused, missingBytes(r) < 1_600_000_000 { fetchOriginals(r) } }
 
+  // MARK: persistent download queue & foreground recovery
+  private static var queueFile: URL { URL(fileURLWithPath: Model.dir("d/downloads.json")) }
+  func persistDownloadQueue() {
+    guard !Model.testing || syncTesting else { return }
+    var entries: [[String]] = []
+    for r in rolls where !r.gone && !r.paused {
+      var seen = Set<String>()
+      for n in r.queue where seen.insert(n).inserted { entries.append([r.id, n]) }
+      for n in r.waiting.sorted() where seen.insert(n).inserted { entries.append([r.id, n]) }
+    }
+    if entries.isEmpty {
+      try? FileManager.default.removeItem(at: Self.queueFile)
+    } else if let data = try? JSONEncoder().encode(entries) {
+      try? FileManager.default.createDirectory(at: Self.queueFile.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try? data.write(to: Self.queueFile, options: .atomic)
+    }
+  }
+
+  @MainActor func resumePersistedDownloads() {
+    guard canSync, let data = try? Data(contentsOf: Self.queueFile),
+          let entries = try? JSONDecoder().decode([[String]].self, from: data), !entries.isEmpty else { return }
+    var byRoll: [String: [String]] = [:]
+    for item in entries where item.count == 2 { byRoll[item[0], default: []].append(item[1]) }
+    var startedAny = false
+    for (id, names) in byRoll {
+      guard let r = rolls.first(where: { $0.id == id && !$0.gone && !$0.paused }) else { continue }
+      let local = Set(r.photos.map(\.name))
+      let needed = names.filter { !local.contains($0) && !r.waiting.contains($0) && (r.cloud.contains($0) || r.saved[$0] != nil) }
+      if !needed.isEmpty {
+        r.cloud.formUnion(needed)
+        fetchSelected(r, names: needed)
+        startedAny = true
+      }
+    }
+    if !startedAny { persistDownloadQueue() }
+  }
+
+  @MainActor func handleForeground() {
+    isBackground = false
+    for r in rolls where !r.gone && r.needsScan {
+      r.needsScan = false
+      scan(r)
+      if r.opened { loadLocalPhotos(r) }
+    }
+    if phase == .ready, !Model.testing {
+      resumePersistedDownloads()
+    }
+  }
+
+  @MainActor func backgroundDownloadCompleted(rollId: String, name: String) {
+    guard let r = rolls.first(where: { $0.id == rollId && !$0.gone }) else { return }
+    r.waiting.remove(name)
+    r.queue.removeAll { $0 == name }
+    r.downloadBatchDone += 1
+    let inBg = isBackground || UIApplication.shared.applicationState == .background
+    if inBg {
+      r.needsScan = true
+    } else {
+      scan(r)
+      if r.opened { loadLocalPhotos(r) }
+    }
+    persistDownloadQueue()
+  }
+
+  /// Fetches specific cloud photos selected from the positive contact sheet.
+  @discardableResult func fetchSelected(_ r: Roll, names: [String]) -> Task<Bool, Never>? {
+    guard canSync, !r.gone, syncable(r.id) else { return nil }
+    let local = Set(r.photos.map(\.name))
+    let wanted = names.filter { !local.contains($0) && r.cloud.contains($0) && !r.waiting.contains($0) }
+    guard !wanted.isEmpty else { return r.download }
+    r.paused = false
+    if r.download == nil { r.downloadBatchTotal = 0; r.downloadBatchDone = 0 }
+    r.downloadBatchTotal += wanted.count
+    r.waiting.formUnion(wanted)
+    r.queue += wanted
+    persistDownloadQueue()
+    if let running = r.download { return running }
+    downloadingRolls.insert(r.id)
+    let task = Task { @MainActor in await runDownloads(r) }
+    r.download = task
+    return task
+  }
+
   /// Fetches one original at once, or all that are missing. Two at a time.
   @discardableResult func fetchOriginals(_ r: Roll, first: String? = nil) -> Task<Bool, Never>? {
     guard canSync, !r.gone, syncable(r.id) else { return nil }
+    r.paused = false
+    if r.download == nil { r.downloadBatchTotal = 0; r.downloadBatchDone = 0 }
     if let first {
       guard r.cloud.contains(first), r.ghosts.contains(first) else { return nil }
       if r.waiting.contains(first) {
         if let i = r.queue.firstIndex(of: first) { r.queue.remove(at: i); r.queue.insert(first, at: 0) }
       } else {
+        r.downloadBatchTotal += 1
         r.waiting.insert(first)
         r.queue.insert(first, at: 0)
       }
     } else {
       let more = missing(r).filter { !r.waiting.contains($0) }
+      r.downloadBatchTotal += more.count
       r.waiting.formUnion(more)
       r.queue += more
     }
+    persistDownloadQueue()
     if let running = r.download { return running }
     guard !r.queue.isEmpty else { return nil }
     downloadingRolls.insert(r.id)
@@ -508,48 +801,93 @@ extension Model {
     r.download = task
     return task
   }
-  func pauseDownloads(_ r: Roll) { r.paused = true; r.waiting.subtract(r.queue); r.queue = [] }
+  func pauseDownloads(_ r: Roll) {
+    r.paused = true
+    r.waiting.subtract(r.queue)
+    r.queue = []
+    BackgroundTransfer.shared.cancel(rollId: r.id)
+    persistDownloadQueue()
+  }
   func pauseAllDownloads() { stopDownloads = true; rolls.forEach(pauseDownloads) }
 
   @MainActor private func runDownloads(_ r: Roll) async -> Bool {
     let destination = server, folder = Model.dir("d/raw/" + r.id)
-    var failures = 0, trouble: String?
+    var failures = 0, trouble: String?, outOfSpace = false
     Keeper.shared.work("sync-" + r.id, true)
-    await withTaskGroup(of: (String, String?).self) { group in
+    BackgroundTransfer.shared.ensureReady()
+    await withTaskGroup(of: (String, Error?).self) { group in
       func next() {
-        guard !r.gone, canSync, server == destination, failures < 3, !r.queue.isEmpty else { return }
-        guard Model.freeBytes() > 1_500_000_000 else { trouble = "This device is almost full, so the download stopped."; r.queue = []; return }
+        guard !r.gone, !r.paused, canSync, server == destination, failures < 3, !r.queue.isEmpty else { return }
+        guard Model.freeBytes() > 1_500_000_000 else {
+          outOfSpace = true
+          trouble = "This device is almost full, so the download stopped."
+          r.queue = []
+          return
+        }
         let name = r.queue.removeFirst(), id = r.id
         group.addTask {
           do { try await SyncClient.downloadRaw(rollId: id, name: name, to: URL(fileURLWithPath: folder + "/" + name)); return (name, nil) }
-          catch { return (name, error.localizedDescription) }
+          catch { return (name, error) }
         }
       }
       next()
       next()
-      for await (name, problem) in group {
-        r.waiting.remove(name)
-        if r.gone { try? FileManager.default.removeItem(atPath: folder); continue }
-        if let problem {
-          failures += 1
-          trouble = problem
-        } else if r.saved[name] == nil {
-          try? FileManager.default.removeItem(atPath: folder + "/" + name) // deleted meanwhile
-        } else {
-          scan(r)
-          if r.opened { loadLocalPhotos(r) }
-          if r.openNext == name, path.last == .roll(r), let p = r.photos.first(where: { $0.name == name }) { r.openNext = nil; edit(p) }
+      for await (name, err) in group {
+        let cancelled = (err as NSError?)?.domain == NSURLErrorDomain && (err as NSError?)?.code == NSURLErrorCancelled
+        if r.gone {
+          r.waiting.remove(name)
+          try? FileManager.default.removeItem(atPath: folder)
+          continue
         }
+        if let err {
+          if r.paused || cancelled || err is SyncClient.Refused {
+            r.waiting.remove(name)
+            if let ref = err as? SyncClient.Refused { trouble = ref.text }
+          } else {
+            // Re-queue transient failures so returning to foreground can seamlessly auto-resume!
+            failures += 1
+            trouble = err.localizedDescription
+            if !r.queue.contains(name) { r.queue.append(name) }
+          }
+        } else {
+          r.waiting.remove(name)
+          r.downloadBatchDone += 1
+          if r.saved[name] == nil {
+            try? FileManager.default.removeItem(atPath: folder + "/" + name) // deleted meanwhile
+          } else {
+            let inBg = isBackground || UIApplication.shared.applicationState == .background
+            if inBg {
+              // Never run LibRaw / Metal unpack in background — defer until foreground to prevent iOS jetsam/GPU crashes.
+              r.needsScan = true
+            } else {
+              scan(r)
+              if r.opened { loadLocalPhotos(r) }
+              if r.openNext == name, path.last == .roll(r), let p = r.photos.first(where: { $0.name == name }) { r.openNext = nil; edit(p) }
+            }
+          }
+        }
+        persistDownloadQueue()
         if fetchingAll { downloadStatus = "\(r.name) · \(r.photos.count) of \(r.totalCount)" }
         next()
       }
     }
-    r.queue = []
-    r.waiting = []
+    if r.paused || r.gone || outOfSpace || trouble == nil {
+      r.queue = []
+      r.waiting = []
+      r.downloadBatchTotal = 0
+      r.downloadBatchDone = 0
+    } else {
+      // Keep remaining queue persisted on disk so foregrounding or retrying resumes cleanly.
+      r.waiting = Set(r.queue)
+    }
+    persistDownloadQueue()
     r.download = nil
     downloadingRolls.remove(r.id)
     Keeper.shared.work("sync-" + r.id, false)
-    if let trouble, !r.gone { syncIssue = trouble; say(trouble) }
+    if let trouble, !r.gone, !r.paused {
+      syncIssue = trouble
+      if !isBackground { say(trouble) }
+    }
     return trouble == nil && !r.gone
   }
 

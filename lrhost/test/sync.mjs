@@ -129,7 +129,11 @@ test('previews, deleted photos and the trash', { timeout: 15000 }, async t => {
   await post('raw?roll=r1&name=A.RAF', original);
   await post('raw?roll=r1&name=B.RAF', 'not a raw file');
   assert.deepEqual(await get('previews?roll=r1'), { 'A.RAF': thumb.toString('base64') });
+  assert.deepEqual(await get('previews?roll=r1&invert=1'), { 'A.RAF': thumb.toString('base64') });
   assert.deepEqual(await get('previews?roll=none'), {});
+  const userThumb = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(180, 9)]);
+  await post('thumb?roll=r1&name=A.RAF', userThumb);
+  assert.deepEqual(await get('previews?roll=r1&invert=1'), { 'A.RAF': userThumb.toString('base64') });
 
   // one photo deleted on one device; an old copy from the other must not bring it back, a newer edit must
   await roll({ 'B.RAF': { updatedAt: 9, deletedAt: 9 } }, 9);

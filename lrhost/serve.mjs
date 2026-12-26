@@ -8,6 +8,7 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { randomUUID, randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 import { pack } from './pack.mjs';
+import { positivePreview } from './preview.mjs';
 
 const cfgPath = process.argv[2] || 'config.json';
 const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
@@ -166,7 +167,7 @@ const validName = n => typeof n === 'string' && n.length > 0 && n.length <= 180 
 
 function rollPaths(id) {
   const dir = path.join(rollsDir, id);
-  return { dir, meta: path.join(dir, 'meta.json'), rawDir: path.join(dir, 'raw') };
+  return { dir, meta: path.join(dir, 'meta.json'), rawDir: path.join(dir, 'raw'), thumbsDir: path.join(dir, 'thumbs') };
 }
 
 function readRollMeta(id) {
@@ -359,13 +360,42 @@ async function handle(q, s, isPublic) {
     if (u.pathname === '/sync/previews') {
       const id = u.searchParams.get('roll') || '';
       if (!ROLL_RE.test(id)) return send(400, 'bad roll id');
-      const { rawDir } = rollPaths(id), out = {};
+      const invert = u.searchParams.get('invert') === '1';
+      const { rawDir, thumbsDir } = rollPaths(id), out = {};
       const names = fs.existsSync(rawDir) ? fs.readdirSync(rawDir).filter(validName) : [];
-      for (const n of names) {
-        const t = await preview(path.join(rawDir, n)).catch(() => null);
-        if (t) out[n] = t.toString('base64');
+      if (invert) {
+        let idx = 0;
+        const worker = async () => {
+          while (idx < names.length) {
+            const n = names[idx++];
+            const file = path.join(rawDir, n);
+            const t = (await positivePreview(file, thumbsDir, n).catch(() => null))
+              || (await preview(file).catch(() => null));
+            if (t) out[n] = t.toString('base64');
+          }
+        };
+        await Promise.all(Array.from({ length: Math.min(4, names.length) }, worker));
+      } else {
+        for (const n of names) {
+          const t = await preview(path.join(rawDir, n)).catch(() => null);
+          if (t) out[n] = t.toString('base64');
+        }
       }
       return send(200, JSON.stringify(out), TY.json);
+    }
+    if (u.pathname === '/sync/thumb' && q.method === 'POST') {
+      const id = u.searchParams.get('roll') || '';
+      const name = u.searchParams.get('name') || '';
+      if (!ROLL_RE.test(id) || !validName(name)) return send(400, 'bad thumb path');
+      const b = await body(q, 512 * 1024);
+      if (b.length < 100 || b[0] !== 0xff || b[1] !== 0xd8) return send(400, 'bad jpeg');
+      const { thumbsDir } = rollPaths(id);
+      fs.mkdirSync(thumbsDir, { recursive: true });
+      const dest = path.join(thumbsDir, name + '.user.jpg');
+      const tmp = dest + '.' + randomUUID() + '.tmp';
+      fs.writeFileSync(tmp, b, { mode: 0o600 });
+      fs.renameSync(tmp, dest);
+      return send(200, JSON.stringify({ ok: true, size: b.length }), TY.json);
     }
     if (u.pathname === '/sync/delete' && q.method === 'POST') {
       const id = u.searchParams.get('id') || '';
@@ -428,6 +458,8 @@ async function handle(q, s, isPublic) {
         m.photos[name].size = bytes;
         m.photos[name].hasRaw = true;
         writeRollMeta(id, m);
+        const { thumbsDir } = rollPaths(id);
+        positivePreview(dest, thumbsDir, name).catch(() => {});
         return send(200, JSON.stringify({ ok: true, size: bytes }), TY.json);
       }
       if (!fs.existsSync(dest)) return send(404, 'no raw');
