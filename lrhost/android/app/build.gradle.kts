@@ -18,7 +18,11 @@ val appVersionCode = providers.gradleProperty("NEGATIVES_VERSION_CODE")
 
 android {
     namespace = "local.lrhost.negatives"
-    compileSdk = 37
+    compileSdk {
+        version = release(37) {
+            minorApiLevel = 2
+        }
+    }
 
     defaultConfig {
         applicationId = "local.lrhost.negatives"

@@ -37,10 +37,6 @@ jobs:
           [ -n "$NDK_PKG" ] || NDK_PKG="ndk;27.2.12479018"
           echo "Installing: $PLAT $BT $NDK_PKG cmake;3.22.1"
           sdkmanager "$PLAT" "$BT" "$NDK_PKG" "cmake;3.22.1"
-          # Ensure platforms/android-37 resolves if SDK installed platforms/android-37.0
-          if [ ! -d "$ANDROID_SDK_ROOT/platforms/android-37" ] && [ -d "$ANDROID_SDK_ROOT/platforms/android-37.0" ]; then
-            ln -s android-37.0 "$ANDROID_SDK_ROOT/platforms/android-37"
-          fi
           NDK_VER=${NDK_PKG#ndk;}
           echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/$NDK_VER" >> "$GITHUB_ENV"
           echo "ANDROID_BUILD_TOOLS=$ANDROID_SDK_ROOT/build-tools/${BT#build-tools;}" >> "$GITHUB_ENV"
