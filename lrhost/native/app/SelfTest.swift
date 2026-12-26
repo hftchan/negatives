@@ -194,7 +194,7 @@ import SwiftUI
       let file = try need().src.file, name = "DSCF0001.raf", folder = Model.dir("d/raw/synctest"), fm = FileManager.default
       m.syncTesting = true
       defer { m.syncTesting = false; m.path = [] }
-      func wipe() async {
+      @MainActor func wipe() async {
         if let r = m.rolls.first(where: { $0.id == "synctest" }) { m.delete(r) }
         _ = try? await SyncClient.request(method: "POST", path: "/sync/delete?id=synctest", body: Data())
       }
