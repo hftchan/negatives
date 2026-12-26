@@ -245,9 +245,30 @@ import SwiftUI
         _ = await b.upload?.value
         let (_, data) = try await SyncClient.request(path: "/sync/roll?id=synctest")
         let back = try J(parse: data)["photos"][name]["rot"].int == (turned + 1) & 3
+        // an edit from the other device that arrives while this one is still reading the photo
+        var late = false
+        if let q = b.photos.first, let first = edit?.snap {
+          m.prepare([q], ["WhiteBalance": .str("Custom"), "Temperature": .num(4321), "Tint": .num(7)])
+          await until(20) { b.saved[name]?.snap != first }
+          _ = await b.upload?.value
+          m.removeDownloads(b)
+          let emptied = b.photos.isEmpty && b.ghosts == [name] && !fm.fileExists(atPath: folder + "/" + name)
+          try fm.copyItem(atPath: file, toPath: folder + "/" + name)
+          m.scan(b)
+          m.loadLocalPhotos(b)
+          let time = (b.saved[name]?.updatedAt ?? 0) + 1000, rot = (turned + 2) & 3
+          let other: Obj = ["rot": J(rot), "snap": .str(first), "updatedAt": .num(Double(time)), "hasRaw": .bool(true)]
+          let different = b.saved[name]?.snap != first && b.photos.first?.shot == nil
+          m.applyMergedRoll(b, remote: .obj(["id": .str("synctest"), "updatedAt": .num(Double(time)), "photos": .obj([name: .obj(other)])]))
+          await until(60) { b.photos.first?.shot != nil }
+          await pause(1.2)
+          await m.flush()
+          let p = b.photos.first, held = await m.engine.snap([p?.eid ?? 0]).values.first
+          late = emptied && different && p?.rot == rot && held == first && b.saved[name]?.snap == first && b.saved[name]?.updatedAt == time
+        }
         await wipe()
         let gone = await m.syncAll() && !m.rolls.contains { $0.id == "synctest" }
-        return (listed && same && quiet && back && gone, ["listed": .bool(listed), "sameFile": .bool(same), "lookingIsNoEdit": .bool(quiet), "editCameBack": .bool(back), "deleted": .bool(gone),
+        return (listed && same && quiet && back && late && gone, ["listed": .bool(listed), "sameFile": .bool(same), "lookingIsNoEdit": .bool(quiet), "editCameBack": .bool(back), "lateEditWins": .bool(late), "deleted": .bool(gone),
           "sendSeconds": round1(sent / 1000), "fetchSeconds": round1(fetched / 1000), "address": .str(m.server.hasPrefix("https") ? "https" : "http")])
       } catch {
         await wipe()

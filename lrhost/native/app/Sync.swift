@@ -272,6 +272,7 @@ extension Model {
           applyMergedRoll(r, remote: merged)
           for photo in r.photos where !r.cloud.contains(photo.name) {
             guard !r.gone, server == destination, canSync else { return false }
+            if r.uploadAgain { break } // an edit does not wait for the other originals
             guard r.photos.contains(photo) else { continue }
             try await SyncClient.uploadRaw(rollId: r.id, name: photo.name, fileURL: URL(fileURLWithPath: photo.src.file))
             r.cloud.insert(photo.name)
@@ -372,6 +373,8 @@ extension Model {
       return problem("Sync did not finish. " + error.localizedDescription)
     }
   }
+  /// Opening a roll also looks for edits from the other devices.
+  func syncIfOld() { if !Model.testing, phase == .ready, lastSync.map({ Date().timeIntervalSince($0) > 20 }) ?? true { syncNow() } }
   func sortRolls() { rolls.sort { ($0.updatedAt, $0.id) > ($1.updatedAt, $1.id) } }
 
   /// Takes over what is newer on the mini PC, photo by photo.

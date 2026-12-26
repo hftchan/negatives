@@ -137,7 +137,11 @@ final class FilmLabSession {
   func open(_ r: Roll) { guard phase == .ready else { return }; r.opened = true; fetchIfSmall(r); loadLocalPhotos(r) }
   func loadLocalPhotos(_ r: Roll) { let l = r.photos.filter { $0.shot == nil && $0.failed == nil }; for p in l { p.failed = nil; load(p) } }
   @ObservationIgnored private var inFlight = Set<String>(); @ObservationIgnored private var batch = (n: 0, t: 0.0)
-  private func load(_ p: Photo) { guard inFlight.insert(p.id).inserted else { return }; if batch.n == 0 { batch.t = ms() }; batch.n += 1; Keeper.shared.work("load", true); p.roll.coming += 1; let fresh = p.snap == nil, before = p.snap; Task { @MainActor in do { let s = try await engine.add(p.src, rot: fresh ? nil : p.rot, snap: p.snap); if p.roll.gone || !p.roll.photos.contains(p) /* deleted while it was read */ { engine.remove(s.id) } else { p.shot = s; p.rot = s.rot; byID[s.id] = p; if let e = early.removeValue(forKey: s.id) { took(p, e) } else { redraw(p) }; await baseline(p, s.id, before) } } catch { let t = error.localizedDescription; p.failed = t; say("\(p.name): \(t)"); if t.contains("not a camera"), !p.roll.cloud.contains(p.name) { remove(p) } }
+  private func load(_ p: Photo) { guard inFlight.insert(p.id).inserted else { return }; if batch.n == 0 { batch.t = ms() }; batch.n += 1; Keeper.shared.work("load", true); p.roll.coming += 1; let fresh = p.snap == nil, before = p.snap, turned = p.rot; Task { @MainActor in do { let s = try await engine.add(p.src, rot: fresh ? nil : p.rot, snap: p.snap); if p.roll.gone || !p.roll.photos.contains(p) /* deleted while it was read */ { engine.remove(s.id) } else {
+      // an edit from another device, or a turn, that came while the photo was still being read
+      let newer = p.snap != before || (!fresh && p.rot != turned)
+      p.shot = s; if !newer { p.rot = s.rot }; byID[s.id] = p; if let e = early.removeValue(forKey: s.id) { took(p, e) } else { redraw(p) }
+      if newer, let snap = p.snap { try? await engine.restoreEdit(s.id, snap, rotation: p.rot); redraw(p); if current === p { NotificationCenter.default.post(name: .redraw, object: p) }; if changed.contains(p) { keep(p) } } else { await baseline(p, s.id, before) } } } catch { let t = error.localizedDescription; p.failed = t; say("\(p.name): \(t)"); if t.contains("not a camera"), !p.roll.cloud.contains(p.name) { remove(p) } }
       inFlight.remove(p.id); p.roll.coming -= 1; if inFlight.isEmpty { measure("loaded", ["photos": J(batch.n), "ms": J(Int(ms() - batch.t))]); batch = (0, 0); Keeper.shared.work("load", false) } } }
   /// How a photo looks before you touch it. It keeps its old time, so opening a roll never replaces an edit you made on another device.
   @MainActor private func baseline(_ p: Photo, _ id: Int, _ before: String?) async {
@@ -147,7 +151,7 @@ final class FilmLabSession {
       p.snap = snap
       r.saved[p.name] = (p.rot, snap, p.framing, p.versions, p.filmLab, max(1, r.saved[p.name]?.updatedAt ?? 1))
     }
-    if before == nil || snap == nil { keep(p) }
+    if snap == nil || (before == nil && p.snap == snap) { keep(p) }
   }
   func newRoll() -> Roll { let r = Roll(String(Int(Date().timeIntervalSince1970 * 1000), radix: 36) + String((0..<3).map { _ in "abcdefghijklmnopqrstuvwxyz".randomElement()! }), nextName()); r.updatedAt = Model.stamp; rolls.insert(r, at: 0); return r }
   /// files that are already in d/raw/<roll>
