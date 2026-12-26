@@ -16,8 +16,17 @@ import UniformTypeIdentifiers
   var pixels: (Int, Int) { guard let h = shot else { return (0, 0) }; let w = Int(crop.width * Double(h.w)), k = Int(crop.height * Double(h.h)); return rot & 1 == 1 ? (k, w) : (w, k) } }
 @Observable final class Roll: Identifiable, Hashable { let id: String; var name: String; var photos: [Photo] = []; @ObservationIgnored var saved: [String: (rot: Int, snap: String?, framing: Framing, versions: [EditVersion], filmLab: FilmLab.Recipe?, updatedAt: Int64)] = [:]; @ObservationIgnored var gone = false; var coming = 0; var opened = false; var updatedAt: Int64 = 0
   /// photos without their original on this device; what the mini PC has; what is being fetched
-  var ghosts: [String] = [], cloud = Set<String>(), previews: [String: Data] = [:], waiting = Set<String>()
-  @ObservationIgnored var sizes: [String: Int64] = [:], removed: [String: Int64] = [:], queue: [String] = [], download: Task<Bool, Never>?, openNext: String?, paused = false, previewsTried = false
+  var ghosts: [String] = []
+  var cloud = Set<String>()
+  var previews: [String: Data] = [:]
+  var waiting = Set<String>()
+  @ObservationIgnored var sizes: [String: Int64] = [:]
+  @ObservationIgnored var removed: [String: Int64] = [:]
+  @ObservationIgnored var queue: [String] = []
+  @ObservationIgnored var download: Task<Bool, Never>?
+  @ObservationIgnored var openNext: String?
+  @ObservationIgnored var paused = false
+  @ObservationIgnored var previewsTried = false
   @ObservationIgnored var upload: Task<Bool, Never>?
   @ObservationIgnored var uploadAgain = false
   var nameUpdatedAt: Int64 = 0
