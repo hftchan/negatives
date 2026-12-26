@@ -28,13 +28,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - mac: macos-26
-            device: iPhone 15 Pro
-            way: tailnet
-          - mac: macos-15
-            device: iPad Pro 11-inch (M4)
-            way: public
+        include: ${{ fromJSON(inputs.san && '[{"mac":"macos-26","device":"iPhone 15 Pro","way":"tailnet"}]' || '[{"mac":"macos-26","device":"iPhone 15 Pro","way":"tailnet"},{"mac":"macos-15","device":"iPad Pro 11-inch (M4)","way":"public"}]') }}
     runs-on: ${{ matrix.mac }}
     timeout-minutes: 60
     env:

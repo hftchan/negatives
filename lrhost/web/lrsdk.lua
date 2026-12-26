@@ -132,7 +132,7 @@ local LrLogger=function(name) local o={}; for _,l in ipairs{'trace','debug','inf
 local LrSystemInfo={osVersion=function() return cfg.win and 'Windows 11' or 'macOS 15.0' end,architecture=function() return 'x64' end,memSize=function() return 8*2^30 end,numCPUs=function() return 6 end,summaryString=function() return 'host' end,appWindowSize=function() return 1440,900 end,displayInfo=function() return {{width=1440,height=900,hasAppMain=true}} end,is64Bit=function() return true end}
 
 ---- preferences: saved to disk, so the plug-in's own trial and licence records persist ---------
-local function ser(v) local t=type(v) if t=='table' then local o={} local mt=getmetatable(v); for k,x in pairs(mt and mt.__raw or v) do if type(x)~='function' and type(k)~='table' then o[#o+1]='['..ser(k)..']='..ser(x) end end return '{'..table.concat(o,',')..'}' elseif t=='string' then return string.format('%q',v) elseif t=='number' then return v~=v and '0/0' or v==math.huge and '1/0' or v==-math.huge and '-1/0' or string.format('%.17g',v) else return tostring(v) end end
+local function ser(v) local t=type(v) if t=='table' then local o={} local mt=getmetatable(v); for k,x in pairs(mt and mt.__raw or v) do if type(x)~='function' and type(k)~='table' then o[#o+1]='['..ser(k)..']='..ser(x) end end table.sort(o) --[[ the same table always gives the same text ]] return '{'..table.concat(o,',')..'}' elseif t=='string' then return string.format('%q',v) elseif t=='number' then return v~=v and '0/0' or v==math.huge and '1/0' or v==-math.huge and '-1/0' or string.format('%.17g',v) else return tostring(v) end end
 H.ser=ser
 local function loadt(p) local f=loadfile(p); if not f then return {} end return f() or {} end
 H.loadt=loadt

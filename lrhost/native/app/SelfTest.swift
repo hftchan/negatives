@@ -18,6 +18,10 @@ import SwiftUI
   func begin() {
     guard !running, !done else { return }
     running = true
+#if SANITIZED
+    // One mistake on purpose: a report without it would only mean that the detector is not listening.
+    for _ in 0..<2 { Thread.detachNewThread { for _ in 0..<1000 { deliberateRace += 1 } } }
+#endif
     let fm = FileManager.default
     try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
     // A new process has no open editor or loaded photos. Rebuild prerequisites
@@ -189,7 +193,7 @@ import SwiftUI
     ("DNG for Lightroom", { [self] in let p = try need(); var x = ExportOptions(); x.format = .dng; let t = ms(), u = try await m.write(p, x, number: 1), e = ms() - t, d = try Data(contentsOf: u, options: .alwaysMapped); guard let s = CGImageSourceCreateWithData(d as CFData, nil) else { throw Fail("iOS cannot read it") }; let k = CGImageSourceCopyPropertiesAtIndex(s, 0, nil) as? [CFString: Any] ?? [:]; return (k[kCGImagePropertyPixelWidth] != nil, ["ms": J(Int(e)), "MBfile": J(d.count >> 20), "type": .str(CGImageSourceGetType(s) as String? ?? ""), "iosReads": .str("\(k[kCGImagePropertyPixelWidth] ?? 0)x\(k[kCGImagePropertyPixelHeight] ?? 0)")]) }),
     ("The export screen", { [self] in let p = try need(); var o = ExportOptions(); o.format = .jxl; o.store(); m.choosing = p.roll.photos; await shot("8-export"); ExportOptions().store(); await pause(0.5); m.choosing = nil; await pause(0.8); return (true, [:]) }),
     ("Save to Photos", { [self] in let p = try need(), a = await PHPhotoLibrary.requestAuthorization(for: .addOnly); guard a == .authorized || a == .limited else { return (nil, ["note": .str("not allowed: \(a.rawValue)")]) }; var o: Obj = [:], good = true; for f in [Format.jpeg, .heic, .png, .tiff, .jxl, .dng] { var x = ExportOptions(); x.format = f; x.long = 800; let j = ExportJob([p], x, .photos); await m.run(j); let ok = j.failed.isEmpty && j.n == 1; o[f.ext] = .str(ok ? "saved" : j.failed.first ?? "?"); if !ok { good = false } }; return (good, o) }),
-    ("Edits are kept", { [self] in let p = try need(); m.keep(p); await pause(1.2); await until(5) { p.snap != nil }; let f = try J(parse: Data(contentsOf: URL(fileURLWithPath: Model.dir("d/s/selftest.json")))), t = f["photos"][p.name]["snap"].string ?? "", s = try await m.engine.add(p.src, rot: p.rot, snap: t); await pause(0.3); let again = await m.engine.snap([s.id])[s.id]; m.engine.remove(s.id); return (t.count > 10 && again?.sorted() == t.sorted(), ["characters": J(t.count)]) }),
+    ("Edits are kept", { [self] in let p = try need(); m.keep(p); await pause(1.2); await until(5) { p.snap != nil }; let f = try J(parse: Data(contentsOf: URL(fileURLWithPath: Model.dir("d/s/selftest.json")))), t = f["photos"][p.name]["snap"].string ?? "", s = try await m.engine.add(p.src, rot: p.rot, snap: t); await pause(0.3); let again = await m.engine.snap([s.id])[s.id]; m.engine.remove(s.id); return (t.count > 10 && again == t, ["characters": J(t.count)]) }),
     ("Sync with another device", { [self] in
       let file = try need().src.file, name = "DSCF0001.raf", folder = Model.dir("d/raw/synctest"), fm = FileManager.default
       m.syncTesting = true
@@ -221,6 +225,9 @@ import SwiftUI
         guard await m.syncAll(), let b = m.rolls.first(where: { $0.id == "synctest" }) else { throw Fail(m.syncIssue ?? "The roll did not come back") }
         b.paused = true
         let listed = b.ghosts == [name] && b.previews[name].flatMap { UIImage(data: $0) } != nil && b.saved[name]?.rot == turned && b.saved[name]?.snap == edit?.snap
+        m.path = []
+        m.current = nil
+        await pause(0.6)
         await shot("10-cloud-rolls")
         m.path = [.roll(b)]
         m.open(b)
@@ -534,3 +541,6 @@ struct SelfTestPill: View { @State private var t = SelfTest.shared
         else { Button("Send Report Again") { Task { await t.sendProgress() } } }
       }
       ForEach(t.rows) { r in VStack(alignment: .leading, spacing: 3) { HStack { Image(systemName: r.ok == nil ? "minus.circle" : r.ok! ? "checkmark.circle.fill" : "xmark.circle.fill").foregroundStyle(r.ok == nil ? .secondary : r.ok! ? Color.green : .red); Text("\(r.id). \(r.step)"); Spacer(); Text(String(format: "%.1f s", r.took / 1000)).foregroundStyle(.secondary).monospacedDigit() }.font(.subheadline); Text(r.info.keys.map { k in k + " " + (r.info[k]!.string ?? r.info[k]!.text) }.joined(separator: " · ")).font(.caption2).foregroundStyle(.secondary) } } }.navigationTitle("Self-Test").navigationBarTitleDisplayMode(.inline).toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { t.open = false } } } } } } } }
+#if SANITIZED
+var deliberateRace = 0
+#endif
