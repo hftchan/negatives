@@ -463,10 +463,7 @@ async function handle(q, s, isPublic) {
         return send(200, JSON.stringify({ ok: true, size: bytes }), TY.json);
       }
       if (!fs.existsSync(dest)) return send(404, 'no raw');
-      const st = fs.statSync(dest);
-      s.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': st.size, 'cache-control': 'no-cache' });
-      if (q.method === 'HEAD') return s.end();
-      return fs.createReadStream(dest).pipe(s);
+      return streamFile(q, s, dest, 'application/octet-stream');
     }
 
     // ---- Existing Plug-in / Asset Endpoints ----
@@ -554,8 +551,8 @@ async function handle(q, s, isPublic) {
     if (m && cfg.files && !m[1].startsWith('.')) {
       const f = path.join(cfg.files, m[1]);
       if (!fs.existsSync(f)) return send(404, 'not found');
-      s.writeHead(200, { 'content-type': 'application/octet-stream', 'content-length': fs.statSync(f).size, 'content-disposition': `attachment; filename="${m[1]}"` });
-      return fs.createReadStream(f).pipe(s);
+      const mime = m[1].endsWith('.apk') ? 'application/vnd.android.package-archive' : 'application/octet-stream';
+      return streamFile(q, s, f, mime, `attachment; filename="${m[1]}"`);
     }
     const f = path.join(web, u.pathname === '/' ? 'index.html' : path.normalize(decodeURIComponent(u.pathname)));
     if (!f.startsWith(web) || !fs.existsSync(f) || !fs.statSync(f).isFile()) return send(404, 'not found');
@@ -566,9 +563,34 @@ async function handle(q, s, isPublic) {
   }
 }
 
+function streamFile(q, s, filePath, contentType, disposition) {
+  const st = fs.statSync(filePath);
+  const size = st.size;
+  q.socket?.setNoDelay?.(true);
+  const base = { 'content-type': contentType, 'accept-ranges': 'bytes', 'cache-control': 'no-cache' };
+  if (disposition) base['content-disposition'] = disposition;
+  const range = q.headers.range;
+  if (range && /^bytes=\d*-\d*$/.test(range)) {
+    const [a, b] = range.slice(6).split('-');
+    const start = a ? parseInt(a, 10) : Math.max(0, size - parseInt(b, 10));
+    const end = b && a ? Math.min(size - 1, parseInt(b, 10)) : size - 1;
+    if (isNaN(start) || isNaN(end) || start > end || start >= size) {
+      s.writeHead(416, { 'content-range': `bytes */${size}` });
+      return s.end();
+    }
+    s.writeHead(206, { ...base, 'content-range': `bytes ${start}-${end}/${size}`, 'content-length': end - start + 1 });
+    if (q.method === 'HEAD') return s.end();
+    return fs.createReadStream(filePath, { start, end, highWaterMark: 256 * 1024 }).pipe(s);
+  }
+  s.writeHead(200, { ...base, 'content-length': size });
+  if (q.method === 'HEAD') return s.end();
+  return fs.createReadStream(filePath, { highWaterMark: 256 * 1024 }).pipe(s);
+}
+
 const privServer = http.createServer((q, s) => handle(q, s, false));
 privServer.requestTimeout = 0;
 privServer.setTimeout(0);
+privServer.on('connection', sock => sock.setNoDelay(true));
 privServer.listen(cfg.port || 8790, cfg.host, () => {
   console.log(`private http://${cfg.host}:${cfg.port || 8790}`);
 });
@@ -577,6 +599,7 @@ if (cfg.publicPort) {
   const pubServer = http.createServer((q, s) => handle(q, s, true));
   pubServer.requestTimeout = 0;
   pubServer.setTimeout(0);
+  pubServer.on('connection', sock => sock.setNoDelay(true));
   pubServer.listen(cfg.publicPort, '127.0.0.1', () => {
     console.log(`public-funnel http://127.0.0.1:${cfg.publicPort}/<token>`);
   });
