@@ -61,6 +61,7 @@ final class BackgroundTransfer: NSObject, URLSessionDownloadDelegate, @unchecked
     let e = error as NSError
     if e.domain == NSCocoaErrorDomain && (e.code == 4097 || e.code == 4099) { return true }
     if e.domain == NSURLErrorDomain && (
+      e.code == NSURLErrorUnknown ||
       e.code == NSURLErrorBackgroundSessionWasDisconnected ||
       e.code == NSURLErrorBackgroundSessionInUseByAnotherProcess ||
       e.code == NSURLErrorBackgroundSessionRequiresSharedContainer
