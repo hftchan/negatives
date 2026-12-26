@@ -1,0 +1,1782 @@
+package local.lrhost.negatives.state
+
+import android.content.Context
+import android.content.Intent
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import android.graphics.Matrix
+import android.net.Uri
+import android.provider.OpenableColumns
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateListOf
+import androidx.compose.runtime.mutableStateMapOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.core.content.FileProvider
+import androidx.documentfile.provider.DocumentFile
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Semaphore
+import kotlinx.coroutines.sync.withPermit
+import kotlinx.coroutines.withContext
+import local.lrhost.negatives.BuildConfig
+import local.lrhost.negatives.engine.*
+import local.lrhost.negatives.service.TransferService
+import org.json.JSONArray
+import org.json.JSONObject
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.nio.ByteBuffer
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.math.max
+
+data class SavedEdit(
+    val rot: Int = 0,
+    val snap: String? = null,
+    val framing: Framing = Framing(),
+    val versions: List<EditVersion> = emptyList(),
+    val filmLab: FilmLab.Recipe? = null,
+    val updatedAt: Long = 0L
+)
+
+class PhotoModel(val roll: RollModel, val name: String, dataDir: String) {
+    val id: String = "${roll.id}/$name"
+    val src = PhotoSource("$dataDir/d/raw/${roll.id}/$name", "$dataDir/d/c/${roll.id}/$name")
+    val title: String get() = name.substringBeforeLast('.')
+
+    var shot by mutableStateOf<LoadedShot?>(null)
+    var settings by mutableStateOf(JSONObject().put("CropLeft", 0.0).put("CropRight", 1.0).put("CropTop", 0.0).put("CropBottom", 1.0))
+    var version by mutableIntStateOf(0)
+    var rot by mutableIntStateOf(0)
+    var snap: String? = null
+    var framing by mutableStateOf(Framing())
+    var versions by mutableStateOf<List<EditVersion>>(emptyList())
+    var filmLab by mutableStateOf<FilmLab.Recipe?>(null)
+    var thumb by mutableStateOf<Bitmap?>(null)
+    var done by mutableStateOf(false)
+    var failed by mutableStateOf<String?>(null)
+    var cachedPlan: Pair<Int, DevelopPlan>? = null
+    var thumbUploadedVersion = -1
+    var dirty = false
+
+    val eid: Int? get() = shot?.id
+    val crop: DoubleArray get() = cropBox(settings)
+    val pixels: Pair<Int, Int>
+        get() {
+            val h = shot ?: return Pair(0, 0)
+            val b = crop
+            val w = ((b[2] - b[0]) * h.w).toInt()
+            val k = ((b[3] - b[1]) * h.h).toInt()
+            return if ((rot and 1) == 1) Pair(k, w) else Pair(w, k)
+        }
+}
+
+class RollModel(val id: String, name: String) {
+    var name by mutableStateOf(name)
+    val photos = mutableStateListOf<PhotoModel>()
+    val ghosts = mutableStateListOf<String>()
+    val cloud = mutableStateMapOf<String, Boolean>()
+    val previews = mutableStateMapOf<String, Bitmap>()
+    val previewBytes = ConcurrentHashMap<String, ByteArray>()
+    val waiting = mutableStateMapOf<String, Boolean>()
+    val saved = ConcurrentHashMap<String, SavedEdit>()
+    val sizes = ConcurrentHashMap<String, Long>()
+    val removed = ConcurrentHashMap<String, Long>()
+
+    var coming by mutableIntStateOf(0)
+    var opened = false
+    var gone = false
+    var updatedAt by mutableLongStateOf(0L)
+    var nameUpdatedAt: Long = 0L
+    var paused by mutableStateOf(false)
+    var previewsTried = false
+    var downloadBatchTotal by mutableIntStateOf(0)
+    var downloadBatchDone by mutableIntStateOf(0)
+    var openNext: String? = null
+    val queue = ArrayDeque<String>()
+    var downloadJob: Job? = null
+    var uploadJob: Job? = null
+    var uploadAgain = false
+
+    val doneCount: Int get() = photos.count { it.done }
+    val totalCount: Int get() = photos.size + ghosts.size
+}
+
+class FilmLabSession(val photos: List<PhotoModel>) {
+    val backups: Map<String, Triple<String, FilmLab.Recipe?, Boolean>> = photos.associate {
+        it.id to Triple(it.settings.toString(), it.filmLab, it.done)
+    }
+}
+
+class PlugNode(j: JSONObject, val window: PlugWindow) {
+    val id: Int = j.optInt("id", 0)
+    val kind: String = j.optString("kind", "")
+    val sliderKey: String? = j.optString("sliderKey", "").takeIf { it.isNotEmpty() }
+    val kids: List<PlugNode> = (j.optJSONArray("kids") ?: JSONArray()).let { arr ->
+        (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let { c -> PlugNode(c, window) } }
+    }
+    val tap: Boolean = j.optBoolean("tap", false)
+    val bold: Boolean = j.optString("font", "").contains("bold")
+    val integral: Boolean = j.optBoolean("integral", false)
+    val immediate: Boolean = j.optBoolean("immediate", false)
+    val fill: Boolean = j.optBoolean("fill", false)
+    val chars: Double = j.optDouble("chars", 0.0)
+
+    var state by mutableStateOf(JSONObject())
+    var sliderValue by mutableStateOf(0.0)
+    var textValue by mutableStateOf("")
+    var held = false
+    var pendingSlide: Double? = null
+    var slideBusy = false
+
+    init { window.nodes[id] = this }
+
+    val hidden: Boolean get() = state.optBoolean("hidden", false)
+    val off: Boolean get() = state.optBoolean("off", false)
+    val title: String get() = state.optString("title", "")
+    val index: Int get() = state.optInt("index", 1)
+    val tip: String? get() = state.optString("tip", "").takeIf { it.isNotEmpty() }
+    val on: Boolean get() = state.optBoolean("on", false)
+    val minVal: Double get() = state.optDouble("min", 0.0)
+    val maxVal: Double get() = max(minVal + 1e-6, state.optDouble("max", 1.0))
+
+    fun press() = window.engine.tap(id)
+    fun send(v: Any?) = window.engine.setControl(id, v)
+
+    fun slide(v: Double, scope: CoroutineScope) {
+        val nv = if (integral) Math.round(v).toDouble() else v
+        if (nv == sliderValue) return
+        sliderValue = nv
+        pendingSlide = nv
+        if (slideBusy) return
+        slideBusy = true
+        scope.launch {
+            try {
+                while (!window.closed) {
+                    val next = pendingSlide ?: break
+                    pendingSlide = null
+                    window.engine.setControlNow(id, next)
+                }
+                if (!held && !window.closed) window.engine.callLua("LR.sliding=0")
+            } finally {
+                slideBusy = false
+            }
+        }
+    }
+
+    fun endSlide() {
+        held = false
+        if (!slideBusy) window.engine.callLua("LR.sliding=0")
+    }
+}
+
+class PlugWindow(j: JSONObject, val engine: NativeEngine) {
+    val uid: String = UUID.randomUUID().toString()
+    val title: String = j.optString("title", "")
+    val action: String = j.optString("action", "OK")
+    val cancel: String = j.optString("cancel", "")
+    val other: String = j.optString("other", "")
+    val nodes = HashMap<Int, PlugNode>()
+    val root: PlugNode = PlugNode(j.optJSONObject("root") ?: JSONObject(), this)
+    val accessory: PlugNode? = j.optJSONObject("accessory")?.let { PlugNode(it, this) }
+    val isPanel: Boolean = nodes.values.count { it.kind == "slider" } > 3
+    var closed = false
+    var rev by mutableIntStateOf(0)
+
+    fun update(list: JSONArray) {
+        for (i in 0 until list.length()) {
+            val o = list.optJSONObject(i) ?: continue
+            val n = nodes[o.optInt("id", -1)] ?: continue
+            n.state = o
+            if (n.kind == "slider") {
+                if (!n.held && !n.slideBusy && n.pendingSlide == null) n.sliderValue = o.optDouble("value", 0.0)
+            } else if (o.has("value") && o.opt("value") is String) {
+                n.textValue = o.optString("value", "")
+            }
+        }
+        rev++
+    }
+
+    val outerTabs: PlugNode?
+        get() {
+            var n: PlugNode = root
+            while (n.kind == "column" || n.kind == "view") {
+                val visible = n.kids.filter { !it.hidden }
+                if (visible.size != 1) return null
+                n = visible[0]
+            }
+            return if (n.kind == "tab_view") n else null
+        }
+
+    fun visibleSliders(): List<Pair<PlugNode, SliderPreset.Entry>> {
+        val out = ArrayList<Pair<PlugNode, SliderPreset.Entry>>()
+        fun visit(n: PlugNode) {
+            if (n.hidden || n.off) return
+            if (n.kind == "tab_view") {
+                n.kids.getOrNull(n.index - 1)?.let(::visit)
+                return
+            }
+            val k = n.sliderKey
+            if (!k.isNullOrEmpty() && n.minVal < n.maxVal && n.sliderValue in n.minVal..n.maxVal) {
+                out.add(Pair(n, SliderPreset.Entry(k, n.minVal, n.maxVal, n.sliderValue)))
+            }
+            n.kids.forEach(::visit)
+        }
+        visit(root)
+        val counts = out.groupingBy { it.second.key }.eachCount()
+        return out.filter { counts[it.second.key] == 1 }
+    }
+}
+
+data class AskDialog(val id: String, val title: String, val text: String, val buttons: List<Pair<String, String>>)
+data class AllowDialog(val id: Int, val host: String)
+data class ExportProgressState(
+    val photos: List<PhotoModel>,
+    val options: ExportOptions,
+    val destination: ExportDestination,
+    val safTreeUri: Uri? = null
+) {
+    var done by mutableIntStateOf(0)
+    var totalBytes by mutableLongStateOf(0L)
+    val failed = mutableStateListOf<String>()
+    val files = mutableStateListOf<File>()
+    var finished by mutableStateOf(false)
+    var stopRequested by mutableStateOf(false)
+    var activeLanes by mutableIntStateOf(0)
+}
+
+enum class ExportDestination { GALLERY, FOLDER, SHARE }
+
+sealed class AppPhase {
+    data object Starting : AppPhase()
+    data object Ready : AppPhase()
+    data object Address : AppPhase()
+    data class Failed(val message: String) : AppPhase()
+}
+
+data class HardwareBenchResult(
+    val memcpyGBps: Double,
+    val rawDecodeMs: Long?,
+    val gpuFps: Double,
+    val pageSizeKB: Int,
+    val totalRamGB: Double,
+    val availRamGB: Double,
+    val thermal: String
+)
+
+class NegativesAppState(val context: Context) {
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    val hw = HardwareProfile(context)
+    val dataDir = File(context.filesDir, "Negatives").absolutePath
+    private val prefs = context.getSharedPreferences("negatives_prefs", Context.MODE_PRIVATE)
+
+    var engine: NativeEngine? = null
+        private set
+
+    var phase by mutableStateOf<AppPhase>(AppPhase.Starting)
+    val rolls = mutableStateListOf<RollModel>()
+    var activeRoll by mutableStateOf<RollModel?>(null)
+    var currentPhoto by mutableStateOf<PhotoModel?>(null)
+    var filmLabSession by mutableStateOf<FilmLabSession?>(null)
+    val plugWindows = mutableStateListOf<PlugWindow>()
+    var toast by mutableStateOf<String?>(null)
+    var plugBusy by mutableStateOf(false)
+    var plugProgress by mutableStateOf("")
+    var pluginReady by mutableStateOf(false)
+    var online by mutableStateOf(false)
+    var showSettings by mutableStateOf(false)
+    var exportChoosing by mutableStateOf<List<PhotoModel>?>(null)
+    var exportJob by mutableStateOf<ExportProgressState?>(null)
+    var askDialog by mutableStateOf<AskDialog?>(null)
+    var allowDialog by mutableStateOf<AllowDialog?>(null)
+    var syncIssue by mutableStateOf<String?>(null)
+    var syncingRolls by mutableStateOf(false)
+    var lastSyncMs by mutableLongStateOf(0L)
+    var dcpCount by mutableIntStateOf(0)
+    var looksTotal by mutableIntStateOf(0)
+    var looksCached by mutableIntStateOf(0)
+    var syncingOffline by mutableStateOf(false)
+    val downloadingRolls = mutableStateMapOf<String, Boolean>()
+    var gpuRedrawTick by mutableIntStateOf(0)
+    var benchResult by mutableStateOf<HardwareBenchResult?>(null)
+    var benchRunning by mutableStateOf(false)
+
+    // User preferences (synced with Mini PC & local Android extras)
+    var engineMode by mutableStateOf(ConversionEngine.fromLabel(prefs.getString("conversionEngine", ConversionEngine.BUILTIN.label)))
+    var offlineMode by mutableStateOf(prefs.getBoolean("offlineMode", false))
+    var showFilmstrip by mutableStateOf(prefs.getBoolean("editor.strip", true))
+    var cropGrid by mutableStateOf(CropGrid.fromLabel(prefs.getString("editor.grid", CropGrid.THIRDS.label)))
+    var dynamicColor by mutableStateOf(prefs.getBoolean("android.dynamicColor", false))
+    var watchFolderUri by mutableStateOf(prefs.getString("android.watchFolder", null))
+    var exportOptions by mutableStateOf(ExportOptions.fromJson(prefs.getString("export", null)?.let { runCatching { JSONObject(it) }.getOrNull() }))
+    var sliderPresets by mutableStateOf(loadSliderPresets())
+    var serverAddress by mutableStateOf("")
+
+    val editingFilm: Boolean get() = plugWindows.isNotEmpty() || filmLabSession != null
+    val activePanel: PlugWindow? get() = if (currentPhoto == null) null else plugWindows.firstOrNull { it.isPanel }
+    val activeSheet: PlugWindow? get() = plugWindows.lastOrNull { !it.isPanel || currentPhoto == null }
+    val canSync: Boolean get() = !offlineMode && serverAddress.isNotEmpty()
+
+    private val byId = ConcurrentHashMap<Int, PhotoModel>()
+    private val earlySettings = ConcurrentHashMap<Int, JSONObject>()
+    private val inFlightLoad = ConcurrentHashMap.newKeySet<String>()
+    private val changedPhotos = ConcurrentHashMap.newKeySet<PhotoModel>()
+    private val saveJobs = ConcurrentHashMap<String, Job>()
+    private val looksCache = ConcurrentHashMap<String, FilmLook?>()
+    private val deletedRolls = ConcurrentHashMap<String, Long>()
+    private var toastJob: Job? = null
+    private var started = false
+    private var convertSet: List<PhotoModel> = emptyList()
+
+    // Callback wired by EditorScreen to push GPU texture uploads / drops
+    var onGpuUpload: ((String, Pic, Int) -> Unit)? = null
+    var onGpuDrop: ((String) -> Unit)? = null
+
+    init {
+        loadDeletedRolls()
+    }
+
+    private fun readBundledMiniPc(): String {
+        val assetAddr = runCatching {
+            context.assets.open("minipc.txt").bufferedReader().readText().trim()
+        }.getOrDefault("")
+        return assetAddr.ifEmpty { BuildConfig.DEFAULT_MINIPC }
+    }
+
+    fun start() {
+        if (started) return
+        started = true
+        phase = AppPhase.Starting
+        File(dataDir).mkdirs()
+        if (NativeBridge.loaded) {
+            NativeBridge.nativeNetStart(dataDir, readBundledMiniPc(), 0)
+            if (offlineMode) NativeBridge.nativeNetOffline(1)
+            serverAddress = NativeBridge.nativeNetServer()
+        }
+        engine = NativeEngine(dataDir, hw) { onEngineEvent(it) }
+        restoreLocalRolls()
+
+        scope.launch {
+            val hostLua = context.assets.open("host.lua").readBytes()
+            val sdkLua = context.assets.open("lrsdk.lua").readBytes()
+            val hasBundle = NativeBridge.loaded && NativeBridge.nativeNetCached("/bundle") != 0
+            val eng = engine!!
+            if (serverAddress.isEmpty() && !hasBundle) {
+                if (engineMode == ConversionEngine.BUILTIN) {
+                    runCatching { eng.startStandalone(hostLua, sdkLua) }
+                        .onSuccess {
+                            pluginReady = eng.pluginReady
+                            phase = AppPhase.Ready
+                            dcpCount = eng.dcpPackCount
+                            loadInitialLocalThumbs()
+                        }
+                        .onFailure { phase = AppPhase.Failed(it.message ?: "Start failed") }
+                } else {
+                    phase = AppPhase.Address
+                }
+                return@launch
+            }
+            val res = runCatching { eng.start(hostLua, sdkLua) }
+            if (res.isSuccess) {
+                pluginReady = eng.pluginReady
+                phase = AppPhase.Ready
+                dcpCount = eng.dcpPackCount
+                loadInitialLocalThumbs()
+                stockOfflinePack()
+                syncAll()
+                resumePersistedDownloads()
+            } else {
+                // Always allow Built-in Film Lab standalone fallback!
+                val fb = runCatching { eng.startStandalone(hostLua, sdkLua) }
+                if (fb.isSuccess) {
+                    pluginReady = eng.pluginReady
+                    phase = AppPhase.Ready
+                    dcpCount = eng.dcpPackCount
+                    loadInitialLocalThumbs()
+                    if (canSync) { syncAll(); resumePersistedDownloads() }
+                } else {
+                    val msg = res.exceptionOrNull()?.message ?: "Start failed"
+                    phase = if (msg == "address") AppPhase.Address else AppPhase.Failed(msg)
+                }
+            }
+        }
+    }
+
+    fun setEngine(mode: ConversionEngine) {
+        engineMode = mode
+        prefs.edit().putString("conversionEngine", mode.label).apply()
+        if (mode == ConversionEngine.BUILTIN && phase != AppPhase.Ready) {
+            started = false
+            start()
+        }
+    }
+
+    fun setOffline(on: Boolean) {
+        offlineMode = on
+        prefs.edit().putBoolean("offlineMode", on).apply()
+        if (NativeBridge.loaded) {
+            NativeBridge.nativeNetOffline(if (on) 1 else 0)
+            if (!on) NativeBridge.nativeNetFlush()
+        }
+        if (!on) syncNow()
+    }
+
+    fun setStripVisible(on: Boolean) {
+        showFilmstrip = on
+        prefs.edit().putBoolean("editor.strip", on).putLong("prefTs.editor.strip", System.currentTimeMillis()).apply()
+        syncNow()
+    }
+    fun setGrid(g: CropGrid) {
+        cropGrid = g
+        prefs.edit().putString("editor.grid", g.label).putLong("prefTs.editor.grid", System.currentTimeMillis()).apply()
+        syncNow()
+    }
+    fun setDynamicAccent(on: Boolean) { dynamicColor = on; prefs.edit().putBoolean("android.dynamicColor", on).apply() }
+    fun updateExportOptions(o: ExportOptions) {
+        exportOptions = o
+        prefs.edit().putString("export", o.toJson().toString()).putLong("prefTs.export", System.currentTimeMillis()).apply()
+    }
+
+    fun setServer(addr: String): Boolean {
+        val clean = addr.trim()
+        if (!NativeBridge.loaded || NativeBridge.nativeNetSet(clean) == 0) return false
+        serverAddress = NativeBridge.nativeNetServer()
+        if (phase != AppPhase.Ready || !pluginReady) {
+            started = false
+            start()
+        } else {
+            syncNow(verbose = true)
+        }
+        return true
+    }
+
+    fun say(text: String) {
+        toast = text
+        toastJob?.cancel()
+        toastJob = scope.launch {
+            delay((2500L + text.length * 35L).coerceAtMost(7000L))
+            toast = null
+        }
+    }
+
+    // ---- Restore, Scan, Load, Thumbnails ----
+    private fun restoreLocalRolls() {
+        val sDir = File("$dataDir/d/s")
+        sDir.listFiles()?.filter { it.name.endsWith(".json") }?.sortedBy { it.name }?.forEach { f ->
+            val j = runCatching { JSONObject(f.readText()) }.getOrNull() ?: return@forEach
+            val id = j.optString("id", "").takeIf { it.isNotEmpty() } ?: return@forEach
+            val r = RollModel(id, j.optString("name", "Roll"))
+            r.updatedAt = j.optLong("updatedAt", 0L)
+            r.nameUpdatedAt = j.optLong("nameUpdatedAt", 0L)
+            j.optJSONObject("photos")?.let { po ->
+                for (k in po.keys()) {
+                    val v = po.optJSONObject(k) ?: continue
+                    val del = v.optLong("deletedAt", 0L)
+                    if (del > 0L) { r.removed[k] = del; continue }
+                    r.saved[k] = SavedEdit(
+                        rot = v.optInt("rot", 0),
+                        snap = v.optString("snap", "").takeIf { it.isNotEmpty() && !v.isNull("snap") },
+                        framing = Framing(v.optDouble("angle", 0.0), v.optDouble("stretch", 0.0)),
+                        versions = EditVersion.listFromJsonString(v.optString("versions", "")),
+                        filmLab = v.optString("filmLab", "").takeIf { it.isNotEmpty() }?.let { runCatching { FilmLab.Recipe.fromJson(JSONObject(it)) }.getOrNull() },
+                        updatedAt = v.optLong("updatedAt", 0L)
+                    )
+                }
+            }
+            rolls.add(r)
+            loadCachedPreviews(r)
+        }
+        File("$dataDir/d/raw").listFiles()?.filter { it.isDirectory && !it.name.startsWith(".") }?.sortedBy { it.name }?.forEach { d ->
+            if (rolls.none { it.id == d.name }) rolls.add(RollModel(d.name, nextRollName()))
+        }
+        for (r in rolls.toList()) {
+            File("$dataDir/d/raw/${r.id}").listFiles()?.filter { it.name.startsWith(".") }?.forEach { it.delete() }
+            scanRoll(r)
+            if (r.photos.isEmpty() && r.saved.isEmpty()) deleteRollLocal(r)
+        }
+        sortRolls()
+    }
+
+    private fun nextRollName(): String {
+        var n = 1
+        while (rolls.any { it.name == "Roll $n" }) n++
+        return "Roll $n"
+    }
+
+    fun newRoll(customName: String? = null): RollModel {
+        val rand = (1..3).map { ('a'..'z').random() }.joinToString("")
+        val id = java.lang.Long.toString(System.currentTimeMillis(), 36) + rand
+        val r = RollModel(id, customName?.takeIf { it.isNotBlank() } ?: nextRollName())
+        r.updatedAt = System.currentTimeMillis()
+        rolls.add(0, r)
+        return r
+    }
+
+    fun sortRolls() {
+        val sorted = rolls.sortedWith(compareByDescending<RollModel> { it.updatedAt }.thenByDescending { it.id })
+        rolls.clear(); rolls.addAll(sorted)
+    }
+
+    fun scanRoll(r: RollModel): List<PhotoModel> {
+        val have = r.photos.mapTo(HashSet()) { it.name }
+        val dir = File("$dataDir/d/raw/${r.id}")
+        val newList = dir.listFiles()?.filter { it.isFile && !it.name.startsWith(".") && !have.contains(it.name) }?.map { f ->
+            val p = PhotoModel(r, f.name, dataDir)
+            r.saved[f.name]?.let { s ->
+                p.rot = s.rot; p.snap = s.snap; p.framing = s.framing; p.versions = s.versions; p.filmLab = s.filmLab
+            }
+            val jpg = File("${p.src.cache}.jpg")
+            if (jpg.exists()) p.thumb = runCatching { BitmapFactory.decodeFile(jpg.path) }.getOrNull()
+            p.done = p.snap?.let(::isConvertedSnap) ?: false
+            p
+        } ?: emptyList()
+        if (newList.isNotEmpty()) {
+            val combined = (r.photos + newList).sortedWith(compareBy { it.name.lowercase() })
+            r.photos.clear(); r.photos.addAll(combined)
+            for (p in newList) {
+                r.removed.remove(p.name)?.let { t -> r.saved[p.name] = SavedEdit(updatedAt = t + 1) }
+            }
+        }
+        tallyGhosts(r)
+        return newList
+    }
+
+    fun tallyGhosts(r: RollModel) {
+        val here = r.photos.mapTo(HashSet()) { it.name }
+        val list = r.saved.keys.filter { !here.contains(it) }.sortedBy { it.lowercase() }
+        if (r.ghosts.toList() != list) {
+            if (list.any { !r.previews.containsKey(it) }) r.previewsTried = false
+            r.ghosts.clear(); r.ghosts.addAll(list)
+        }
+    }
+
+    private fun loadInitialLocalThumbs() {
+        for (r in rolls) if (r.photos.any { it.thumb == null }) loadLocalPhotos(r)
+    }
+
+    fun openRoll(r: RollModel) {
+        if (phase != AppPhase.Ready) return
+        r.opened = true
+        if (!r.paused && missingBytes(r) < 1_600_000_000L && missingCloudNames(r).isNotEmpty()) {
+            fetchOriginals(r)
+        }
+        loadLocalPhotos(r)
+        if (r.ghosts.any { !r.previews.containsKey(it) }) scope.launch { fetchPreviews(r) }
+    }
+
+    fun loadLocalPhotos(r: RollModel) {
+        for (p in r.photos) if (p.shot == null && p.failed == null) loadPhoto(p)
+    }
+
+    private fun loadPhoto(p: PhotoModel) {
+        val eng = engine ?: return
+        if (!inFlightLoad.add(p.id)) return
+        p.roll.coming++
+        val fresh = p.snap == null; val before = p.snap; val turned = p.rot
+        scope.launch {
+            try {
+                val s = eng.add(p.src, if (fresh) null else p.rot, p.snap)
+                if (p.roll.gone || !p.roll.photos.contains(p)) {
+                    eng.remove(s.id)
+                } else {
+                    val newer = p.snap != before || (!fresh && p.rot != turned)
+                    p.shot = s
+                    if (!newer) p.rot = s.rot
+                    byId[s.id] = p
+                    val early = earlySettings.remove(s.id)
+                    if (early != null) applySettingsFromPlugin(p, early) else redrawThumb(p)
+                    if (newer && p.snap != null) {
+                        runCatching { eng.restoreEdit(s.id, p.snap!!, p.rot) }
+                        redrawThumb(p)
+                    } else {
+                        baselinePhoto(p, s.id, before)
+                    }
+                }
+            } catch (e: Throwable) {
+                val msg = e.message ?: "Could not open photo"
+                p.failed = msg
+                say("${p.name}: $msg")
+            } finally {
+                inFlightLoad.remove(p.id)
+                p.roll.coming = (p.roll.coming - 1).coerceAtLeast(0)
+            }
+        }
+    }
+
+    private suspend fun baselinePhoto(p: PhotoModel, id: Int, before: String?) {
+        val eng = engine ?: return
+        val snap = eng.snap(listOf(id))[id]
+        if (p.roll.gone) return
+        if (snap != null && p.snap == before) {
+            p.snap = snap
+            val oldTs = p.roll.saved[p.name]?.updatedAt ?: 1L
+            p.roll.saved[p.name] = SavedEdit(p.rot, snap, p.framing, p.versions, p.filmLab, max(1L, oldTs))
+        }
+        if (snap == null || (before == null && p.snap == snap)) keepPhoto(p)
+    }
+
+    /** Pixel 6 Pro 12 GB RAM superpower: predictively pre-decode neighbor frames N-2..N+2 into GPU VRAM! */
+    fun prefetchNeighbors(photo: PhotoModel) {
+        val radius = hw.neighborPrefetchRadius
+        if (radius <= 0) return
+        val list = photo.roll.photos
+        val idx = list.indexOf(photo)
+        if (idx < 0) return
+        val eng = engine ?: return
+        val targets = (1..radius).flatMap { d -> listOfNotNull(list.getOrNull(idx + d), list.getOrNull(idx - d)) }
+        scope.launch(Dispatchers.IO) {
+            for (q in targets) {
+                if (q.shot == null || q.roll.gone) continue
+                runCatching {
+                    val pic = eng.pixelsBig(q.src)
+                    withContext(Dispatchers.Main) { onGpuUpload?.invoke(q.id, pic, 2) }
+                }
+            }
+        }
+    }
+
+    fun planFor(p: PhotoModel): DevelopPlan? {
+        p.cachedPlan?.let { (ver, pl) -> if (ver == p.version) return pl }
+        val h = p.shot ?: return null
+        val u = lookId(p.settings)
+        if (u.isNotEmpty() && !looksCache.containsKey(u)) {
+            looksCache[u] = null
+            val stCopy = JSONObject(p.settings.toString())
+            scope.launch {
+                val l = engine?.lookFor(stCopy)
+                looksCache[u] = l
+                for (q in byId.values) if (lookId(q.settings) == u) { q.cachedPlan = null; q.version++; redrawThumb(q) }
+                gpuRedrawTick++
+            }
+        }
+        val pl = DevelopPlan(h.profile, h.neutral, p.settings, looksCache[u])
+        p.cachedPlan = Pair(p.version, pl)
+        return pl
+    }
+
+    fun redrawThumb(p: PhotoModel) {
+        if (p.dirty || p.shot?.thumb == null) return
+        p.dirty = true
+        scope.launch {
+            delay(if (!editingFilm) 20L else 300L)
+            p.dirty = false
+            val pic = p.shot?.thumb ?: return@launch
+            val plan = planFor(p) ?: return@launch
+            val b = cropBox(p.settings)
+            val rot = p.rot
+            val live = editingFilm
+            val ver = p.version
+            val shouldUpload = !live && p.done && canSync && p.thumbUploadedVersion != ver
+            val (bmp, jpeg) = withContext(Dispatchers.Default) {
+                val px = renderPic(pic, plan, b, null, ColorSpaceMode.SRGB, stride = 4)
+                var bm = Bitmap.createBitmap(px.w, px.h, Bitmap.Config.ARGB_8888)
+                bm.copyPixelsFromBuffer(ByteBuffer.wrap(px.data))
+                if ((rot and 3) != 0) {
+                    val mat = Matrix().apply { postRotate(((rot and 3) * 90).toFloat()) }
+                    val rbm = Bitmap.createBitmap(bm, 0, 0, bm.width, bm.height, mat, true)
+                    bm.recycle(); bm = rbm
+                }
+                val jpg = if (!live) {
+                    ByteArrayOutputStream().also { bm.compress(Bitmap.CompressFormat.JPEG, 82, it) }.toByteArray()
+                } else null
+                if (jpg != null) runCatching { File("${p.src.cache}.jpg").apply { parentFile?.mkdirs(); writeBytes(jpg) } }
+                Pair(bm, jpg)
+            }
+            p.thumb = bmp
+            if (shouldUpload && jpeg != null && !p.roll.gone) {
+                p.thumbUploadedVersion = ver
+                p.roll.previews[p.name] = bmp
+                p.roll.previewBytes[p.name] = jpeg
+                scope.launch { SyncClient.uploadThumb(p.roll.id, p.name, jpeg) }
+            }
+        }
+    }
+
+    // ---- Edits: Crop, Rotate, Border WB, Built-in Film Lab, Negative Lab Pro, Versions ----
+    fun preparePhotos(list: List<PhotoModel>, patch: JSONObject) {
+        val ids = list.mapNotNull { it.eid }
+        for (p in list) {
+            val next = JSONObject(p.settings.toString())
+            for (k in patch.keys()) next.put(k, patch.opt(k))
+            p.settings = next
+            p.version++
+            p.cachedPlan = null
+            redrawThumb(p)
+        }
+        engine?.prepare(ids, patch)
+        gpuRedrawTick++
+        list.forEach(::keepPhoto)
+    }
+
+    fun rotatePhotos(list: List<PhotoModel>) {
+        for (p in list) {
+            p.rot = (p.rot + 1) and 3
+            p.eid?.let { engine?.rotate(it, p.rot) }
+            redrawThumb(p)
+            keepPhoto(p)
+        }
+        gpuRedrawTick++
+    }
+
+    fun pickBorderWhiteBalance(p: PhotoModel, x: Double, y: Double, allRoll: Boolean) {
+        val id = p.eid ?: return
+        scope.launch {
+            runCatching { engine!!.pickWhite(id, x, y) }
+                .onSuccess { wb ->
+                    val targets = if (allRoll) p.roll.photos.filter { it.shot != null } else listOf(p)
+                    preparePhotos(targets, wb)
+                    say("White balance ${wb.optDouble("Temperature").toInt()} K, tint ${wb.optDouble("Tint").toInt()}" +
+                        if (targets.size > 1) " (${targets.size} photos)" else "")
+                }
+                .onFailure { say(it.message ?: "Border sample failed") }
+        }
+    }
+
+    fun startConvert(list: List<PhotoModel>, active: PhotoModel) {
+        val ready = list.filter { it.eid != null }
+        val actId = active.eid ?: return
+        if (ready.isEmpty() || plugBusy || editingFilm) return
+        if (engineMode == ConversionEngine.BUILTIN || !pluginReady) {
+            startFilmLab(ready, active)
+            return
+        }
+        convertSet = ready
+        plugBusy = true
+        plugProgress = "Opening Negative Lab Pro…"
+        scope.launch {
+            engine?.select(ready.mapNotNull { it.eid }, actId)
+            engine?.menu("NegativeV3.lua")
+        }
+    }
+
+    fun startFilmLab(list: List<PhotoModel>, active: PhotoModel) {
+        val ready = list.filter { it.eid != null }
+        if (ready.isEmpty()) return
+        convertSet = ready
+        val session = FilmLabSession(ready)
+        filmLabSession = session
+        plugBusy = true
+        plugProgress = if (ready.size > 1) "Analyzing ${ready.size} negatives…" else "Analyzing negative…"
+        scope.launch {
+            try {
+                for (p in ready) {
+                    if (filmLabSession !== session) return@launch
+                    val id = p.eid ?: continue
+                    var recipe = p.filmLab ?: FilmLab.Recipe()
+                    if (recipe.analysis == null) {
+                        val analysis = runCatching { engine!!.analyzeNegative(id, recipe.borderBuffer) }
+                            .onFailure { say("${p.name}: ${it.message}") }.getOrNull() ?: continue
+                        recipe = recipe.copy(analysis = analysis)
+                    }
+                    updateFilmLab(p, recipe)
+                }
+                if (currentPhoto == null || !ready.contains(currentPhoto)) currentPhoto = active
+            } finally {
+                plugBusy = false
+                plugProgress = ""
+            }
+        }
+    }
+
+    fun updateFilmLab(p: PhotoModel, recipe: FilmLab.Recipe) {
+        p.filmLab = recipe
+        val dev = FilmLab.developSettings(recipe)
+        if (dev.length() == 0) return
+        val next = JSONObject(p.settings.toString())
+        for (k in dev.keys()) next.put(k, dev.opt(k))
+        p.settings = next
+        p.version++
+        p.cachedPlan = null
+        p.done = isConvertedCurve(flatCurve(next.optJSONArray("ToneCurvePV2012Red")))
+        redrawThumb(p)
+        if (currentPhoto === p) gpuRedrawTick++
+    }
+
+    suspend fun reanalyzeFilmLab(p: PhotoModel) {
+        val id = p.eid ?: return
+        val r = p.filmLab ?: FilmLab.Recipe()
+        runCatching { engine!!.analyzeNegative(id, r.borderBuffer) }
+            .onSuccess { updateFilmLab(p, r.copy(analysis = it)) }
+            .onFailure { say(it.message ?: "Analysis failed") }
+    }
+
+    fun syncFilmLabLook(from: PhotoModel) {
+        val session = filmLabSession ?: return
+        val src = from.filmLab ?: return
+        for (p in session.photos) {
+            if (p === from) continue
+            val r = (p.filmLab ?: FilmLab.Recipe()).withLookFrom(src)
+            updateFilmLab(p, r)
+        }
+        say("Synced Film Lab look to ${session.photos.size} photos")
+    }
+
+    fun commitFilmLab() {
+        val session = filmLabSession ?: return
+        filmLabSession = null
+        for (p in session.photos) {
+            p.eid?.let { engine?.prepare(listOf(it), p.settings) }
+            redrawThumb(p)
+            keepPhoto(p)
+        }
+    }
+
+    fun cancelFilmLab() {
+        val session = filmLabSession ?: return
+        filmLabSession = null
+        for (p in session.photos) {
+            session.backups[p.id]?.let { (sJson, rec, wasDone) ->
+                p.settings = JSONObject(sJson)
+                p.filmLab = rec
+                p.done = wasDone
+                p.version++
+                p.cachedPlan = null
+                redrawThumb(p)
+            }
+        }
+        gpuRedrawTick++
+    }
+
+    suspend fun saveVersion(p: PhotoModel, name: String) {
+        if (editingFilm) error("Finish editing before saving a version.")
+        val id = p.eid ?: error("Photo not loaded")
+        val snap = engine?.snap(listOf(id))?.get(id) ?: error("Could not snapshot edit")
+        p.versions = p.versions + EditVersion(
+            name = name.trim().take(60),
+            snap = snap,
+            settings = p.settings.toString(),
+            rotation = p.rot,
+            framing = p.framing,
+            filmLab = p.filmLab
+        )
+        keepPhoto(p)
+        saveRollNow(p.roll)
+    }
+
+    suspend fun restoreVersion(v: EditVersion, p: PhotoModel) {
+        if (editingFilm) error("Finish editing first.")
+        val id = p.eid ?: error("Photo not loaded")
+        engine?.restoreEdit(id, v.snap, v.rotation)
+        p.rot = v.rotation
+        p.framing = v.framing
+        p.filmLab = v.filmLab
+        runCatching { JSONObject(v.settings) }.getOrNull()?.let {
+            p.settings = it; p.version++; p.cachedPlan = null
+        }
+        redrawThumb(p)
+        gpuRedrawTick++
+        keepPhoto(p)
+        saveRollNow(p.roll)
+    }
+
+    fun deleteVersion(p: PhotoModel, v: EditVersion) {
+        p.versions = p.versions.filter { it.id != v.id }
+        keepPhoto(p)
+    }
+
+    fun saveSliderPresets(list: List<SliderPreset>) {
+        val prevIds = sliderPresets.map { it.id }.toSet()
+        val nextIds = list.map { it.id }.toSet()
+        val now = System.currentTimeMillis()
+        val ed = prefs.edit()
+        for (removed in prevIds - nextIds) ed.putLong("prefTs.preset.$removed", now).putBoolean("prefDel.preset.$removed", true)
+        for (p in list) ed.putLong("prefTs.preset.${p.id}", now).remove("prefDel.preset.${p.id}")
+        sliderPresets = list
+        val arr = JSONArray().apply { list.forEach { put(it.toJson()) } }
+        ed.putString("editor.sliderPresets", arr.toString()).apply()
+        syncNow()
+    }
+
+    private fun loadSliderPresets(): List<SliderPreset> {
+        val raw = prefs.getString("editor.sliderPresets", null) ?: return emptyList()
+        return runCatching {
+            val arr = JSONArray(raw)
+            (0 until arr.length()).mapNotNull { arr.optJSONObject(it)?.let(SliderPreset::fromJson) }
+        }.getOrDefault(emptyList())
+    }
+
+    // ---- Persistence & Two-Way Sync with Mini PC ----
+    fun keepPhoto(p: PhotoModel) {
+        if (p.roll.gone) return
+        changedPhotos.add(p)
+        val r = p.roll
+        if (saveJobs.containsKey(r.id)) return
+        saveJobs[r.id] = scope.launch {
+            while (editingFilm) delay(500)
+            delay(700)
+            saveJobs.remove(r.id)
+            saveRollNow(r)
+        }
+    }
+
+    suspend fun saveRollNow(r: RollModel) {
+        if (r.gone) return
+        val pending = changedPhotos.filter { it.roll === r && it.eid != null }
+        changedPhotos.removeAll(pending.toSet())
+        val snaps = engine?.snap(pending.mapNotNull { it.eid }) ?: emptyMap()
+        if (r.gone) return
+        val now = System.currentTimeMillis()
+        var touched = false
+        for (p in pending) {
+            if (!r.photos.contains(p)) continue
+            val t = snaps[p.eid] ?: continue
+            val old = r.saved[p.name]
+            if (old != null && old.snap == t && old.rot == p.rot && old.framing == p.framing &&
+                old.versions.map { it.id } == p.versions.map { it.id } && old.filmLab == p.filmLab
+            ) continue
+            val stamp = max(now, (old?.updatedAt ?: 0L) + 1L)
+            p.snap = t
+            r.saved[p.name] = SavedEdit(p.rot, t, p.framing, p.versions, p.filmLab, stamp)
+            r.updatedAt = max(r.updatedAt, stamp)
+            touched = true
+        }
+        writeLocalMetadata(r)
+        if (touched) pushRollToServer(r)
+    }
+
+    fun writeLocalMetadata(r: RollModel) {
+        if (r.gone) return
+        val po = JSONObject()
+        for (k in r.saved.keys.sorted()) {
+            val v = r.saved[k] ?: continue
+            val entry = JSONObject().apply {
+                put("rot", v.rot)
+                put("snap", v.snap ?: JSONObject.NULL)
+                put("angle", v.framing.angle)
+                put("stretch", v.framing.stretch)
+                put("updatedAt", v.updatedAt)
+                if (v.versions.isNotEmpty()) put("versions", EditVersion.listToJsonString(v.versions))
+                if (v.filmLab != null) put("filmLab", v.filmLab.toJson().toString())
+            }
+            po.put(k, entry)
+        }
+        for ((k, t) in r.removed) po.put(k, JSONObject().put("deletedAt", t).put("updatedAt", t))
+        val root = JSONObject().apply {
+            put("id", r.id); put("name", r.name)
+            put("nameUpdatedAt", r.nameUpdatedAt); put("updatedAt", r.updatedAt)
+            put("photos", po)
+        }
+        val f = File("$dataDir/d/s/${r.id}.json")
+        f.parentFile?.mkdirs()
+        val tmp = File("${f.path}.tmp")
+        tmp.writeText(root.toString())
+        tmp.renameTo(f)
+    }
+
+    fun renameRoll(r: RollModel, newName: String) {
+        val t = newName.trim().take(60)
+        if (t.isEmpty()) return
+        r.name = t
+        r.nameUpdatedAt = max(r.nameUpdatedAt + 1L, System.currentTimeMillis())
+        r.updatedAt = max(r.updatedAt, r.nameUpdatedAt)
+        writeLocalMetadata(r)
+        pushRollToServer(r)
+    }
+
+    fun deleteRollEverywhere(r: RollModel) {
+        val id = r.id
+        if (serverAddress.isNotEmpty()) {
+            deletedRolls[id] = max(System.currentTimeMillis(), r.updatedAt)
+            persistDeletedRolls()
+        }
+        deleteRollLocal(r)
+        if (canSync) {
+            scope.launch {
+                val res = runCatching { SyncClient.request("POST", "/sync/delete?id=${urlEnc(id)}", ByteArray(0)) }.getOrNull()
+                if (res?.first != 200) say("Deleted here; other devices will follow at next sync.")
+            }
+        }
+    }
+
+    fun deleteRollLocal(r: RollModel) {
+        pauseDownloads(r)
+        r.gone = true
+        if (activeRoll === r) activeRoll = null
+        if (currentPhoto?.roll === r) currentPhoto = null
+        for (p in r.photos) {
+            p.eid?.let { engine?.remove(it); byId.remove(it) }
+            onGpuDrop?.invoke(p.id)
+        }
+        rolls.remove(r)
+        listOf("s/${r.id}.json", "raw/${r.id}", "c/${r.id}", "out/${r.id}", "p/${r.id}-v2.json")
+            .forEach { File("$dataDir/d/$it").deleteRecursively() }
+    }
+
+    fun removeDownloadsOnly(r: RollModel) {
+        pauseDownloads(r)
+        for (p in r.photos.toList()) {
+            if (r.cloud[p.name] == true && r.saved.containsKey(p.name) && !changedPhotos.contains(p)) {
+                discardPhotoLocal(p)
+            }
+        }
+        tallyGhosts(r)
+        writeLocalMetadata(r)
+        if (r.ghosts.any { !r.previews.containsKey(it) }) scope.launch { fetchPreviews(r) }
+    }
+
+    fun discardPhotoLocal(p: PhotoModel) {
+        val r = p.roll
+        if (currentPhoto === p) currentPhoto = r.photos.firstOrNull { it !== p }
+        p.eid?.let { engine?.remove(it); byId.remove(it) }
+        changedPhotos.remove(p)
+        r.photos.remove(p)
+        onGpuDrop?.invoke(p.id)
+        File(p.src.file).delete()
+        listOf("json", "s", "t", "jpg").forEach { File("${p.src.cache}.$it").delete() }
+    }
+
+    fun removePhotoEverywhere(p: PhotoModel) {
+        val r = p.roll
+        if (r.photos.size <= 1 && r.ghosts.isEmpty()) { deleteRollEverywhere(r); return }
+        discardPhotoLocal(p)
+        val ts = max(System.currentTimeMillis(), (r.saved[p.name]?.updatedAt ?: 0L) + 1L)
+        r.removed[p.name] = ts
+        r.saved.remove(p.name)
+        r.updatedAt = ts
+        tallyGhosts(r)
+        writeLocalMetadata(r)
+        pushRollToServer(r)
+    }
+
+    fun pushRollToServer(r: RollModel) {
+        if (!canSync || r.gone) return
+        if (r.uploadJob?.isActive == true) { r.uploadAgain = true; return }
+        r.uploadJob = scope.launch {
+            do {
+                r.uploadAgain = false
+                if (r.gone || !canSync) break
+                runCatching {
+                    val payload = buildRollSyncPayload(r).toString().toByteArray(Charsets.UTF_8)
+                    val (code, data) = SyncClient.request("POST", "/sync/roll?id=${urlEnc(r.id)}", payload)
+                    if (code == 200 && !r.gone) {
+                        online = true
+                        applyMergedRoll(r, JSONObject(String(data, Charsets.UTF_8)))
+                        for (photo in r.photos.toList()) {
+                            if (r.cloud[photo.name] == true || r.gone || !canSync || r.uploadAgain) continue
+                            SyncClient.uploadRaw(r.id, photo.name, File(photo.src.file))
+                            r.cloud[photo.name] = true
+                        }
+                    }
+                }
+            } while (r.uploadAgain)
+        }
+    }
+
+    private fun buildRollSyncPayload(r: RollModel): JSONObject {
+        val po = JSONObject()
+        val names = (r.saved.keys + r.photos.map { it.name }).sorted()
+        for (name in names) {
+            val v = r.saved[name]
+            val e = JSONObject().apply {
+                put("rot", v?.rot ?: 0)
+                put("snap", v?.snap ?: JSONObject.NULL)
+                put("angle", v?.framing?.angle ?: 0.0)
+                put("stretch", v?.framing?.stretch ?: 0.0)
+                put("updatedAt", v?.updatedAt ?: 0L)
+                put("versions", if (!v?.versions.isNullOrEmpty()) EditVersion.listToJsonString(v!!.versions) else JSONObject.NULL)
+                put("filmLab", if (v?.filmLab != null) v.filmLab.toJson().toString() else JSONObject.NULL)
+            }
+            po.put(name, e)
+        }
+        for ((name, t) in r.removed) po.put(name, JSONObject().put("deletedAt", t).put("updatedAt", t))
+        return JSONObject().apply {
+            put("id", r.id); put("name", r.name)
+            put("updatedAt", max(r.updatedAt, 1L)); put("nameUpdatedAt", r.nameUpdatedAt)
+            put("photos", po)
+        }
+    }
+
+    fun syncNow(verbose: Boolean = false) {
+        scope.launch { syncAll(verbose) }
+    }
+
+    suspend fun syncAll(verbose: Boolean = false): Boolean {
+        if (!canSync || syncingRolls) return false
+        syncingRolls = true
+        syncIssue = null
+        return try {
+            for (r in changedPhotos.map { it.roll }.distinct()) saveRollNow(r)
+            val (code, data) = SyncClient.request("GET", "/sync/rolls")
+            if (code != 200) throw Exception("Mini PC did not list its rolls (HTTP $code)")
+            val arr = JSONObject(String(data, Charsets.UTF_8)).optJSONArray("rolls") ?: JSONArray()
+            online = true
+            val remoteIds = HashSet<String>()
+            for (i in 0 until arr.length()) {
+                val item = arr.optJSONObject(i) ?: continue
+                val id = item.optString("id", "").takeIf { it.isNotEmpty() && it != "selftest" && it != "synctest" } ?: continue
+                remoteIds.add(id)
+                val local = rolls.firstOrNull { it.id == id }
+                val delTs = item.optLong("deletedAt", 0L)
+                if (delTs > 0L) {
+                    deletedRolls.remove(id); persistDeletedRolls()
+                    if (local != null && delTs >= local.updatedAt && local.photos.none { changedPhotos.contains(it) }) {
+                        deleteRollLocal(local)
+                    }
+                    continue
+                }
+                val localDel = deletedRolls[id]
+                if (localDel != null) {
+                    if (item.optLong("updatedAt", 0L) <= localDel) {
+                        runCatching { SyncClient.request("POST", "/sync/delete?id=${urlEnc(id)}", ByteArray(0)) }
+                        continue
+                    }
+                    deletedRolls.remove(id); persistDeletedRolls()
+                }
+                if (local != null) {
+                    applyMergedRoll(local, item)
+                } else {
+                    val r = RollModel(id, item.optString("name", id))
+                    applyMergedRoll(r, item)
+                    rolls.add(r)
+                    writeLocalMetadata(r)
+                }
+            }
+            sortRolls()
+            for (r in rolls.toList()) {
+                if (r.ghosts.any { !r.previews.containsKey(it) } && !r.previewsTried) fetchPreviews(r)
+            }
+            for (r in rolls.toList()) {
+                if (!r.gone && (!remoteIds.contains(r.id) || r.photos.any { r.cloud[it.name] != true })) {
+                    pushRollToServer(r)
+                }
+            }
+            syncPreferences()
+            lastSyncMs = System.currentTimeMillis()
+            if (verbose) say("Everything is synced")
+            true
+        } catch (e: Throwable) {
+            val msg = "Sync failed: ${e.message}"
+            syncIssue = msg
+            if (verbose) say(msg)
+            false
+        } finally {
+            syncingRolls = false
+        }
+    }
+
+    private fun applyMergedRoll(r: RollModel, remote: JSONObject) {
+        if (r.gone) return
+        var changed = false
+        val name = remote.optString("name", r.name)
+        val nameTs = remote.optLong("nameUpdatedAt", remote.optLong("updatedAt", 0L))
+        if (name.isNotEmpty() && nameTs > r.nameUpdatedAt) { r.nameUpdatedAt = nameTs; r.name = name; changed = true }
+        r.updatedAt = max(r.updatedAt, remote.optLong("updatedAt", 0L))
+        val po = remote.optJSONObject("photos") ?: return
+        val loaded = r.photos.associateBy { it.name }
+        val reloadList = ArrayList<Triple<PhotoModel, String, Int>>()
+        val newCloud = HashSet<String>()
+
+        for (k in po.keys()) {
+            if (k.isEmpty() || k.startsWith(".") || k.contains('/') || k.contains('\\')) continue
+            val v = po.optJSONObject(k) ?: continue
+            if (v.optBoolean("hasRaw", false)) newCloud.add(k)
+            val sz = v.optLong("size", 0L)
+            if (sz > 0L) r.sizes[k] = sz
+            val ts = v.optLong("updatedAt", 0L)
+            val mine = r.saved[k]
+            val loadedPhoto = loaded[k]
+            if (loadedPhoto != null && changedPhotos.contains(loadedPhoto)) continue
+            if (v.optLong("deletedAt", 0L) > 0L) {
+                if (ts > max(mine?.updatedAt ?: 0L, r.removed[k] ?: 0L)) {
+                    if (loadedPhoto != null) discardPhotoLocal(loadedPhoto)
+                    r.saved.remove(k); r.removed[k] = ts; changed = true
+                }
+                continue
+            }
+            val goneTs = r.removed[k]
+            if (goneTs != null) {
+                if (ts <= goneTs) continue
+                r.removed.remove(k)
+            } else if (mine != null && ts <= mine.updatedAt) continue
+
+            val rot = v.optInt("rot", 0)
+            val snap = v.optString("snap", "").takeIf { it.isNotEmpty() && !v.isNull("snap") }
+            val framing = Framing(v.optDouble("angle", 0.0), v.optDouble("stretch", 0.0))
+            val versions = EditVersion.listFromJsonString(v.optString("versions", ""))
+            val filmLab = v.optString("filmLab", "").takeIf { it.isNotEmpty() && !v.isNull("filmLab") }
+                ?.let { runCatching { FilmLab.Recipe.fromJson(JSONObject(it)) }.getOrNull() }
+            r.saved[k] = SavedEdit(rot, snap, framing, versions, filmLab, ts)
+            changed = true
+            if (loadedPhoto != null) {
+                val oldRot = loadedPhoto.rot
+                loadedPhoto.rot = rot; loadedPhoto.framing = framing; loadedPhoto.versions = versions; loadedPhoto.filmLab = filmLab
+                if (snap != null && (snap != loadedPhoto.snap || rot != oldRot)) {
+                    loadedPhoto.snap = snap
+                    loadedPhoto.done = isConvertedSnap(snap)
+                    if (loadedPhoto.eid != null) reloadList.add(Triple(loadedPhoto, snap, rot))
+                } else redrawThumb(loadedPhoto)
+            }
+        }
+        r.cloud.clear(); newCloud.forEach { r.cloud[it] = true }
+        tallyGhosts(r)
+        if (changed) writeLocalMetadata(r)
+        if (reloadList.isNotEmpty()) {
+            scope.launch {
+                for ((p, snap, rot) in reloadList) {
+                    val id = p.eid ?: continue
+                    if (p.snap != snap || changedPhotos.contains(p)) continue
+                    runCatching { engine?.restoreEdit(id, snap, rot) }
+                    redrawThumb(p)
+                    if (currentPhoto === p) gpuRedrawTick++
+                }
+            }
+        }
+    }
+
+    private suspend fun syncPreferences() {
+        val updates = JSONObject()
+        fun addPref(key: String, value: String?) {
+            val ts = prefs.getLong("prefTs.$key", 0L)
+            if (ts > 0L) updates.put(key, JSONObject().put("updatedAt", ts).put("value", value ?: JSONObject.NULL))
+        }
+        addPref("editor.strip", if (showFilmstrip) "true" else "false")
+        addPref("editor.grid", cropGrid.label)
+        addPref("export", exportOptions.toJson().toString())
+        for (p in sliderPresets) addPref("preset.${p.id}", p.toJson().toString())
+        for ((k, v) in prefs.all) {
+            if (k.startsWith("prefDel.preset.") && v == true) {
+                val id = k.removePrefix("prefDel.preset.")
+                addPref("preset.$id", null)
+            }
+        }
+        val (code, data) = runCatching {
+            SyncClient.request("POST", "/sync/preferences", updates.toString().toByteArray(Charsets.UTF_8))
+        }.getOrNull() ?: return
+        if (code != 200) return
+        val remote = runCatching { JSONObject(String(data, Charsets.UTF_8)) }.getOrNull() ?: return
+        val ed = prefs.edit()
+        var presetsChanged = false
+        val presetMap = sliderPresets.associateBy { it.id }.toMutableMap()
+        for (key in remote.keys()) {
+            val entry = remote.optJSONObject(key) ?: continue
+            val rTs = entry.optLong("updatedAt", 0L)
+            val lTs = prefs.getLong("prefTs.$key", 0L)
+            if (rTs <= lTs) continue
+            val valStr = if (entry.isNull("value")) null else entry.optString("value", "")
+            ed.putLong("prefTs.$key", rTs)
+            when {
+                key == "editor.strip" && valStr != null -> {
+                    showFilmstrip = valStr == "true"
+                    ed.putBoolean("editor.strip", showFilmstrip)
+                }
+                key == "editor.grid" && valStr != null -> {
+                    cropGrid = CropGrid.fromLabel(valStr)
+                    ed.putString("editor.grid", cropGrid.label)
+                }
+                key == "export" && valStr != null -> {
+                    runCatching { JSONObject(valStr) }.getOrNull()?.let { j ->
+                        exportOptions = ExportOptions.fromJson(j)
+                        ed.putString("export", exportOptions.toJson().toString())
+                    }
+                }
+                key.startsWith("preset.") -> {
+                    val id = key.removePrefix("preset.")
+                    if (valStr == null) {
+                        presetMap.remove(id)
+                        ed.putBoolean("prefDel.preset.$id", true)
+                    } else {
+                        runCatching { SliderPreset.fromJson(JSONObject(valStr)) }.getOrNull()?.let { p ->
+                            presetMap[id] = p
+                            ed.remove("prefDel.preset.$id")
+                        }
+                    }
+                    presetsChanged = true
+                }
+            }
+        }
+        if (presetsChanged) {
+            sliderPresets = presetMap.values.sortedBy { it.name.lowercase() }
+            ed.putString("editor.sliderPresets", JSONArray().apply { sliderPresets.forEach { put(it.toJson()) } }.toString())
+        }
+        ed.apply()
+    }
+
+    // ---- Rough-Positive Previews ----
+    private fun loadCachedPreviews(r: RollModel) {
+        val f = File("$dataDir/d/p/${r.id}-v2.json")
+        if (!f.exists()) return
+        scope.launch(Dispatchers.IO) {
+            val map = runCatching {
+                val obj = JSONObject(f.readText())
+                val out = LinkedHashMap<String, Pair<ByteArray, Bitmap>>()
+                for (k in obj.keys()) {
+                    val b = java.util.Base64.getMimeDecoder().decode(obj.optString(k))
+                    val bm = BitmapFactory.decodeByteArray(b, 0, b.size) ?: continue
+                    out[k] = Pair(b, bm)
+                }
+                out
+            }.getOrNull() ?: return@launch
+            withContext(Dispatchers.Main) {
+                for ((k, v) in map) { r.previewBytes[k] = v.first; r.previews[k] = v.second }
+            }
+        }
+    }
+
+    suspend fun fetchPreviews(r: RollModel) {
+        if (!canSync || r.gone) return
+        val rawMap = SyncClient.fetchPositivePreviews(r.id) ?: return
+        if (r.gone) return
+        r.previewsTried = true
+        val decoded = withContext(Dispatchers.Default) {
+            val out = LinkedHashMap<String, Bitmap>()
+            val json = JSONObject()
+            for ((k, b) in rawMap) {
+                json.put(k, java.util.Base64.getEncoder().encodeToString(b))
+                BitmapFactory.decodeByteArray(b, 0, b.size)?.let { out[k] = it }
+            }
+            runCatching {
+                val f = File("$dataDir/d/p/${r.id}-v2.json")
+                f.parentFile?.mkdirs()
+                f.writeText(json.toString())
+            }
+            out
+        }
+        for ((k, bm) in decoded) {
+            r.previews[k] = bm
+            rawMap[k]?.let { r.previewBytes[k] = it }
+        }
+    }
+
+    // ---- Background RAW Downloads (Android 17 ForegroundService dataSync!) ----
+    fun missingCloudNames(r: RollModel): List<String> = r.ghosts.filter { r.cloud[it] == true }
+    fun missingBytes(r: RollModel): Long = missingCloudNames(r).sumOf { r.sizes[it] ?: 32_000_000L }
+    fun selectedBytes(r: RollModel, names: List<String>): Long = names.sumOf { r.sizes[it] ?: 32_000_000L }
+
+    fun fetchSelected(r: RollModel, names: List<String>) {
+        if (!canSync || r.gone) return
+        val local = r.photos.mapTo(HashSet()) { it.name }
+        val wanted = names.filter { !local.contains(it) && r.cloud[it] == true && r.waiting[it] != true }
+        if (wanted.isEmpty()) return
+        r.paused = false
+        if (r.downloadJob?.isActive != true) { r.downloadBatchTotal = 0; r.downloadBatchDone = 0 }
+        r.downloadBatchTotal += wanted.size
+        for (n in wanted) { r.waiting[n] = true; r.queue.addLast(n) }
+        persistDownloadQueue()
+        startDownloadLoop(r)
+    }
+
+    fun fetchOriginals(r: RollModel, first: String? = null) {
+        if (!canSync || r.gone) return
+        r.paused = false
+        if (r.downloadJob?.isActive != true) { r.downloadBatchTotal = 0; r.downloadBatchDone = 0 }
+        if (first != null) {
+            if (r.cloud[first] != true || !r.ghosts.contains(first)) return
+            if (r.waiting[first] == true) {
+                r.queue.remove(first); r.queue.addFirst(first)
+            } else {
+                r.downloadBatchTotal++
+                r.waiting[first] = true
+                r.queue.addFirst(first)
+            }
+        } else {
+            val more = missingCloudNames(r).filter { r.waiting[it] != true }
+            r.downloadBatchTotal += more.size
+            for (n in more) { r.waiting[n] = true; r.queue.addLast(n) }
+        }
+        persistDownloadQueue()
+        startDownloadLoop(r)
+    }
+
+    fun pauseDownloads(r: RollModel) {
+        r.paused = true
+        r.queue.clear()
+        r.waiting.clear()
+        r.downloadJob?.cancel()
+        r.downloadJob = null
+        downloadingRolls.remove(r.id)
+        persistDownloadQueue()
+        refreshForegroundNotification()
+    }
+
+    fun pauseAllBackgroundWork() {
+        rolls.forEach(::pauseDownloads)
+        exportJob?.let { if (!it.finished) it.stopRequested = true }
+    }
+
+    private fun startDownloadLoop(r: RollModel) {
+        if (r.downloadJob?.isActive == true || r.queue.isEmpty()) return
+        downloadingRolls[r.id] = true
+        refreshForegroundNotification()
+        val folder = File("$dataDir/d/raw/${r.id}")
+        r.downloadJob = scope.launch {
+            var failures = 0
+            val sem = Semaphore(2)
+            try {
+                while (!r.gone && !r.paused && canSync && failures < 3 && r.queue.isNotEmpty()) {
+                    val batch = ArrayList<String>()
+                    repeat(2) { if (r.queue.isNotEmpty()) batch.add(r.queue.removeFirst()) }
+                    batch.map { name ->
+                        async(Dispatchers.IO) {
+                            sem.withPermit {
+                                runCatching { SyncClient.downloadRaw(r.id, name, File(folder, name)) }
+                                    .let { Pair(name, it.exceptionOrNull()) }
+                            }
+                        }
+                    }.awaitAll().forEach { (name, err) ->
+                        if (r.gone) return@forEach
+                        if (err != null) {
+                            if (!r.paused && err !is IllegalStateException) {
+                                failures++
+                                syncIssue = err.message
+                                r.queue.addLast(name)
+                            } else {
+                                r.waiting.remove(name)
+                            }
+                        } else {
+                            r.waiting.remove(name)
+                            r.downloadBatchDone++
+                            scanRoll(r)
+                            if (r.opened) loadLocalPhotos(r)
+                            if (r.openNext == name) {
+                                r.openNext = null
+                                r.photos.firstOrNull { it.name == name }?.let { currentPhoto = it }
+                            }
+                        }
+                        persistDownloadQueue()
+                        refreshForegroundNotification()
+                    }
+                }
+            } finally {
+                if (r.paused || r.gone || failures == 0) {
+                    r.queue.clear(); r.waiting.clear(); r.downloadBatchTotal = 0; r.downloadBatchDone = 0
+                }
+                r.downloadJob = null
+                downloadingRolls.remove(r.id)
+                persistDownloadQueue()
+                refreshForegroundNotification()
+            }
+        }
+    }
+
+    private fun persistDownloadQueue() {
+        val items = ArrayList<Pair<String, String>>()
+        for (r in rolls) {
+            if (r.gone || r.paused) continue
+            val seen = HashSet<String>()
+            for (n in r.queue) if (seen.add(n)) items.add(Pair(r.id, n))
+            for (n in r.waiting.keys.sorted()) if (seen.add(n)) items.add(Pair(r.id, n))
+        }
+        SyncClient.saveQueue(dataDir, items)
+    }
+
+    fun resumePersistedDownloads() {
+        if (!canSync) return
+        val items = SyncClient.loadQueue(dataDir)
+        if (items.isEmpty()) return
+        val grouped = items.groupBy({ it.first }, { it.second })
+        for ((id, names) in grouped) {
+            val r = rolls.firstOrNull { it.id == id && !it.gone && !it.paused } ?: continue
+            names.forEach { r.cloud[it] = true }
+            fetchSelected(r, names)
+        }
+    }
+
+    // ---- Android Exclusive: Direct USB-C / SD Card / SAF Folder & Share/View RAW Import ----
+    fun importUris(uris: List<Uri>, targetRoll: RollModel? = null, rollNameHint: String? = null) {
+        if (uris.isEmpty()) return
+        val r = targetRoll ?: newRoll(rollNameHint)
+        activeRoll = r
+        r.coming += uris.size
+        scope.launch {
+            var imported = 0
+            var failed = 0
+            val dir = File("$dataDir/d/raw/${r.id}").apply { mkdirs() }
+            withContext(Dispatchers.IO) {
+                for (uri in uris) {
+                    runCatching {
+                        val origName = queryDisplayName(uri) ?: "IMG_${System.currentTimeMillis()}.raf"
+                        var clean = origName.replace(':', '-').trimStart('.')
+                        if (clean.isEmpty()) clean = "photo.raf"
+                        val stem = clean.substringBeforeLast('.')
+                        val ext = clean.substringAfterLast('.', "raf")
+                        var candidate = clean; var k = 2
+                        while (File(dir, candidate).exists()) { candidate = "$stem-$k.$ext"; k++ }
+                        val tmp = File(dir, ".${UUID.randomUUID()}")
+                        context.contentResolver.openInputStream(uri)?.use { inp ->
+                            tmp.outputStream().use { out -> inp.copyTo(out, 128 * 1024) }
+                        } ?: error("Cannot read file")
+                        if (!tmp.renameTo(File(dir, candidate))) { tmp.delete(); error("Rename failed") }
+                        imported++
+                    }.onFailure { failed++ }
+                    withContext(Dispatchers.Main) {
+                        r.coming = (r.coming - 1).coerceAtLeast(0)
+                        scanRoll(r)
+                    }
+                }
+            }
+            if (r.photos.isEmpty() && r.saved.isEmpty()) deleteRollLocal(r)
+            else {
+                writeLocalMetadata(r)
+                openRoll(r)
+                pushRollToServer(r)
+                say(if (failed == 0) "Imported $imported photo${if (imported == 1) "" else "s"}" else "Imported $imported, $failed skipped")
+            }
+        }
+    }
+
+    /** Android Exclusive: Import an entire folder straight from USB-C SD Card, Camera, or Syncthing folder via SAF! */
+    fun importSafFolder(treeUri: Uri, saveAsWatchFolder: Boolean = false) {
+        runCatching {
+            context.contentResolver.takePersistableUriPermission(
+                treeUri, Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        }
+        if (saveAsWatchFolder) {
+            watchFolderUri = treeUri.toString()
+            prefs.edit().putString("android.watchFolder", watchFolderUri).apply()
+        }
+        scope.launch {
+            val (folderName, rawUris) = withContext(Dispatchers.IO) {
+                val doc = DocumentFile.fromTreeUri(context, treeUri)
+                val exts = setOf("raf", "dng", "cr2", "cr3", "nef", "arw", "orf", "rw2", "pef", "tif", "tiff")
+                val found = doc?.listFiles()?.filter { f ->
+                    f.isFile && (f.name?.substringAfterLast('.', "")?.lowercase() in exts)
+                }?.sortedBy { it.name?.lowercase() }?.map { it.uri } ?: emptyList()
+                Pair(doc?.name ?: "USB Import", found)
+            }
+            if (rawUris.isEmpty()) say("No RAW film scans found in $folderName")
+            else importUris(rawUris, null, folderName)
+        }
+    }
+
+    private fun queryDisplayName(uri: Uri): String? = runCatching {
+        context.contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+            if (c.moveToFirst()) c.getString(0) else null
+        }
+    }.getOrNull() ?: uri.lastPathSegment?.substringAfterLast('/')
+
+    // ---- Multi-Lane Thermal-Aware Batch Export (Android 17 dataSync Foreground Service!) ----
+    fun startExport(photos: List<PhotoModel>, options: ExportOptions, dest: ExportDestination, safTreeUri: Uri? = null, onShareReady: ((List<Uri>) -> Unit)? = null) {
+        if (photos.isEmpty() || (exportJob != null && !exportJob!!.finished)) return
+        updateExportOptions(options)
+        val job = ExportProgressState(photos, options, dest, safTreeUri)
+        exportJob = job
+        refreshForegroundNotification()
+
+        scope.launch {
+            val eng = engine ?: return@launch
+            val bigPixels = photos.maxOfOrNull { (it.shot?.w ?: 0) * (it.shot?.h ?: 0) } ?: 0
+            val large = options.longEdge == 0 || options.longEdge > 2048 || options.format == ExportFormat.DNG
+            val lanes = hw.exportLanes(bigPixels, large)
+            job.activeLanes = lanes
+            val sem = Semaphore(lanes)
+            val usedNames = HashSet<String>()
+            val targets = photos.mapIndexed { idx, p ->
+                val base = if (options.naming == 1) {
+                    "${p.roll.name.replace(Regex("[/:\\\\]"), "-")} %02d".format(idx + 1)
+                } else p.title
+                val stem = base + if (options.format == ExportFormat.DNG && options.mask) "-mask" else ""
+                var name = "$stem.${options.format.ext}"
+                var k = 2
+                while (!usedNames.add(name.lowercase())) { name = "$stem ($k).${options.format.ext}"; k++ }
+                File("$dataDir/d/out/${p.roll.id}/$name")
+            }
+
+            photos.mapIndexed { idx, p ->
+                async(Dispatchers.IO) {
+                    sem.withPermit {
+                        if (job.stopRequested) return@withPermit
+                        val eid = p.eid
+                        if (eid == null) {
+                            withContext(Dispatchers.Main) { job.failed.add("${p.name}: not loaded"); job.done++ }
+                            return@withPermit
+                        }
+                        runCatching {
+                            val bytes = Exporter.exportToFile(eng, eid, p.framing, options, targets[idx])
+                            when (dest) {
+                                ExportDestination.GALLERY -> {
+                                    Exporter.saveToGallery(context, targets[idx], options.format)
+                                    targets[idx].delete()
+                                }
+                                ExportDestination.FOLDER -> {
+                                    if (safTreeUri != null) Exporter.saveToSafFolder(context, safTreeUri, targets[idx], options.format)
+                                    targets[idx].delete()
+                                }
+                                ExportDestination.SHARE -> {}
+                            }
+                            bytes
+                        }.onSuccess { bytes ->
+                            withContext(Dispatchers.Main) {
+                                job.totalBytes += bytes
+                                if (dest == ExportDestination.SHARE) job.files.add(targets[idx])
+                                job.done++
+                                refreshForegroundNotification()
+                            }
+                        }.onFailure { err ->
+                            withContext(Dispatchers.Main) {
+                                job.failed.add("${p.name}: ${err.message}")
+                                job.done++
+                                refreshForegroundNotification()
+                            }
+                        }
+                    }
+                }
+            }.awaitAll()
+
+            job.finished = true
+            refreshForegroundNotification()
+            if (dest == ExportDestination.SHARE && job.files.isNotEmpty() && !job.stopRequested) {
+                val uris = job.files.map { f ->
+                    FileProvider.getUriForFile(context, "${context.packageName}.fileprovider", f)
+                }
+                onShareReady?.invoke(uris)
+            }
+        }
+    }
+
+    // ---- Offline Pack & On-Device Hardware Benchmark ----
+    fun stockOfflinePack() {
+        if (syncingOffline || offlineMode) return
+        val eng = engine ?: return
+        syncingOffline = true
+        scope.launch(Dispatchers.IO) {
+            val dc = eng.loadDcpPack(cachedOnly = false)
+            val looksReply = NativeBridge.toReply(NativeBridge.nativeNetGet("/looks"))
+            val arr = if (looksReply.code == 200) runCatching { JSONArray(String(looksReply.data, Charsets.UTF_8)) }.getOrNull() else null
+            val total = arr?.length() ?: 0
+            var cached = 0
+            if (arr != null) {
+                for (i in 0 until total) {
+                    val s = arr.optString(i, "")
+                    if (s.isNotEmpty() && NativeBridge.toReply(NativeBridge.nativeNetGet("/look?id=${urlEnc(s)}")).code == 200) cached++
+                }
+            }
+            withContext(Dispatchers.Main) {
+                dcpCount = dc
+                looksTotal = total
+                looksCached = cached
+                syncingOffline = false
+            }
+        }
+    }
+
+    fun runHardwareBenchmark() {
+        if (benchRunning) return
+        benchRunning = true
+        scope.launch(Dispatchers.Default) {
+            val bw = if (NativeBridge.loaded) NativeBridge.nativeBenchMemcpy(32L shl 20, 8) else 0.0
+            val samplePhoto = rolls.flatMap { it.photos }.firstOrNull { File(it.src.file).exists() }
+            val rawMs = if (samplePhoto != null && engine != null) {
+                val t0 = System.nanoTime()
+                runCatching { engine!!.pixelsBig(samplePhoto.src).close() }
+                (System.nanoTime() - t0) / 1_000_000L
+            } else null
+            withContext(Dispatchers.Main) {
+                benchResult = HardwareBenchResult(
+                    memcpyGBps = bw,
+                    rawDecodeMs = rawMs,
+                    gpuFps = hw.liveFps,
+                    pageSizeKB = hw.pageSizeBytes / 1024,
+                    totalRamGB = hw.totalRamGB,
+                    availRamGB = hw.availableRamBytes() / 1_073_741_824.0,
+                    thermal = hw.thermalLabel()
+                )
+                benchRunning = false
+            }
+        }
+    }
+
+    private fun refreshForegroundNotification() {
+        val activeExp = exportJob?.takeIf { !it.finished }
+        val activeDlRoll = rolls.firstOrNull { downloadingRolls[it.id] == true }
+        when {
+            activeExp != null -> TransferService.update(
+                context,
+                "Exporting ${activeExp.options.format.id} (${activeExp.activeLanes} lanes)",
+                "Photo ${activeExp.done} of ${activeExp.photos.size} · continues in background",
+                activeExp.done,
+                activeExp.photos.size
+            )
+            activeDlRoll != null -> {
+                val tot = max(1, if (activeDlRoll.downloadBatchTotal > 0) activeDlRoll.downloadBatchTotal else activeDlRoll.totalCount)
+                val dn = if (activeDlRoll.downloadBatchTotal > 0) activeDlRoll.downloadBatchDone else activeDlRoll.photos.size
+                TransferService.update(
+                    context,
+                    "Downloading ${activeDlRoll.name}",
+                    "$dn of $tot RAW originals · continues in background",
+                    dn,
+                    tot
+                )
+            }
+            else -> TransferService.stop(context)
+        }
+    }
+
+    // ---- Negative Lab Pro Lua Engine Events ----
+    private fun applySettingsFromPlugin(p: PhotoModel, s: JSONObject) {
+        p.settings = s
+        p.version++
+        p.cachedPlan = null
+        p.done = isConvertedCurve(flatCurve(s.optJSONArray("ToneCurvePV2012Red")))
+        redrawThumb(p)
+    }
+
+    private fun onEngineEvent(e: EngineEvent) {
+        when (e) {
+            is EngineEvent.Toast -> say(e.text)
+            is EngineEvent.Error -> say(e.text)
+            is EngineEvent.Progress -> plugProgress = e.text
+            is EngineEvent.Busy -> { plugBusy = e.on; if (!e.on) plugProgress = "" }
+            is EngineEvent.Select -> byId[e.id]?.let { if (currentPhoto != null && currentPhoto !== it) currentPhoto = it }
+            is EngineEvent.OpenUrl -> say("Open link: ${e.url}")
+            is EngineEvent.Settings -> {
+                val p = byId[e.id]
+                if (p != null) {
+                    applySettingsFromPlugin(p, e.settings)
+                    keepPhoto(p)
+                    if (currentPhoto === p) gpuRedrawTick++
+                } else earlySettings[e.id] = e.settings
+            }
+            is EngineEvent.Window -> {
+                val w = PlugWindow(e.json, engine!!)
+                val last = plugWindows.lastOrNull()
+                if (last != null && last.closed) plugWindows[plugWindows.lastIndex] = w else plugWindows.add(w)
+                plugProgress = ""
+            }
+            is EngineEvent.Update -> plugWindows.lastOrNull { !it.closed }?.update(e.list)
+            EngineEvent.CloseWindow -> {
+                val w = plugWindows.lastOrNull() ?: return
+                w.closed = true
+                if (plugWindows.size > 1) plugWindows.removeAt(plugWindows.lastIndex)
+                else scope.launch {
+                    delay(200)
+                    while (plugBusy) delay(150)
+                    plugWindows.remove(w)
+                    if (plugWindows.isEmpty()) convertSet.forEach(::redrawThumb)
+                }
+            }
+            is EngineEvent.Ask -> {
+                val id = e.json.optString("id", "")
+                val labels = e.json.optJSONArray("labels") ?: JSONArray()
+                val buttons = e.json.optJSONArray("buttons") ?: JSONArray()
+                val pairs = (0 until labels.length()).map { Pair(labels.optString(it, "OK"), buttons.optString(it, "ok")) }
+                askDialog = AskDialog(id, e.json.optString("title", ""), e.json.optString("text", ""), pairs)
+            }
+            is EngineEvent.Allow -> allowDialog = AllowDialog(e.id, e.host)
+        }
+    }
+
+    private fun loadDeletedRolls() {
+        val raw = prefs.getString("deletedRolls", null) ?: return
+        runCatching {
+            val j = JSONObject(raw)
+            for (k in j.keys()) deletedRolls[k] = j.optLong(k, 0L)
+        }
+    }
+
+    private fun persistDeletedRolls() {
+        val j = JSONObject()
+        for ((k, v) in deletedRolls) j.put(k, v)
+        prefs.edit().putString("deletedRolls", j.toString()).apply()
+    }
+}

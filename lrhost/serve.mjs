@@ -566,12 +566,18 @@ async function handle(q, s, isPublic) {
   }
 }
 
-http.createServer((q, s) => handle(q, s, false)).listen(cfg.port || 8790, cfg.host, () => {
+const privServer = http.createServer((q, s) => handle(q, s, false));
+privServer.requestTimeout = 0;
+privServer.setTimeout(0);
+privServer.listen(cfg.port || 8790, cfg.host, () => {
   console.log(`private http://${cfg.host}:${cfg.port || 8790}`);
 });
 
 if (cfg.publicPort) {
-  http.createServer((q, s) => handle(q, s, true)).listen(cfg.publicPort, '127.0.0.1', () => {
+  const pubServer = http.createServer((q, s) => handle(q, s, true));
+  pubServer.requestTimeout = 0;
+  pubServer.setTimeout(0);
+  pubServer.listen(cfg.publicPort, '127.0.0.1', () => {
     console.log(`public-funnel http://127.0.0.1:${cfg.publicPort}/<token>`);
   });
 }

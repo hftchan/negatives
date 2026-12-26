@@ -1,0 +1,155 @@
+package local.lrhost.negatives
+
+import local.lrhost.negatives.engine.*
+import org.json.JSONArray
+import org.json.JSONObject
+import org.junit.Assert.*
+import org.junit.Test
+import kotlin.math.abs
+
+class EngineParityTest {
+
+    private fun syntheticAnalysis(): FilmLab.Analysis {
+        // Simulated C-41 orange-mask negative densities: R lower base density, G medium, B highest orange mask
+        val qs = FilmLab.Analysis.QUANTILES
+        val r = qs.map { q -> 1.35 - 0.85 * q }
+        val g = qs.map { q -> 1.65 - 0.90 * q }
+        val b = qs.map { q -> 1.95 - 0.92 * q }
+        return FilmLab.Analysis(listOf(r, g, b))
+    }
+
+    @Test
+    fun filmLabColorInversionIsMonotonicAndValid() {
+        val recipe = FilmLab.Recipe(
+            filmType = FilmLab.FilmType.COLOR,
+            toneProfile = FilmLab.ToneProfile.STANDARD,
+            analysis = syntheticAnalysis()
+        )
+        val dev = FilmLab.developSettings(recipe)
+        assertFalse(dev.optBoolean("ConvertToGrayscale", true))
+        for (ch in listOf("ToneCurvePV2012Red", "ToneCurvePV2012Green", "ToneCurvePV2012Blue")) {
+            val pts = flatCurve(dev.optJSONArray(ch))
+            assertTrue("$ch should have >= 6 points", pts.size >= 6)
+            assertTrue("$ch should be converted curve", isConvertedCurve(pts))
+            // Inverted negative -> positive: y at x=0 > y at x=255
+            assertTrue("$ch startY > endY", pts[1] > pts[pts.size - 1])
+            for (i in 2 until pts.size step 2) {
+                assertTrue("$ch x strictly increasing", pts[i] > pts[i - 2])
+                assertTrue("$ch y non-increasing (monotonic)", pts[i + 1] <= pts[i - 1] + 0.2)
+            }
+        }
+    }
+
+    @Test
+    fun filmLabBwProducesIdenticalNeutralChannels() {
+        val recipe = FilmLab.Recipe(
+            filmType = FilmLab.FilmType.BW,
+            toneProfile = FilmLab.ToneProfile.PUNCHY,
+            warmth = 25.0,
+            shadowWarmth = 15.0,
+            analysis = syntheticAnalysis()
+        )
+        val dev = FilmLab.developSettings(recipe)
+        assertTrue(dev.optBoolean("ConvertToGrayscale", false))
+        assertEquals(0.0, dev.optDouble("Saturation", 99.0), 1e-6)
+        val r = flatCurve(dev.optJSONArray("ToneCurvePV2012Red"))
+        val g = flatCurve(dev.optJSONArray("ToneCurvePV2012Green"))
+        val b = flatCurve(dev.optJSONArray("ToneCurvePV2012Blue"))
+        assertTrue(r.contentEquals(g))
+        assertTrue(g.contentEquals(b))
+    }
+
+    @Test
+    fun filmLabRecipeJsonRoundTripMatchesIosWireFormat() {
+        val orig = FilmLab.Recipe(
+            filmType = FilmLab.FilmType.COLOR,
+            toneProfile = FilmLab.ToneProfile.CINEMATIC,
+            borderBuffer = 8.5,
+            autoColor = 82.0,
+            brightness = 12.0,
+            contrast = 18.0,
+            warmth = -7.0,
+            tint = 4.0,
+            shadowWarmth = -6.0,
+            highWarmth = 9.0,
+            saturation = 14.0,
+            analysis = syntheticAnalysis()
+        )
+        val parsed = FilmLab.Recipe.fromJson(JSONObject(orig.toJson().toString()))
+        assertNotNull(parsed)
+        assertEquals(orig.filmType, parsed!!.filmType)
+        assertEquals(orig.toneProfile, parsed.toneProfile)
+        assertEquals(orig.borderBuffer, parsed.borderBuffer, 1e-6)
+        assertEquals(orig.brightness, parsed.brightness, 1e-6)
+        assertEquals(orig.shadowWarmth, parsed.shadowWarmth, 1e-6)
+        assertEquals(3, parsed.analysis!!.density.size)
+        assertEquals(FilmLab.Analysis.QUANTILES.size, parsed.analysis!!.density[0].size)
+    }
+
+    @Test
+    fun robertsonWhiteBalanceRoundTrip() {
+        for ((t, tint) in listOf(3200.0 to 5.0, 5500.0 to 0.0, 6500.0 to -18.0, 9000.0 to 22.0)) {
+            val xy = tt2xy(t, tint)
+            val back = xy2tt(xy)
+            assertTrue("Temp $t -> ${back[0]}", abs(back[0] - t) < 3.0)
+            assertTrue("Tint $tint -> ${back[1]}", abs(back[1] - tint) < 0.25)
+        }
+    }
+
+    @Test
+    fun framingAndCropRatioStayWithinUnitSquare() {
+        val f = Framing(angle = 7.5, stretch = 12.0)
+        val m = f.mapping(1.5)
+        for (u in listOf(0.0, 0.5, 1.0)) {
+            for (v in listOf(0.0, 0.5, 1.0)) {
+                val (su, sv) = m.sample(u, v)
+                assertTrue("su=$su out of bounds", su in -1e-6..1.0 + 1e-6)
+                assertTrue("sv=$sv out of bounds", sv in -1e-6..1.0 + 1e-6)
+            }
+        }
+        val box = CropRatio.SQUARE.fit(0.0, 0.0, 1.0, 1.0, 6000, 4000, rot = 0, portrait = false)
+        assertEquals(4000.0 / 6000.0, box[2] - box[0], 1e-6)
+        assertEquals(1.0, box[3] - box[1], 1e-6)
+    }
+
+    @Test
+    fun shellParserAndMagickMprSplitterParity() {
+        val cmd = """/usr/bin/magick "/state/in file.tif" -write mpr:orig +delete ( mpr:orig -crop 100x100+0+0 -write info: +delete ) ( mpr:orig -crop 100x100+10+10 -write info: +delete ) mpr:orig -format "%[mean]" info: > "/state/out.txt" 2> /state/err.txt"""
+        val parsed = parseShellCommand(cmd)
+        assertEquals("/state/out.txt", parsed.out)
+        assertEquals("/state/err.txt", parsed.err)
+        assertEquals("/usr/bin/magick", parsed.args.first())
+        assertEquals("/state/in file.tif", parsed.args[1])
+
+        val split = splitMagickMpr(parsed.args.drop(1))
+        assertNotNull(split)
+        assertEquals(3, split!!.size)
+    }
+
+    @Test
+    fun xmpAndTiffAndExifGenerationAreValid() {
+        val info = RawInfo(JSONObject().apply {
+            put("make", "FUJIFILM"); put("model", "X-T4")
+            put("width", 6240); put("height", 4160)
+            put("iso", 160.0); put("shutter", 0.008); put("aperture", 4.0); put("focal", 60.0)
+            put("time", 1735200000L); put("lens", "XF60mmF2.4 R Macro")
+        })
+        val ex = exifBlock(info)
+        assertEquals('I'.code.toByte(), ex[0])
+        assertEquals('I'.code.toByte(), ex[1])
+        assertEquals(42.toByte(), ex[2])
+
+        val tiff = plainTiff(Pixels(4, 3, ByteArray(4 * 3 * 3)), null)
+        assertEquals('I'.code.toByte(), tiff[0])
+        assertTrue(tiff.size > 4 * 3 * 3)
+
+        val settings = JSONObject().apply {
+            put("WhiteBalance", "Custom"); put("Temperature", 4800.4); put("Tint", -12.6)
+            put("ToneCurvePV2012Red", JSONArray().put(0).put(255).put(255).put(0))
+        }
+        val xmp = buildXmp(settings, null)
+        assertTrue(xmp.contains("crs:Temperature=\"4800\""))
+        assertTrue(xmp.contains("crs:Tint=\"-13\""))
+        assertTrue(xmp.contains("<crs:ToneCurvePV2012Red>"))
+    }
+}

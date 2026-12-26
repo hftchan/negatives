@@ -1,0 +1,124 @@
+# Android 17 (API 37) + Pixel 6 Pro (arm64-v8a) build, JVM unit tests, 16 KB ELF page alignment audit & APK artifact.
+name: Android app
+on:
+  push:
+    branches: [native, main]
+    paths: ['lrhost/android/**', 'lrhost/native/deps.sh', 'lrhost/native/xtrans.py', 'lrhost/native/c/**', 'lrhost/web/*.lua', '.github/workflows/android.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: android-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: android-actions/setup-android@v4
+
+      - name: Install Android 17 (API 37) SDK, Build-Tools, NDK & CMake
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          # Install Android 17 platform (android-37.0 or android-37) + build-tools 37 + latest NDK (16 KB ELF ready) + CMake
+          PLAT=$(sdkmanager --list | grep -oE 'platforms;android-37(\.[0-9]+)?' | sort -V | tail -1 || true)
+          [ -n "$PLAT" ] || PLAT="platforms;android-37"
+          BT=$(sdkmanager --list | grep -oE 'build-tools;37\.[0-9]+\.[0-9]+(-rc[0-9]+)?' | sort -V | tail -1 || true)
+          [ -n "$BT" ] || BT="build-tools;36.0.0"
+          NDK_PKG=$(sdkmanager --list | grep -oE 'ndk;2[89]\.[0-9]+\.[0-9]+' | sort -V | tail -1 || true)
+          [ -n "$NDK_PKG" ] || NDK_PKG="ndk;27.2.12479018"
+          echo "Installing: $PLAT $BT $NDK_PKG cmake;3.22.1"
+          sdkmanager "$PLAT" "$BT" "$NDK_PKG" "cmake;3.22.1"
+          # Ensure platforms/android-37 resolves if SDK installed platforms/android-37.0
+          if [ ! -d "$ANDROID_SDK_ROOT/platforms/android-37" ] && [ -d "$ANDROID_SDK_ROOT/platforms/android-37.0" ]; then
+            ln -s android-37.0 "$ANDROID_SDK_ROOT/platforms/android-37"
+          fi
+          NDK_VER=${NDK_PKG#ndk;}
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/$NDK_VER" >> "$GITHUB_ENV"
+          echo "ANDROID_BUILD_TOOLS=$ANDROID_SDK_ROOT/build-tools/${BT#build-tools;}" >> "$GITHUB_ENV"
+          ls -la "$ANDROID_SDK_ROOT/platforms" "$ANDROID_SDK_ROOT/ndk"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.9.4
+
+      - name: Restore cached static Android arm64 native libraries
+        uses: actions/cache/restore@v4
+        id: libs
+        with:
+          path: |
+            android-libs/arm64-v8a/lib
+            android-libs/arm64-v8a/include
+          key: libs-android-arm64-${{ hashFiles('lrhost/native/deps.sh', 'lrhost/native/xtrans.py') }}
+
+      - name: Build static native libraries (LibRaw, Lua, LCMS2, libtiff, ImageMagick Q16 HDRI, JPEG XL)
+        if: steps.libs.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build autoconf automake libtool pkg-config
+          lrhost/native/deps.sh android-arm64 android-libs/arm64-v8a
+
+      - uses: actions/cache/save@v4
+        if: steps.libs.outputs.cache-hit != 'true'
+        with:
+          path: |
+            android-libs/arm64-v8a/lib
+            android-libs/arm64-v8a/include
+          key: libs-android-arm64-${{ hashFiles('lrhost/native/deps.sh', 'lrhost/native/xtrans.py') }}
+
+      - name: Run JVM parity unit tests & build Release APK
+        working-directory: lrhost/android
+        env:
+          NEGATIVES_LIBS_DIR: ${{ github.workspace }}/android-libs
+        run: |
+          gradle --no-daemon --stacktrace testDebugUnitTest assembleRelease
+
+      - name: Audit Android 17 16 KB ELF Page Alignment & Privacy
+        run: |
+          APK=lrhost/android/app/build/outputs/apk/release/app-release.apk
+          [ -f "$APK" ] || APK=$(ls lrhost/android/app/build/outputs/apk/release/*.apk | head -1)
+          echo "Built APK: $APK ($(du -h "$APK" | cut -f1))"
+
+          # 1. Verify 16 KB (0x4000) ELF PT_LOAD alignment on libnegatives_jni.so
+          rm -rf /tmp/apk-check && mkdir -p /tmp/apk-check
+          unzip -q "$APK" 'lib/*' -d /tmp/apk-check
+          READELF=$(ls "$ANDROID_NDK_HOME"/toolchains/llvm/prebuilt/*/bin/llvm-readelf | head -1)
+          for so in /tmp/apk-check/lib/*/*.so; do
+            echo "Checking ELF LOAD alignment for $so:"
+            "$READELF" -l "$so" | grep -E 'Type|LOAD'
+            BAD=$("$READELF" -l "$so" | awk '/LOAD/{a=$NF; if (a != "0x4000" && a != "0x10000") print a}')
+            if [ -n "$BAD" ]; then
+              echo "::error::$so has non-16KB LOAD alignment: $BAD"
+              exit 1
+            fi
+          done
+
+          # 2. Verify APK zip 16 KB uncompressed .so alignment
+          "$ANDROID_BUILD_TOOLS/zipalign" -c -P 16 -v 4 "$APK" >/dev/null
+          echo "PASS: APK passes 16 KB zipalign (-P 16 4) and ELF PT_LOAD (0x4000) verification!"
+
+          # 3. Privacy check: ensure zero bundled server URLs or tailnet addresses exist in public APK
+          if unzip -l "$APK" | grep -q 'assets/minipc.txt'; then
+            echo "::error::assets/minipc.txt must not be bundled in public APK!"
+            exit 1
+          fi
+          if grep -aEq '(\.ts\.net:[0-9]+|http://100\.[0-9]+\.[0-9]+\.[0-9]+)' "$APK"; then
+            echo "::error::Private host or tailnet URL leaked into public APK!"
+            exit 1
+          fi
+          echo "PASS: Public APK privacy check clean."
+
+          mkdir -p dist
+          cp "$APK" dist/Negatives-3.2.apk
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: dist/Negatives-3.2.apk
