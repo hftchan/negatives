@@ -267,8 +267,8 @@ object FilmLab {
             ToneProfile.LINEAR -> { profilePaperK = 1.05; profileSCurve = 0.00; profileToeLift = 0.000; profileShoulder = 0.00; profileRGBShift = doubleArrayOf(0.0, 0.0, 0.0) }
         }
 
-        val wShift = recipe.warmth / 100.0 * 0.16
-        val tShift = recipe.tint / 100.0 * 0.14
+        val wShift = if (recipe.filmType == FilmType.COLOR) recipe.warmth / 100.0 * 0.16 else 0.0
+        val tShift = if (recipe.filmType == FilmType.COLOR) recipe.tint / 100.0 * 0.14 else 0.0
         val colorShift = doubleArrayOf(
             wShift + 0.45 * tShift + if (recipe.filmType == FilmType.COLOR) profileRGBShift[0] else 0.0,
             -0.90 * tShift + if (recipe.filmType == FilmType.COLOR) profileRGBShift[1] else 0.0,

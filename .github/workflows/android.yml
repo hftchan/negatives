@@ -100,7 +100,16 @@ jobs:
           "$ANDROID_BUILD_TOOLS/zipalign" -c -P 16 -v 4 "$APK" >/dev/null
           echo "PASS: APK passes 16 KB zipalign (-P 16 4) and ELF PT_LOAD (0x4000) verification!"
 
-          # 3. Privacy check: ensure zero bundled server URLs or tailnet addresses exist in public APK
+          # 3. Verify required Lua host assets are packaged in APK
+          for req in assets/host.lua assets/lrsdk.lua; do
+            if ! unzip -l "$APK" | grep -q "$req"; then
+              echo "::error::Required asset $req is missing from APK!"
+              exit 1
+            fi
+          done
+          echo "PASS: Required Lua host assets bundled in APK."
+
+          # 4. Privacy check: ensure zero bundled server URLs or tailnet addresses exist in public APK
           if unzip -l "$APK" | grep -q 'assets/minipc.txt'; then
             echo "::error::assets/minipc.txt must not be bundled in public APK!"
             exit 1

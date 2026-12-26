@@ -108,11 +108,11 @@ android {
     }
 }
 
-val syncLuaAndLicenses by tasks.registering(Copy::class) {
-    from(layout.projectDirectory.dir("../../../web")) {
+val syncLuaAndLicenses = tasks.register<Copy>("syncLuaAndLicenses") {
+    from(layout.projectDirectory.dir("../../web")) {
         include("host.lua", "lrsdk.lua")
     }
-    from(layout.projectDirectory.dir("../../..")) {
+    from(layout.projectDirectory.dir("../..")) {
         include("licenses/**")
     }
     into(layout.projectDirectory.dir("src/main/assets"))
