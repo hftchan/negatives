@@ -174,7 +174,8 @@ function readRollMeta(id) {
   if (!fs.existsSync(meta)) return null;
   const obj = JSON.parse(fs.readFileSync(meta, 'utf8'));
   obj.photos = obj.photos && typeof obj.photos === 'object' ? obj.photos : {};
-  // Ensure every RAW present on disk has size populated
+  // What is on the disk decides, not what was written down earlier
+  for (const p of Object.values(obj.photos)) p.hasRaw = false;
   if (fs.existsSync(rawDir)) {
     for (const f of fs.readdirSync(rawDir)) {
       if (f.startsWith('.')) continue;
@@ -227,7 +228,7 @@ function mergeRoll(id, incoming) {
         stretch: Number.isFinite(p.stretch) ? p.stretch : (prev?.stretch ?? 0),
         versions: p.versions !== undefined ? p.versions : prev?.versions,
         filmLab: p.filmLab !== undefined ? p.filmLab : prev?.filmLab,
-        deletedAt: p.deletedAt ? Number(p.deletedAt) : undefined,
+        deletedAt: Number(p.deletedAt) > 0 ? Number(p.deletedAt) : undefined,
         updatedAt: Math.max(inTs, prevTs),
         size: prev?.size ?? p.size,
         hasRaw: prev?.hasRaw ?? false,
@@ -254,6 +255,40 @@ function listAllRolls() {
   }
   out.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   return out;
+}
+
+// The small picture a Fujifilm raw file carries inside its preview (about 9 KB): shows a roll before its originals are fetched
+const previews = new Map();
+async function preview(file) {
+  const h = await fs.promises.open(file);
+  try {
+    const st = await h.stat(), key = st.size + ':' + st.mtimeMs, old = previews.get(file);
+    if (old?.key === key) return old.data;
+    let data = null;
+    const head = Buffer.alloc(92);
+    if ((await h.read(head, 0, 92, 0)).bytesRead === 92 && head.toString('latin1', 0, 15) === 'FUJIFILMCCD-RAW') {
+      const b = Buffer.alloc(Math.min(65536 + 32, head.readUInt32BE(88)));
+      const { bytesRead } = await h.read(b, 0, b.length, head.readUInt32BE(84));
+      try { data = exifThumb(b.subarray(0, bytesRead)); } catch { /* damaged: shown without a picture */ }
+    }
+    previews.set(file, { key, data });
+    return data;
+  } finally { await h.close(); }
+}
+function exifThumb(b) {
+  if (b.readUInt16BE(0) !== 0xffd8 || b.toString('latin1', 6, 10) !== 'Exif') return null;
+  const e = b.subarray(12), le = e.toString('latin1', 0, 2) === 'II';
+  const u16 = o => le ? e.readUInt16LE(o) : e.readUInt16BE(o), u32 = o => le ? e.readUInt32LE(o) : e.readUInt32BE(o);
+  const first = u32(4), second = u32(first + 2 + 12 * u16(first));
+  if (!second) return null;
+  let at = 0, n = 0;
+  for (let i = 0; i < u16(second); i++) {
+    const o = second + 2 + 12 * i;
+    if (u16(o) === 0x201) at = u32(o + 8);
+    if (u16(o) === 0x202) n = u32(o + 8);
+  }
+  const t = e.subarray(at, at + n);
+  return at && n > 100 && t.length === n && t.readUInt16BE(0) === 0xffd8 ? Buffer.from(t) : null;
 }
 
 function checkToken(rawUrl) {
@@ -321,15 +356,35 @@ async function handle(q, s, isPublic) {
       const m = readRollMeta(id);
       return m ? send(200, JSON.stringify(m), TY.json) : send(404, 'no roll');
     }
+    if (u.pathname === '/sync/previews') {
+      const id = u.searchParams.get('roll') || '';
+      if (!ROLL_RE.test(id)) return send(400, 'bad roll id');
+      const { rawDir } = rollPaths(id), out = {};
+      const names = fs.existsSync(rawDir) ? fs.readdirSync(rawDir).filter(validName) : [];
+      for (const n of names) {
+        const t = await preview(path.join(rawDir, n)).catch(() => null);
+        if (t) out[n] = t.toString('base64');
+      }
+      return send(200, JSON.stringify(out), TY.json);
+    }
     if (u.pathname === '/sync/delete' && q.method === 'POST') {
       const id = u.searchParams.get('id') || '';
       if (!ROLL_RE.test(id)) return send(400, 'bad roll id');
-      const { rawDir } = rollPaths(id);
+      const { dir, meta, rawDir } = rollPaths(id);
+      // The self-test's own roll leaves nothing behind
+      if (id === 'synctest') { fs.rmSync(dir, { recursive: true, force: true }); return send(200, JSON.stringify({ ok: true, deletedAt: Date.now() }), TY.json); }
       const cur = readRollMeta(id) || { id, name: id, photos: {} };
-      cur.deletedAt = Date.now();
-      cur.updatedAt = cur.deletedAt;
+      const at = Date.now();
+      // Originals are never erased here: they move to sync/trash with the edits they had
+      if (fs.existsSync(rawDir)) {
+        const bin = path.join(syncDir, 'trash', id + '-' + at);
+        fs.mkdirSync(bin, { recursive: true });
+        if (fs.existsSync(meta)) fs.copyFileSync(meta, path.join(bin, 'meta.json'));
+        fs.renameSync(rawDir, path.join(bin, 'raw'));
+      }
+      cur.deletedAt = cur.updatedAt = at;
+      for (const p of Object.values(cur.photos)) p.hasRaw = false;
       writeRollMeta(id, cur);
-      fs.rmSync(rawDir, { recursive: true, force: true });
       return send(200, JSON.stringify({ ok: true, deletedAt: cur.deletedAt }), TY.json);
     }
     if (u.pathname === '/sync/raw') {

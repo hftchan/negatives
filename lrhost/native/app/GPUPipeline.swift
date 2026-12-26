@@ -796,6 +796,8 @@ final class GPUPipeline {
       pDevColor = try mk("dev_color_k"); pDevSharpH = try mk("dev_sharp_h_k")
       pDevOutBuf = try mk("dev_out_buf_k"); pDevOutTex = try mk("dev_out_tex_k")
       pBenchFP16 = try mk("bench_fp16_k"); pBenchFP32 = try mk("bench_fp32_k"); pBenchBW = try mk("bench_bw_k")
+      // These use groups of 16 x 16. A graphics chip that allows fewer leaves the work to the processor.
+      for p in [pXtLabSlope, pXtHomo, pXtFin] where p.maxTotalThreadsPerThreadgroup < 256 || p.staticThreadgroupMemoryLength > d.maxThreadgroupMemoryLength { throw Fail("threadgroups too small") }
     } catch { GPUPipeline.initError = "\(error)"; NSLog("Negatives GPUPipeline: \(error)"); return nil }
   }
 

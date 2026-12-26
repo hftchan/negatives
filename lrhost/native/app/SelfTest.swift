@@ -96,8 +96,12 @@ import SwiftUI
     let cache = URL(fileURLWithPath: Model.dir("samples/" + n))
     let fm = FileManager.default
     if !fm.fileExists(atPath: cache.path) {
-      now = "Downloading " + n
-      try await SyncClient.download(path: "/files/" + n, to: cache, sample: true)
+      let was = now, name = n.contains("-1.") ? "sample photo 1 of 2" : "sample photo 2 of 2"
+      now = "Downloading " + name
+      defer { now = was }
+      try await SyncClient.download(path: "/files/" + n, to: cache, sample: true) { bytes in
+        Task { @MainActor in if SelfTest.shared.now.hasPrefix("Downloading") { SelfTest.shared.now = "Downloading \(name) · \(bytes / 1_000_000) MB" } }
+      }
     }
     try fm.copyItem(at: cache, to: dest)
   }
@@ -186,6 +190,63 @@ import SwiftUI
     ("The export screen", { [self] in let p = try need(); var o = ExportOptions(); o.format = .jxl; o.store(); m.choosing = p.roll.photos; await shot("8-export"); ExportOptions().store(); await pause(0.5); m.choosing = nil; await pause(0.8); return (true, [:]) }),
     ("Save to Photos", { [self] in let p = try need(), a = await PHPhotoLibrary.requestAuthorization(for: .addOnly); guard a == .authorized || a == .limited else { return (nil, ["note": .str("not allowed: \(a.rawValue)")]) }; var o: Obj = [:], good = true; for f in [Format.jpeg, .heic, .png, .tiff, .jxl, .dng] { var x = ExportOptions(); x.format = f; x.long = 800; let j = ExportJob([p], x, .photos); await m.run(j); let ok = j.failed.isEmpty && j.n == 1; o[f.ext] = .str(ok ? "saved" : j.failed.first ?? "?"); if !ok { good = false } }; return (good, o) }),
     ("Edits are kept", { [self] in let p = try need(); m.keep(p); await pause(1.2); await until(5) { p.snap != nil }; let f = try J(parse: Data(contentsOf: URL(fileURLWithPath: Model.dir("d/s/selftest.json")))), t = f["photos"][p.name]["snap"].string ?? "", s = try await m.engine.add(p.src, rot: p.rot, snap: t); await pause(0.3); let again = await m.engine.snap([s.id])[s.id]; m.engine.remove(s.id); return (t.count > 10 && again?.sorted() == t.sorted(), ["characters": J(t.count)]) }),
+    ("Sync with another device", { [self] in
+      let file = try need().src.file, name = "DSCF0001.raf", folder = Model.dir("d/raw/synctest"), fm = FileManager.default
+      m.syncTesting = true
+      defer { m.syncTesting = false; m.path = [] }
+      func wipe() async {
+        if let r = m.rolls.first(where: { $0.id == "synctest" }) { m.delete(r) }
+        _ = try? await SyncClient.request(method: "POST", path: "/sync/delete?id=synctest", body: Data())
+      }
+      await wipe()
+      do {
+        // this device: a new roll is sent by itself, then an edit
+        try fm.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        try fm.copyItem(atPath: file, toPath: folder + "/" + name)
+        let a = Roll("synctest", "Sync check")
+        a.updatedAt = Model.stamp
+        m.rolls.insert(a, at: 0)
+        let t0 = ms()
+        m.arrived(a, last: true)
+        await until(900) { a.upload == nil && a.coming == 0 && a.photos.first?.shot != nil }
+        guard a.cloud.contains(name), let p = a.photos.first else { throw Fail("The photo did not reach the mini PC") }
+        let sent = ms() - t0
+        m.rotate([p])
+        let turned = p.rot
+        await until(20) { a.saved[name]?.rot == turned }
+        _ = await a.upload?.value
+        let edit = a.saved[name]
+        // the other device: knows nothing, sees the roll, then fetches it
+        m.delete(a)
+        guard await m.syncAll(), let b = m.rolls.first(where: { $0.id == "synctest" }) else { throw Fail(m.syncIssue ?? "The roll did not come back") }
+        b.paused = true
+        let listed = b.ghosts == [name] && b.previews[name].flatMap { UIImage(data: $0) } != nil && b.saved[name]?.rot == turned && b.saved[name]?.snap == edit?.snap
+        await shot("10-cloud-rolls")
+        m.path = [.roll(b)]
+        m.open(b)
+        await shot("10-cloud")
+        let t1 = ms(), got = await m.fetchOriginals(b, first: name)?.value ?? false, fetched = ms() - t1
+        let same = try got && Data(contentsOf: URL(fileURLWithPath: folder + "/" + name), options: .alwaysMapped) == Data(contentsOf: URL(fileURLWithPath: file), options: .alwaysMapped)
+        await until(60) { b.photos.first?.shot != nil }
+        await pause(1.2)
+        await m.flush()
+        // looking at a photo must not count as an edit, or it would replace a real one
+        let quiet = b.photos.first?.rot == turned && b.saved[name]?.updatedAt == edit?.updatedAt
+        // an edit that arrives while the photo is open
+        if let q = b.photos.first { m.rotate([q]) }
+        await until(20) { b.saved[name]?.rot != turned }
+        _ = await b.upload?.value
+        let (_, data) = try await SyncClient.request(path: "/sync/roll?id=synctest")
+        let back = try J(parse: data)["photos"][name]["rot"].int == (turned + 1) & 3
+        await wipe()
+        let gone = await m.syncAll() && !m.rolls.contains { $0.id == "synctest" }
+        return (listed && same && quiet && back && gone, ["listed": .bool(listed), "sameFile": .bool(same), "lookingIsNoEdit": .bool(quiet), "editCameBack": .bool(back), "deleted": .bool(gone),
+          "sendSeconds": round1(sent / 1000), "fetchSeconds": round1(fetched / 1000), "address": .str(m.server.hasPrefix("https") ? "https" : "http")])
+      } catch {
+        await wipe()
+        throw error
+      }
+    }),
     ("A whole roll of 36", { [self] in guard let r = roll else { throw Fail("no roll") }; let d = Model.dir("d/raw/selftest"), src = r.photos.map(\.src.file); guard !src.isEmpty, src.count <= 36 else { throw Fail("No usable sample roll") }; for k in r.photos.count..<36 { try FileManager.default.copyItem(atPath: src[k % src.count], toPath: d + String(format: "/DSCF1%02d.raf", k)) }; let t = ms(); m.arrived(r, last: true); await until(300) { r.coming == 0 && r.photos.allSatisfy { $0.shot != nil || $0.failed != nil } }; let e = ms() - t; for (k, p) in r.photos.enumerated() where k % 5 == 3 && p.shot != nil { m.rotate([p]) }; m.path = [.roll(r)]; m.current = nil; await until(10) { r.photos.allSatisfy { $0.thumb != nil } }; let bad = r.photos.filter { $0.failed != nil }.count; await shot("2-roll"); NotificationCenter.default.post(name: .tool, object: "select"); await shot("2-select"); NotificationCenter.default.post(name: .tool, object: ""); m.path = []; await pause(0.5); await shot("1-rolls"); return (r.photos.count == 36 && bad == 0, ["ms": J(Int(e)), "perPhoto": J(Int(e / 34)), "failed": J(bad)]) }),
     ("Exporting ten", { [self] in guard let r = roll else { throw Fail("no roll") }; let l = Array(r.photos.filter { $0.shot != nil }.prefix(10)); var x = ExportOptions(); x.long = 2048; let j = ExportJob(l, x, .files), t = ms(); await m.produce(j); let elapsed = ms() - t
       let ordered = j.files.map { $0.deletingPathExtension().lastPathComponent } == l.map(\.title)

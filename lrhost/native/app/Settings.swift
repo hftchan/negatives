@@ -44,7 +44,7 @@ struct SettingsView: View { @Environment(Model.self) private var m; @Environment
         if let issue = m.syncIssue { Text(issue).foregroundStyle(.orange) }
         if m.fetchingAll {
           Text(m.downloadStatus)
-          Button("Pause Downloads") { m.stopDownloads = true }
+          Button("Pause Downloads") { m.pauseAllDownloads() }
         } else if !Model.testing {
           Button("Download All Originals") { confirmAll = true }
             .disabled(m.server.isEmpty || m.offlineMode || m.syncingRolls || !m.downloadingRolls.isEmpty)
@@ -53,7 +53,7 @@ struct SettingsView: View { @Environment(Model.self) private var m; @Environment
             } message: { Text("Large libraries can use many gigabytes. Keep the app open on Wi-Fi. You can pause and resume without downloading completed files again.") }
         }
       } header: { Text("Mini PC Sync Server") } footer: {
-        Text(Model.testing ? "The benchmark uses a separate sample roll." : "Sync Now updates rolls, edits, versions, presets and export settings. Open a roll to download its originals. Offline mode stays local to this device.")
+        Text(Model.testing ? "The benchmark uses a separate sample roll." : "Syncing happens by itself: rolls, edits, versions, presets and export settings are the same on every device with this address. Originals are fetched when you open a roll; very large rolls ask first.")
       }
       Section { Button { dismiss(); DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { m.managing = true; m.engine.call("LR.manager()") } } label: { Label("Licence and Plug-in Settings", systemImage: "key") }.disabled(!m.pluginReady); if case .failed(let t) = m.phase { Text(t).foregroundStyle(.secondary); Button("Try Again") { m.start() } } } header: { Text("Negative Lab Pro") }
       Section { LabeledContent("Photos and edits", value: used) } header: { Text("Storage") } footer: { Text("Raw photos are copied into the app so rolls open at once. Deleting a roll frees its space.") }

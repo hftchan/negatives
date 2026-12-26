@@ -18,6 +18,12 @@ async function port() {
   return p;
 }
 
+async function listening(proc, line) {
+  let seen = '';
+  for await (const d of proc.stdout.iterator({ destroyOnReturn: false })) if ((seen += d).includes(line)) return;
+  throw Error('the server stopped: ' + seen);
+}
+
 test('phone ↔ tablet roll, edits and RAW handoff', { timeout: 15000 }, async t => {
   const dir = mkdtempSync(join(tmpdir(), 'negatives-sync-'));
   const cfg = { state: join(dir, 'state'), host: '127.0.0.1', port: await port(), publicPort: await port() };
@@ -29,7 +35,7 @@ test('phone ↔ tablet roll, edits and RAW handoff', { timeout: 15000 }, async t
     rmSync(dir, { recursive: true, force: true });
   });
   proc.stderr.pipe(process.stderr);
-  await once(proc.stdout, 'data');
+  await listening(proc, cfg.publicPort ? 'public-funnel' : 'private');
   const prefix = 'http://127.0.0.1:' + cfg.publicPort;
   assert.equal((await fetch(prefix + '/sync/rolls')).status, 404);
   const name = 'Roll #1 + 影.RAF', other = 'B.RAF', id = 'test-01';
@@ -82,4 +88,73 @@ test('phone ↔ tablet roll, edits and RAW handoff', { timeout: 15000 }, async t
   assert.deepEqual(await phone.download(), raw);
   const retry = await tablet.save(merged.photos, merged.updatedAt);
   assert.equal(retry.updatedAt, merged.updatedAt, 'retry must not look like a new edit');
+});
+
+/** the parts of a Fujifilm raw file the previews come from: header, JPEG with EXIF, small picture in its second directory */
+function raf(thumb) {
+  const tiff = Buffer.alloc(8 + 6 + 2 + 24 + 4);
+  tiff.write('II*\0', 'latin1');
+  tiff.writeUInt32LE(8, 4);
+  tiff.writeUInt32LE(14, 10); // no entries, second directory at 14
+  tiff.writeUInt16LE(2, 14);
+  [[0x201, tiff.length], [0x202, thumb.length]].forEach(([tag, v], i) => {
+    const o = 16 + 12 * i;
+    tiff.writeUInt16LE(tag, o); tiff.writeUInt16LE(4, o + 2); tiff.writeUInt32LE(1, o + 4); tiff.writeUInt32LE(v, o + 8);
+  });
+  const jpeg = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe1, 0, 0]), Buffer.from('Exif\0\0'), tiff, thumb]);
+  const head = Buffer.alloc(148);
+  head.write('FUJIFILMCCD-RAW 0201', 'latin1');
+  head.writeUInt32BE(148, 84);
+  head.writeUInt32BE(jpeg.length, 88);
+  return Buffer.concat([head, jpeg, Buffer.alloc(5000)]);
+}
+
+test('previews, deleted photos and the trash', { timeout: 15000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'negatives-sync-'));
+  const cfg = { state: join(dir, 'state'), host: '127.0.0.1', port: await port() };
+  writeFileSync(join(dir, 'config.json'), JSON.stringify(cfg));
+  const proc = spawn(process.execPath, [fileURLToPath(new URL('../serve.mjs', import.meta.url)), join(dir, 'config.json')]);
+  t.after(async () => {
+    if (proc.exitCode == null && proc.kill()) await once(proc, 'exit');
+    rmSync(dir, { recursive: true, force: true });
+  });
+  proc.stderr.pipe(process.stderr);
+  await listening(proc, cfg.publicPort ? 'public-funnel' : 'private');
+  const at = 'http://127.0.0.1:' + cfg.port + '/sync/';
+  const post = async (p, body = '') => { const r = await fetch(at + p, { method: 'POST', body }); assert.equal(r.status, 200, p); return r.json(); };
+  const get = async p => (await fetch(at + p)).json();
+  const roll = (photos, updatedAt) => post('roll?id=r1', JSON.stringify({ id: 'r1', name: 'Film', updatedAt, nameUpdatedAt: 1, photos }));
+  const thumb = Buffer.concat([Buffer.from([0xff, 0xd8]), Buffer.alloc(300, 7)]), original = raf(thumb);
+  await roll({ 'A.RAF': { updatedAt: 5, snap: 'a' }, 'B.RAF': { updatedAt: 5, snap: 'b' } }, 5);
+  await post('raw?roll=r1&name=A.RAF', original);
+  await post('raw?roll=r1&name=B.RAF', 'not a raw file');
+  assert.deepEqual(await get('previews?roll=r1'), { 'A.RAF': thumb.toString('base64') });
+  assert.deepEqual(await get('previews?roll=none'), {});
+
+  // one photo deleted on one device; an old copy from the other must not bring it back, a newer edit must
+  await roll({ 'B.RAF': { updatedAt: 9, deletedAt: 9 } }, 9);
+  let m = await roll({ 'B.RAF': { updatedAt: 5, snap: 'b' } }, 5);
+  assert.equal(m.photos['B.RAF'].deletedAt, 9);
+  m = await roll({ 'B.RAF': { updatedAt: 12, snap: 'c' } }, 12);
+  assert.equal(m.photos['B.RAF'].deletedAt, undefined);
+  assert.equal(m.photos['B.RAF'].snap, 'c');
+
+  // a deleted roll: marked for the others, its originals and edits kept in the trash
+  const { deletedAt } = await post('delete?id=r1');
+  m = (await get('rolls')).rolls.find(r => r.id === 'r1');
+  assert.equal(m.deletedAt, deletedAt);
+  assert.equal(m.photos['A.RAF'].hasRaw, false);
+  const bin = join(dir, 'sync', 'trash', 'r1-' + deletedAt);
+  assert.deepEqual(readFileSync(join(bin, 'raw', 'A.RAF')), original);
+  assert.equal(JSON.parse(readFileSync(join(bin, 'meta.json'), 'utf8')).photos['B.RAF'].snap, 'c');
+  // the other device had newer edits: the roll lives on and wants its originals again
+  m = await roll({ 'A.RAF': { updatedAt: deletedAt + 5, snap: 'late' } }, deletedAt + 5);
+  assert.equal(m.deletedAt, undefined);
+  assert.equal(m.photos['A.RAF'].hasRaw, false);
+  await post('raw?roll=r1&name=A.RAF', original);
+
+  // the self-test's roll leaves nothing
+  await post('roll?id=synctest', JSON.stringify({ id: 'synctest', name: 'x', updatedAt: 1, photos: {} }));
+  await post('delete?id=synctest');
+  assert.equal((await get('rolls')).rolls.some(r => r.id === 'synctest'), false);
 });

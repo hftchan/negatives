@@ -71,6 +71,8 @@ NRReply nr_net_get(const char *path);                       // kept copy first, 
 NRReply nr_net_state(void);                                 // local-first: instant if cached, syncs in background
 int nr_net_later(const char *path, const char *key, const char *b, size_t n);
 NRReply nr_net_post(const char *path, const char *b, size_t n);
+NRReply nr_net_ask(const char *method, const char *path, const char *b, size_t n, int ms);
+int nr_net_upload(const char *path, const char *file);        // http only: status code, 0 = did not arrive
 int nr_net_file(const char *path, const char *to);          // straight to a file; 1 = done
 void nr_net_flush(void);
 #ifdef __cplusplus

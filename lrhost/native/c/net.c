@@ -43,8 +43,8 @@ static int dial(const char *h, const char *port, int ms) { struct addrinfo hint 
 static int sendall(int s, const char *b, size_t n) { while (n) { ssize_t r = send(s, b, n, 0); if (r <= 0) { if (r < 0 && errno == EINTR) continue; return -1; } b += r; n -= r; } return 0; }
 static const char *hdr(const char *h, const char *name) { size_t n = strlen(name); for (const char *p = h; (p = strstr(p, "\r\n")); ) { p += 2; if (!strncasecmp(p, name, n) && p[n] == ':') { p += n + 1; while (*p == ' ') p++; return p; } } return 0; }
 /** one request to the mini PC; code 0 when offline, unreachable or cut short */
-static Buf ask(const char *method, const char *path, const char *b, size_t n, int ms) { Buf r = {0}; char h[1800]; if (core_offline || !HOST[0] || strlen(path) > 1000) return r;
-  if (is_https) { if (!ext_http) return r; char u[1800]; if (snprintf(u, sizeof u, "%s%s", SERVER, path) >= (int)sizeof u) return r; return ext_http(method, u, b, n); }
+static Buf ask(const char *method, const char *path, const char *b, size_t n, int ms) { Buf r = {0}; char h[4096]; if (core_offline || !HOST[0] || strlen(path) > 3000) return r;
+  if (is_https) { if (!ext_http) return r; char u[4096]; if (snprintf(u, sizeof u, "%s%s", SERVER, path) >= (int)sizeof u) return r; return ext_http(method, u, b, n); }
   int s = dial(HOST, HPORT, ms); if (s < 0) return r;
   int k = snprintf(h, sizeof h, "%s %s%s HTTP/1.0\r\nHost: %s:%s\r\nContent-Length: %zu\r\n\r\n", method, PREFIX, path, HOST, HPORT, n); size_t cap = 65536, len = 0; char *a = 0;
   if (!sendall(s, h, k) && (!n || !sendall(s, b, n))) { a = malloc(cap + 1); ssize_t g; while (a && (g = recv(s, a + len, cap - len, 0)) > 0) { len += g; if (len == cap) { char *z = realloc(a, (cap *= 2) + 1); if (!z) { free(a); a = 0; } else a = z; } } }
@@ -103,9 +103,17 @@ static int setserver(const char *u) {
   return 0;
 }
 
+NRReply nr_net_ask(const char *method, const char *path, const char *b, size_t n, int ms) { return ask(method, path, b, n, ms); }
+/** sends a file without reading it into memory; http only. The status code, or 0 when it did not arrive */
+int nr_net_upload(const char *path, const char *file) { char h[4096], *b = 0; struct stat st; int code = 0, s = -1; if (core_offline || is_https || !HOST[0] || strlen(path) > 3000) return 0;
+  int d = open(file, O_RDONLY); if (d < 0) return 0; if (fstat(d, &st) || !S_ISREG(st.st_mode) || (s = dial(HOST, HPORT, 6000)) < 0) goto end;
+  int k = snprintf(h, sizeof h, "POST %s%s HTTP/1.0\r\nHost: %s:%s\r\nContent-Type: application/octet-stream\r\nContent-Length: %lld\r\n\r\n", PREFIX, path, HOST, HPORT, (long long)st.st_size); if (!(b = malloc(65537)) || sendall(s, h, k)) goto end;
+  long long left = st.st_size; ssize_t r; while (left > 0 && (r = read(d, b, left < 65536 ? left : 65536)) > 0) { if (sendall(s, b, r)) goto end; left -= r; } if (left) goto end;
+  size_t n = 0; while (n < 65536 && (r = recv(s, b + n, 65536 - n, 0)) > 0) { n += r; b[n] = 0; if (strstr(b, "\r\n")) break; } b[n] = 0; if (n > 12 && !strncmp(b, "HTTP/1.", 7)) code = atoi(b + 9);
+end: free(b); close(d); if (s >= 0) close(s); return code; }
 NRReply nr_net_post(const char *path, const char *b, size_t n) { return ask("POST", path, b, n, 6000); }
-int nr_net_file(const char *path, const char *to) { char h[1800], part[P]; if (core_offline || !HOST[0] || snprintf(part, sizeof part, "%s.part", to) >= (int)sizeof part) return 0;
-  if (is_https) { if (!ext_file) return 0; char u[1800]; if (snprintf(u, sizeof u, "%s%s", SERVER, path) >= (int)sizeof u) return 0; return ext_file(u, to); }
+int nr_net_file(const char *path, const char *to) { char h[4096], part[P]; if (strlen(path) > 3000) return 0; if (core_offline || !HOST[0] || snprintf(part, sizeof part, "%s.part", to) >= (int)sizeof part) return 0;
+  if (is_https) { if (!ext_file) return 0; char u[4096]; if (snprintf(u, sizeof u, "%s%s", SERVER, path) >= (int)sizeof u) return 0; return ext_file(u, to); }
   int s = dial(HOST, HPORT, 6000); if (s < 0) return 0; int k = snprintf(h, sizeof h, "GET %s%s HTTP/1.0\r\nHost: %s:%s\r\n\r\n", PREFIX, path, HOST, HPORT), ok = 0; char *b = malloc(65537), *e = 0; size_t n = 0; ssize_t r; if (sendall(s, h, k)) goto end;
   while (n < 65536 && (r = recv(s, b + n, 65536 - n, 0)) > 0) { n += r; b[n] = 0; if ((e = strstr(b, "\r\n\r\n"))) break; } if (!e || strncmp(b, "HTTP/1.", 7) || atoi(b + 9) != 200) goto end; *e = 0; const char *l = hdr(b, "content-length"); long long left = l ? atoll(l) : -1; if (left <= 0) goto end; int d = open(part, O_WRONLY | O_CREAT | O_TRUNC, 0600); if (d < 0) goto end; size_t at = e + 4 - b;
   while (left > 0) { if (at == n) { r = recv(s, b, 65536, 0); if (r <= 0) break; n = r; at = 0; } ssize_t w = write(d, b + at, n - at); if (w <= 0) break; at += w; left -= w; } ok = !close(d) && !left && !rename(part, to); if (!ok) unlink(part);
@@ -115,4 +123,5 @@ const char *nr_net_server(void) { return SERVER; }
 int nr_net_set(const char *u) { if (setserver(u)) return 0; char f[P]; snprintf(f, P, "%s/server", D); spit(f, SERVER, strlen(SERVER)); return 1; }
 int nr_net_start(const char *data, const char *server, int local) { char f[P]; signal(SIGPIPE, SIG_IGN); core_local = local; snprintf(D, P, "%s", data); mkdir(D, 0700); snprintf(f, P, "%s/tmp", D); wipe(f); const char *dirs[] = {"tmp", "m", "q", "d", "d/raw", "d/s", "d/c", "d/out"}; for (int i = 0; i < 8; i++) { snprintf(f, P, "%s/%s", D, dirs[i]); mkdir(f, 0700); }
   /* left over from the versions before 3, which had a web page inside */ const char *old[] = {"web.pack", "web.new", "web.try", "web.bad", "web.base"}; for (int i = 0; i < 5; i++) { snprintf(f, P, "%s/%s", D, old[i]); unlink(f); }
-  snprintf(f, P, "%s/server", D); char *sv = slurp(f, 0); if (!sv || setserver(sv)) setserver(server); free(sv); return SERVER[0] != 0; }
+  /* the address typed in here stays, until a build with another address inside is installed */ char bf[P]; snprintf(f, P, "%s/server", D); snprintf(bf, P, "%s/server.built", D); char *sv = slurp(f, 0), *built = slurp(bf, 0);
+  if (server[0] && (!built || strcmp(built, server)) && !setserver(server)) { spit(bf, server, strlen(server)); spit(f, SERVER, strlen(SERVER)); } else if (!sv || setserver(sv)) setserver(server); free(sv); free(built); return SERVER[0] != 0; }

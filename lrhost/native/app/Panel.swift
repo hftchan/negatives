@@ -14,7 +14,7 @@ import SwiftUI
       }
       if !held, !w.closed { w.engine.call("LR.sliding=0") }
     } }
-  func slideNow(_ v: Double) async { let v = integral ? v.rounded() : v; value = v; await w.engine.setNow(id, .num(v)) }
+  @MainActor func slideNow(_ v: Double) async { let v = integral ? v.rounded() : v; value = v; await w.engine.setNow(id, .num(v)) }
   func endSlide() { held = false; if !busy { w.engine.call("LR.sliding=0") } } }
 @Observable final class PlugWindow: Identifiable { let title: String, action: String, cancel: String, other: String; @ObservationIgnored let engine: Engine; @ObservationIgnored fileprivate(set) var nodes: [Int: Node] = [:]; @ObservationIgnored private(set) var root: Node!; @ObservationIgnored private(set) var accessory: Node?; @ObservationIgnored private(set) var panel = false; @ObservationIgnored var closed = false
   init(_ j: J, _ e: Engine) { engine = e; title = j["title"].string ?? ""; action = j["action"].string ?? "OK"; cancel = j["cancel"].string ?? ""; other = j["other"].string ?? ""; root = Node(j["root"], self); if j["accessory"].object != nil { accessory = Node(j["accessory"], self) }; panel = nodes.values.filter { $0.kind == "slider" }.count > 3 }

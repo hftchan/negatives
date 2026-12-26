@@ -3,15 +3,20 @@ name: Native app
 on:
   push:
     branches: [native, main]
-    paths: ['lrhost/native/**', 'lrhost/web/*.lua', 'lrhost/ios/plist.py', 'lrhost/test/stand-in.mjs', 'lrhost/test/sync.mjs', 'lrhost/serve.mjs', '.github/workflows/native.yml']
+    paths: ['lrhost/native/**', 'lrhost/web/*.lua', 'lrhost/ios/plist.py', 'lrhost/test/stand-in.mjs', 'lrhost/test/sync.mjs', 'lrhost/test/tls.*', 'lrhost/serve.mjs', '.github/workflows/native.yml']
   workflow_dispatch:
+    inputs:
+      san:
+        description: 'thread or address: run the self-test with that sanitizer instead of the normal jobs'
+        default: ''
 permissions:
   contents: read
 concurrency:
-  group: native-${{ github.ref }}
+  group: native-${{ github.ref }}-${{ inputs.san }}
   cancel-in-progress: true
 jobs:
   sync:
+    if: ${{ !inputs.san }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -26,10 +31,15 @@ jobs:
         include:
           - mac: macos-26
             device: iPhone 15 Pro
+            way: tailnet
           - mac: macos-15
             device: iPad Pro 11-inch (M4)
+            way: public
     runs-on: ${{ matrix.mac }}
-    timeout-minutes: 45
+    timeout-minutes: 60
+    env:
+      SAN: ${{ inputs.san }}
+      MAX: ${{ inputs.san && 2400 || 1100 }}
     steps:
       - uses: actions/checkout@v4
       - uses: actions/cache/restore@v4
@@ -60,7 +70,7 @@ jobs:
             libs/include
           key: libs-iphonesimulator-${{ matrix.mac }}-${{ hashFiles('lrhost/native/deps.sh', 'lrhost/native/xtrans.py') }}
       - name: Build and run every step
-        run: lrhost/native/sim.sh libs sample.raf out "${{ matrix.device }}"
+        run: lrhost/native/sim.sh libs sample.raf out "${{ matrix.device }}" ${{ matrix.way }}
       - if: always()
         run: cat out/summary.md >> "$GITHUB_STEP_SUMMARY" || true
       - uses: actions/upload-artifact@v4
@@ -69,6 +79,7 @@ jobs:
           name: native-${{ matrix.mac }}
           path: out
   ipa:
+    if: ${{ !inputs.san }}
     # GitHub often has no Mac free and then cancels: two kinds are asked, either file is good
     strategy:
       fail-fast: false

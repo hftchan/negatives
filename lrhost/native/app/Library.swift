@@ -14,18 +14,40 @@ struct LibraryView: View { @Environment(Model.self) private var m; @State privat
       }
       .sheet(isPresented: $m.showSettings) { SettingsView().environment(m) }
       .alert("Rename Roll", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) { TextField("Name", text: $name); Button("Cancel", role: .cancel) {}; Button("Rename") { if let r = renaming { m.rename(r, name) } } }
-      .confirmationDialog("Delete “\(deleting?.name ?? "")”?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), titleVisibility: .visible) { Button("Delete Roll", role: .destructive) { if let r = deleting { withAnimation { m.delete(r) } } } } message: { Text("The photos and edits in this app are removed. The originals in your photo library or Files stay.") } }
+      .confirmationDialog("Delete “\(deleting?.name ?? "")”?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), titleVisibility: .visible) { Button("Delete Roll", role: .destructive) { if let r = deleting { withAnimation { m.deleteEverywhere(r) } } }; if let r = deleting, !r.photos.isEmpty, !r.cloud.isEmpty { Button("Remove Downloads Only") { withAnimation { m.removeDownloads(r) } } } } message: { Text(DeleteText.of(m)) } }
   private var list: some View { ScrollView { LazyVGrid(columns: [GridItem(.adaptive(minimum: 165), spacing: 16)], spacing: 22) { ForEach(m.rolls) { r in NavigationLink(value: Route.roll(r)) { RollCard(roll: r) }.buttonStyle(.plain).contextMenu { Button("Rename", systemImage: "pencil") { name = r.name; renaming = r }; Button("Export…", systemImage: "square.and.arrow.up") { m.open(r); m.choosing = r.photos }; Divider(); Button("Delete", systemImage: "trash", role: .destructive) { deleting = r } } } }.padding(.horizontal, 16).padding(.top, 8) } } }
 struct RollCard: View { let roll: Roll
   var body: some View { VStack(alignment: .leading, spacing: 8) { Color.card.aspectRatio(1, contentMode: .fit).overlay { mosaic }.clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous)).overlay { RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(.white.opacity(0.08)) }.overlay(alignment: .bottomTrailing) { if roll.coming > 0 { ProgressView().controlSize(.small).padding(8).glass(Circle()).padding(8) } }
       VStack(alignment: .leading, spacing: 2) { Text(roll.name).font(.headline).lineLimit(1); Text(sub).font(.subheadline).foregroundStyle(.secondary).lineLimit(1) }.padding(.horizontal, 4) } .accessibilityElement(children: .combine) }
   private var sub: String {
     let n = roll.totalCount
-    if roll.photos.isEmpty && roll.remoteCount > 0 { return "\(n) photo\(n == 1 ? "" : "s") · tap to download" }
-    if roll.photos.count < roll.remoteCount { return "\(roll.photos.count)/\(n) downloaded" }
+    if roll.photos.isEmpty && !roll.ghosts.isEmpty { return "\(n) photo\(n == 1 ? "" : "s") · on the mini PC" }
+    if !roll.ghosts.isEmpty { return "\(roll.photos.count) of \(n) on this device" }
     return "\(n) photo" + (n == 1 ? "" : "s") + (roll.done == 0 ? "" : roll.done == n ? " · all converted" : " · \(roll.done) converted")
   }
-  @ViewBuilder private var mosaic: some View { let p = roll.photos.prefix(4); if p.count == 4 { VStack(spacing: 2) { ForEach(0..<2, id: \.self) { y in HStack(spacing: 2) { ForEach(0..<2, id: \.self) { x in Thumb(photo: p[p.startIndex + 2 * y + x]) } } } } } else if let f = p.first { Thumb(photo: f) } else if roll.remoteCount > 0 { Image(systemName: "icloud.and.arrow.down").font(.largeTitle).foregroundStyle(.film) } else { Image(systemName: "film").font(.largeTitle).foregroundStyle(.tertiary) } } }
+  @ViewBuilder private var mosaic: some View { let p = Array(roll.photos.prefix(4)), n = min(4, roll.totalCount); if n == 4 { VStack(spacing: 2) { ForEach(0..<2, id: \.self) { y in HStack(spacing: 2) { ForEach(0..<2, id: \.self) { x in tile(p, 2 * y + x) } } } } } else if n > 0 { tile(p, 0) } else { Image(systemName: "film").font(.largeTitle).foregroundStyle(.tertiary) } } }
+extension RollCard {
+  @ViewBuilder fileprivate func tile(_ p: [Photo], _ i: Int) -> some View {
+    if i < p.count { Thumb(photo: p[i]) } else if i - p.count < roll.ghosts.count { GhostThumb(roll: roll, name: roll.ghosts[i - p.count]) } else { Color.card }
+  }
+}
+/// A photo whose original is still on the mini PC: the small picture from inside the raw file
+struct GhostThumb: View { let roll: Roll, name: String; var badge = false
+  var body: some View {
+    Color.card.overlay {
+      if let d = roll.previews[name], let im = UIImage(data: d) {
+        Image(uiImage: im).resizable().interpolation(.high).scaledToFill().rotationEffect(.degrees(Double(roll.saved[name]?.rot ?? 0) * 90))
+      } else { Image(systemName: "photo").foregroundStyle(.tertiary) }
+    }.clipped().overlay(alignment: .bottomTrailing) {
+      if badge {
+        Group {
+          if roll.waiting.contains(name) { ProgressView().controlSize(.mini) }
+          else { Image(systemName: roll.cloud.contains(name) ? "icloud.and.arrow.down" : "clock").font(.caption2.weight(.semibold)) }
+        }.padding(5).background(.black.opacity(0.55), in: Circle()).padding(5)
+      }
+    }
+  }
+}
 struct Thumb: View { let photo: Photo; var fit = false
   var body: some View { Color.card.overlay { if let t = photo.thumb { Image(uiImage: t).resizable().interpolation(.medium).aspectRatio(contentMode: fit ? .fit : .fill) } else if photo.failed != nil { Image(systemName: "exclamationmark.triangle").foregroundStyle(.secondary) } else { ProgressView().controlSize(.small) } }.clipped() } }
 struct StartStatus: View { @Environment(Model.self) private var m
@@ -46,23 +68,43 @@ struct AddressView: View { @Environment(Model.self) private var m; @State privat
 /// The photos of one roll
 struct RollView: View { let roll: Roll; @Environment(Model.self) private var m; @Environment(\.dismiss) private var dismiss; @State private var selecting = false; @State private var picked = Set<Photo>(); @State private var renaming = false; @State private var name = ""; @State private var deleting = false
   private let columns = [GridItem(.adaptive(minimum: 112), spacing: 3)]; private var chosen: [Photo] { selecting ? roll.photos.filter(picked.contains) : roll.photos }
-  var body: some View { ScrollView { LazyVGrid(columns: columns, spacing: 3) { ForEach(roll.photos) { p in cell(p) } }.padding(.bottom, 12); if m.downloadingRolls.contains(roll.id) {
-        ProgressView("Downloading originals · \(roll.photos.count)/\(roll.totalCount)", value: Double(roll.photos.count), total: Double(max(1, roll.totalCount))).padding()
-      } else if roll.photos.count < roll.remoteCount {
-        Button("Retry Missing Originals") { m.open(roll) }
+  var body: some View { ScrollView { LazyVGrid(columns: columns, spacing: 3) { ForEach(roll.photos) { p in cell(p) }; ForEach(roll.ghosts, id: \.self) { ghost($0) } }.padding(.bottom, 12)
+      if m.downloadingRolls.contains(roll.id) {
+        VStack(spacing: 10) {
+          ProgressView("Downloading originals · \(roll.photos.count) of \(roll.totalCount)", value: Double(roll.photos.count), total: Double(max(1, roll.totalCount)))
+          Button("Pause") { m.pauseDownloads(roll) }.buttonStyle(.bordered)
+        }.font(.footnote).padding(.horizontal, 24).padding(.bottom, 8)
+      } else if !roll.ghosts.isEmpty {
+        VStack(spacing: 8) {
+          let n = m.missing(roll).count
+          if n > 0 {
+            Button { roll.paused = false; m.fetchOriginals(roll) } label: {
+              Label("Download \(n) Original\(n == 1 ? "" : "s") · \(ByteCountFormatter.string(fromByteCount: m.missingBytes(roll), countStyle: .file))", systemImage: "arrow.down.circle")
+            }.buttonStyle(.bordered).disabled(!m.canSync)
+            Text(m.canSync ? "Or tap a photo to fetch only that one." : "Turn off Offline Mode to download.")
+          } else { Text("These photos are still on their way from your other device.") }
+        }.font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal, 24).padding(.bottom, 8)
       }
       Text(footer).font(.footnote).foregroundStyle(.secondary).padding(.bottom, 24) }
       .navigationTitle(selecting ? (picked.isEmpty ? "Select Photos" : "\(picked.count) Selected") : roll.name).navigationBarTitleDisplayMode(.inline).navigationBarBackButtonHidden(selecting)
       .toolbar { if selecting { ToolbarItem(placement: .topBarLeading) { Button(picked.count == roll.photos.count ? "None" : "All") { picked = picked.count == roll.photos.count ? [] : Set(roll.photos) } }; ToolbarItem(placement: .topBarTrailing) { Button("Done") { leave() }.bold() } } else { ToolbarItemGroup(placement: .topBarTrailing) { AddMenu(roll: roll) { Label("Add Photos", systemImage: "plus") }; Menu { Button("Select", systemImage: "checkmark.circle") { selecting = true }; Button("Rename", systemImage: "pencil") { name = roll.name; renaming = true }; Button("Rotate All", systemImage: "rotate.right") { m.rotate(roll.photos) }; Divider(); Button("Delete Roll", systemImage: "trash", role: .destructive) { deleting = true } } label: { Label("More", systemImage: "ellipsis.circle") } } } }
       .alert("Rename Roll", isPresented: $renaming) { TextField("Name", text: $name); Button("Cancel", role: .cancel) {}; Button("Rename") { m.rename(roll, name) } }
-      .confirmationDialog(selecting ? "Delete \(picked.count) photo\(picked.count == 1 ? "" : "s")?" : "Delete “\(roll.name)”?", isPresented: $deleting, titleVisibility: .visible) { Button("Delete", role: .destructive) { withAnimation { if selecting { chosen.forEach(m.remove); leave() } else { m.delete(roll) } } } } message: { Text("They are removed from this app only. Your originals stay where they are.") }
-      .safeAreaInset(edge: .bottom) { HStack(spacing: 10) { Button { let l = chosen; leave(); convert(l) } label: { Label(selecting ? "Convert" : "Convert All", systemImage: "wand.and.stars").font(.headline).frame(maxWidth: .infinity) }.buttonStyle(.borderedProminent).foregroundStyle(.black).disabled(chosen.isEmpty || m.phase != .ready || roll.coming > 0); if selecting { Button { m.rotate(chosen) } label: { Image(systemName: "rotate.right").frame(minWidth: 22) }.buttonStyle(.bordered).disabled(picked.isEmpty).accessibilityLabel("Rotate"); Button(role: .destructive) { deleting = true } label: { Image(systemName: "trash").frame(minWidth: 22) }.buttonStyle(.bordered).disabled(picked.isEmpty).accessibilityLabel("Delete") }; Button { m.choosing = chosen; leave() } label: { Label(selecting ? "Export" : "Export All", systemImage: "square.and.arrow.up").font(.headline).labelStyle(BarLabel(short: selecting)).frame(maxWidth: selecting ? nil : .infinity) }.buttonStyle(.bordered).disabled(chosen.isEmpty || roll.coming > 0).accessibilityLabel("Export") }.controlSize(.large).lineLimit(1).padding(.horizontal, 16).padding(.vertical, 10).background(.bar) }
+      .confirmationDialog(selecting ? "Delete \(picked.count) photo\(picked.count == 1 ? "" : "s")?" : "Delete “\(roll.name)”?", isPresented: $deleting, titleVisibility: .visible) { Button("Delete", role: .destructive) { withAnimation { if selecting { chosen.forEach(m.remove); leave() } else { m.deleteEverywhere(roll) } } }; if !selecting, !roll.photos.isEmpty, !roll.cloud.isEmpty { Button("Remove Downloads Only") { withAnimation { m.removeDownloads(roll) } } } } message: { Text(DeleteText.of(m)) }
+      .safeAreaInset(edge: .bottom) { HStack(spacing: 10) { Button { let l = chosen; leave(); convert(l) } label: { Label(selecting ? "Convert" : "Convert All", systemImage: "wand.and.stars").font(.headline).frame(maxWidth: .infinity) }.buttonStyle(.borderedProminent).foregroundStyle(.black).disabled(chosen.isEmpty || m.phase != .ready || roll.coming > 0 || (!selecting && m.downloadingRolls.contains(roll.id))); if selecting { Button { m.rotate(chosen) } label: { Image(systemName: "rotate.right").frame(minWidth: 22) }.buttonStyle(.bordered).disabled(picked.isEmpty).accessibilityLabel("Rotate"); Button(role: .destructive) { deleting = true } label: { Image(systemName: "trash").frame(minWidth: 22) }.buttonStyle(.bordered).disabled(picked.isEmpty).accessibilityLabel("Delete") }; Button { m.choosing = chosen; leave() } label: { Label(selecting ? "Export" : "Export All", systemImage: "square.and.arrow.up").font(.headline).labelStyle(BarLabel(short: selecting)).frame(maxWidth: selecting ? nil : .infinity) }.buttonStyle(.bordered).disabled(chosen.isEmpty || roll.coming > 0).accessibilityLabel("Export") }.controlSize(.large).lineLimit(1).padding(.horizontal, 16).padding(.vertical, 10).background(.bar) }
       .onReceive(NotificationCenter.default.publisher(for: .tool)) { if $0.object as? String == "select" { selecting = true; picked = Set(roll.photos.prefix(3)) } else { leave() } }
       .onAppear { m.current = nil; m.open(roll) }.onChange(of: m.phase) { m.open(roll) } }
   private var footer: String { roll.coming > 0 ? "Adding \(roll.coming)…" : "\(roll.photos.count) photo\(roll.photos.count == 1 ? "" : "s")" + (roll.done > 0 ? ", \(roll.done) converted" : "") }
+  private func ghost(_ name: String) -> some View {
+    Button { roll.openNext = name; m.fetchOriginals(roll, first: name) } label: { GhostThumb(roll: roll, name: name, badge: true).aspectRatio(1, contentMode: .fit) }
+      .buttonStyle(.plain).contentShape(Rectangle()).disabled(selecting || !roll.cloud.contains(name))
+      .accessibilityLabel((name as NSString).deletingPathExtension + ", not downloaded").accessibilityIdentifier("ghost")
+  }
   private func leave() { selecting = false; picked = [] }
   private func convert(_ l: [Photo]) { guard let f = l.first else { return }; m.edit(f); m.convert(l, active: f) }
   private func cell(_ p: Photo) -> some View { let on = picked.contains(p); return Button { if selecting { if on { picked.remove(p) } else { picked.insert(p) } } else { m.edit(p) } } label: { Thumb(photo: p).aspectRatio(1, contentMode: .fit).overlay { if selecting, on { Color.black.opacity(0.35) } }.overlay(alignment: .bottomTrailing) { if selecting { Image(systemName: on ? "checkmark.circle.fill" : "circle").symbolRenderingMode(.palette).foregroundStyle(on ? .black : .white, on ? .film : .clear).font(.title3).shadow(radius: 2).padding(6) } else if p.done { Image(systemName: "checkmark").font(.system(size: 9, weight: .black)).foregroundStyle(.black).padding(4).background(.film, in: Circle()).padding(6) } } }.buttonStyle(.plain).contentShape(Rectangle()).accessibilityLabel(p.title + (p.done ? ", converted" : "")).accessibilityIdentifier("photo")
       .contextMenu { Button("Convert", systemImage: "wand.and.stars") { convert([p]) }.disabled(p.eid == nil); Button("Rotate", systemImage: "rotate.right") { m.rotate([p]) }; Button("Export…", systemImage: "square.and.arrow.up") { m.choosing = [p] }.disabled(p.eid == nil); Divider(); Button("Delete", systemImage: "trash", role: .destructive) { withAnimation { m.remove(p) } } } preview: { if let t = p.thumb { Image(uiImage: t).resizable().scaledToFit().frame(width: 320) } } } }
 extension Model { func edit(_ p: Photo) { current = p; if path.last != .editor(p.roll) { path.append(.editor(p.roll)) } } }
 struct BarLabel: LabelStyle { let short: Bool; @ViewBuilder func makeBody(configuration c: Configuration) -> some View { if short { c.icon } else { HStack(spacing: 7) { c.icon; c.title } } } }
+enum DeleteText { static func of(_ m: Model) -> String {
+  m.server.isEmpty || Model.testing ? "The photos and edits in this app are removed. The originals in your photo library or Files stay."
+    : "Deleting works on all your devices. The mini PC keeps the originals in its trash folder. Removing downloads only frees space on this device." } }
