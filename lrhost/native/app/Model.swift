@@ -349,7 +349,33 @@ extension Obj { func only(_ l: [String]) -> Obj { var o = Obj(); for k in l { o[
   /// quick check that nothing changed: same text
   func same(_ o: Obj) -> Bool { J.obj(self).text == J.obj(o).text } }
 extension UIImage { convenience init?(pixels p: Pixels, rot: Int = 0) { guard let c = CGImage.rgbx(p.a, p.w, p.h, 8, CGColorSpace(name: CGColorSpace.sRGB)!) else { return nil }; self.init(cgImage: c, scale: 1, orientation: [.up, .right, .down, .left][rot & 3]) } }
-/// While something is being loaded, converted or written, the app keeps running behind other apps: it asks iOS for time and plays silence.
-final class Keeper { static let shared = Keeper(); private var on = Set<String>(), task = UIBackgroundTaskIdentifier.invalid, quiet: AVAudioPlayer?
-  func work(_ k: String, _ b: Bool) { if b { on.insert(k) } else { on.remove(k) }; if on.isEmpty { quiet?.pause(); if task != .invalid { UIApplication.shared.endBackgroundTask(task); task = .invalid } } else { if task == .invalid { task = UIApplication.shared.beginBackgroundTask { [self] in UIApplication.shared.endBackgroundTask(task); task = .invalid } }; play() } }
-  private func play() { if quiet == nil { let n = 8000; var w = Data("RIFF".utf8); w.le32(36 + n); w += Data("WAVEfmt ".utf8); w.le32(16); w.le16(1); w.le16(1); w.le32(8000); w.le32(8000); w.le16(1); w.le16(8); w += Data("data".utf8); w.le32(n); w += Data(repeating: 128, count: n); quiet = try? AVAudioPlayer(data: w); quiet?.numberOfLoops = -1; try? AVAudioSession.sharedInstance().setCategory(.playback, options: .mixWithOthers); NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [self] _ in if !on.isEmpty { quiet?.play() } } }; if quiet?.isPlaying != true { try? AVAudioSession.sharedInstance().setActive(true); quiet?.play() } } }
+/// While something is being loaded, converted, downloaded or written, keeps the app alive behind other apps via silent audio.
+final class Keeper { static let shared = Keeper(); private var on = Set<String>(), quiet: AVAudioPlayer?
+  func work(_ k: String, _ b: Bool) {
+    if b { on.insert(k) } else { on.remove(k) }
+    if on.isEmpty {
+      quiet?.pause()
+      try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    } else {
+      play()
+    }
+  }
+  private func play() {
+    if quiet == nil {
+      let n = 8000; var w = Data("RIFF".utf8); w.le32(36 + n); w += Data("WAVEfmt ".utf8); w.le32(16); w.le16(1); w.le16(1); w.le32(8000); w.le32(8000); w.le16(1); w.le16(8); w += Data("data".utf8); w.le32(n); w += Data(repeating: 128, count: n)
+      quiet = try? AVAudioPlayer(data: w); quiet?.numberOfLoops = -1
+      try? AVAudioSession.sharedInstance().setCategory(.playback, options: .mixWithOthers)
+      NotificationCenter.default.addObserver(forName: AVAudioSession.interruptionNotification, object: nil, queue: .main) { [self] note in
+        let typeRaw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+        if typeRaw == AVAudioSession.InterruptionType.ended.rawValue, !on.isEmpty {
+          try? AVAudioSession.sharedInstance().setActive(true)
+          quiet?.play()
+        }
+      }
+    }
+    if quiet?.isPlaying != true {
+      try? AVAudioSession.sharedInstance().setActive(true)
+      quiet?.play()
+    }
+  }
+}

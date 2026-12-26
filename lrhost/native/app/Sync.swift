@@ -26,9 +26,12 @@ private let transferSession: URLSession = {
 
 /// Real iOS background URLSession delegate so large RAW transfers continue inside `nsurlsessiond`
 /// when the user leaves the roll screen, switches apps, or locks the device.
+/// Automatically detects environments where `com.apple.nsurlsessiond` XPC is unavailable (e.g. LiveContainer / simulator)
+/// and falls back cleanly to `transferSession` + `Keeper` + persisted queue.
 final class BackgroundTransfer: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
   static let shared = BackgroundTransfer()
   static let sessionId = (Bundle.main.bundleIdentifier ?? "local.lrhost.negatives") + ".rawsync"
+  struct DaemonUnavailable: Error {}
 
   private struct State {
     var waiters: [Int: CheckedContinuation<Void, Error>] = [:]
@@ -37,6 +40,8 @@ final class BackgroundTransfer: NSObject, URLSessionDownloadDelegate, @unchecked
     var byKey: [String: URLSessionDownloadTask] = [:]
     var keyForId: [Int: String] = [:]
     var systemHandler: (() -> Void)?
+    var daemonVerified = false
+    var daemonFailed = false
   }
 
   private let lock = Locked(State())
@@ -52,7 +57,21 @@ final class BackgroundTransfer: NSObject, URLSessionDownloadDelegate, @unchecked
     return URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
   }()
 
-  func ensureReady() { _ = session }
+  private static func isDaemonError(_ error: Error) -> Bool {
+    let e = error as NSError
+    if e.domain == NSCocoaErrorDomain && (e.code == 4097 || e.code == 4099) { return true }
+    if e.domain == NSURLErrorDomain && (
+      e.code == NSURLErrorBackgroundSessionWasDisconnected ||
+      e.code == NSURLErrorBackgroundSessionInUseByAnotherProcess ||
+      e.code == NSURLErrorBackgroundSessionRequiresSharedContainer
+    ) { return true }
+    return false
+  }
+
+  func ensureReady() {
+    guard !lock.use({ $0.daemonFailed }) else { return }
+    _ = session
+  }
 
   func handleSystemEvents(identifier: String, completionHandler: @escaping () -> Void) {
     guard identifier == Self.sessionId else { completionHandler(); return }
@@ -71,6 +90,7 @@ final class BackgroundTransfer: NSObject, URLSessionDownloadDelegate, @unchecked
   }
 
   func download(url: URL, rollId: String, name: String, to destURL: URL) async throws {
+    if lock.use({ $0.daemonFailed }) { throw DaemonUnavailable() }
     let key = "\(rollId)\t\(name)"
     let fm = FileManager.default
     try fm.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
@@ -82,20 +102,53 @@ final class BackgroundTransfer: NSObject, URLSessionDownloadDelegate, @unchecked
       let task = session.downloadTask(with: req)
       task.taskDescription = key
       let id = task.taskIdentifier
-      let dup = lock.use { st -> URLSessionDownloadTask? in
+      let (dup, needsProbe) = lock.use { st -> (URLSessionDownloadTask?, Bool) in
         let old = st.byKey[key]
         st.byKey[key] = task
         st.keyForId[id] = key
         st.dests[id] = destURL
         st.waiters[id] = cont
-        return old
+        return (old, !st.daemonVerified)
       }
       dup?.cancel()
       task.resume()
+      // On the first transfer, if nsurlsessiond XPC never delivers a byte within 8s, switch to foreground transferSession immediately.
+      if needsProbe {
+        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 8) { [weak self] in
+          guard let self else { return }
+          let timedOut = self.lock.use { st -> CheckedContinuation<Void, Error>? in
+            guard !st.daemonVerified, let waiter = st.waiters.removeValue(forKey: id) else { return nil }
+            st.daemonFailed = true
+            st.dests.removeValue(forKey: id)
+            st.results.removeValue(forKey: id)
+            if let k = st.keyForId.removeValue(forKey: id), st.byKey[k]?.taskIdentifier == id { st.byKey.removeValue(forKey: k) }
+            return waiter
+          }
+          if let timedOut {
+            task.cancel()
+            timedOut.resume(throwing: DaemonUnavailable())
+          }
+        }
+      }
     }
   }
 
+  func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
+    if totalBytesWritten > 0 { lock.use { $0.daemonVerified = true } }
+  }
+
+  func urlSession(_ session: URLSession, didBecomeInvalidWithError error: Error?) {
+    let waiters = lock.use { st -> [CheckedContinuation<Void, Error>] in
+      st.daemonFailed = true
+      let all = Array(st.waiters.values)
+      st.waiters.removeAll(); st.dests.removeAll(); st.results.removeAll(); st.byKey.removeAll(); st.keyForId.removeAll()
+      return all
+    }
+    for w in waiters { w.resume(throwing: DaemonUnavailable()) }
+  }
+
   func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didFinishDownloadingTo location: URL) {
+    lock.use { $0.daemonVerified = true }
     let id = downloadTask.taskIdentifier
     let desc = downloadTask.taskDescription ?? ""
     let parts = desc.split(separator: "\t", maxSplits: 1).map(String.init)
@@ -138,7 +191,9 @@ final class BackgroundTransfer: NSObject, URLSessionDownloadDelegate, @unchecked
 
   func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
     let id = task.taskIdentifier
+    let daemonErr = error.map(Self.isDaemonError) ?? false
     let (cont, stored) = lock.use { st -> (CheckedContinuation<Void, Error>?, Result<Void, Error>?) in
+      if daemonErr { st.daemonFailed = true }
       if let key = st.keyForId.removeValue(forKey: id), st.byKey[key]?.taskIdentifier == id {
         st.byKey.removeValue(forKey: key)
       }
@@ -146,7 +201,9 @@ final class BackgroundTransfer: NSObject, URLSessionDownloadDelegate, @unchecked
       return (st.waiters.removeValue(forKey: id), st.results.removeValue(forKey: id))
     }
     guard let cont else { return }
-    if let error {
+    if daemonErr {
+      cont.resume(throwing: DaemonUnavailable())
+    } else if let error {
       cont.resume(throwing: error)
     } else if let stored {
       cont.resume(with: stored)
@@ -321,16 +378,13 @@ enum SyncClient {
       do {
         try await BackgroundTransfer.shared.download(url: url, rollId: rollId, name: name, to: destURL)
         return
+      } catch is BackgroundTransfer.DaemonUnavailable {
+        // LiveContainer or simulator without nsurlsessiond XPC: fall back cleanly to transferSession + Keeper.
+        return try await download(path: path, to: destURL)
       } catch let e as Refused {
         throw e
       } catch let e as NSError where e.domain == NSURLErrorDomain && e.code == NSURLErrorCancelled {
         throw e
-      } catch let e as NSError where e.domain == NSURLErrorDomain &&
-          (e.code == NSURLErrorBackgroundSessionWasDisconnected ||
-           e.code == NSURLErrorBackgroundSessionInUseByAnotherProcess ||
-           e.code == NSURLErrorBackgroundSessionRequiresSharedContainer) {
-        // Fallback if a container environment restricts background daemon sessions
-        return try await download(path: path, to: destURL)
       } catch {
         problem = error
       }
