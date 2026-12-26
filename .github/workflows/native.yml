@@ -1,9 +1,9 @@
-# The native app: builds it, runs its self-test in the iPhone simulator, and makes the two IPA files.
+# The native app: builds it, runs its self-test in iPhone and iPad simulators, and makes the two IPA files.
 name: Native app
 on:
   push:
     branches: [native, main]
-    paths: ['lrhost/native/**', 'lrhost/web/*.lua', 'lrhost/ios/plist.py', 'lrhost/test/stand-in.mjs', 'lrhost/serve.mjs', '.github/workflows/native.yml']
+    paths: ['lrhost/native/**', 'lrhost/web/*.lua', 'lrhost/ios/plist.py', 'lrhost/test/stand-in.mjs', 'lrhost/test/sync.mjs', 'lrhost/serve.mjs', '.github/workflows/native.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -11,11 +11,23 @@ concurrency:
   group: native-${{ github.ref }}
   cancel-in-progress: true
 jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - run: node --test lrhost/test/sync.mjs
   simulator:
     strategy:
       fail-fast: false
       matrix:
-        mac: [macos-26, macos-15]
+        include:
+          - mac: macos-26
+            device: iPhone 15 Pro
+          - mac: macos-15
+            device: iPad Pro 11-inch (M4)
     runs-on: ${{ matrix.mac }}
     timeout-minutes: 45
     steps:
@@ -48,7 +60,7 @@ jobs:
             libs/include
           key: libs-iphonesimulator-${{ matrix.mac }}-${{ hashFiles('lrhost/native/deps.sh', 'lrhost/native/xtrans.py') }}
       - name: Build and run every step
-        run: lrhost/native/sim.sh libs sample.raf out
+        run: lrhost/native/sim.sh libs sample.raf out "${{ matrix.device }}"
       - if: always()
         run: cat out/summary.md >> "$GITHUB_STEP_SUMMARY" || true
       - uses: actions/upload-artifact@v4

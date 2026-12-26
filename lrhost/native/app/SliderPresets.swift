@@ -46,7 +46,7 @@ struct SliderPresets: View {
   @State private var deleting: SliderPreset?
   private var presets: [SliderPreset] { (try? JSONDecoder().decode([SliderPreset].self, from: stored)) ?? [] }
   private func save(_ values: [SliderPreset]) {
-    do { stored = try JSONEncoder().encode(values) }
+    do { stored = try JSONEncoder().encode(values); m.syncNow() }
     catch { m.say(error.localizedDescription) }
   }
 

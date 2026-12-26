@@ -191,7 +191,7 @@ extension Model {
       while true {
         // The self-test can pin the lane count for its controlled timing sweep.
         if !j.stop && !Task.isCancelled {
-          let limit = forcedLanes ?? exportLimit(pixels: big, large: large)
+          let limit = min(forcedLanes ?? Int.max, exportLimit(pixels: big, large: large))
           for i in schedule.start(upTo: limit) {
             group.addTask { @MainActor in
               await self.exportOne(j, i, urls[i])
@@ -213,10 +213,8 @@ extension Model {
     case .serious: heat = .serious
     default: heat = .normal
     }
-    let limit = ExportSchedule.limit(pixels: pixels, available: Int(os_proc_available_memory()),
+    return engine.budget.exportLimit(pixels: pixels, available: Int(os_proc_available_memory()),
                                 heat: heat, lowPower: system.isLowPowerModeEnabled, large: large)
-    if GPU.shared?.conservative == true { return min(limit, large ? 1 : 2) }
-    return limit
   }
   @MainActor private func exportOne(_ j: ExportJob, _ i: Int, _ url: URL) async {
     guard !j.stop, !Task.isCancelled else { return }

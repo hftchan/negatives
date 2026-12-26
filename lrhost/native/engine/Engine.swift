@@ -57,7 +57,8 @@ final class Engine { static let BIG: Int32 = 2200, SMALL: Int32 = 1100, THUMB: I
   private(set) var log = Locked([String]()); private var steps = 0, busyMs = 0.0, luaOpen = false
   private(set) var pluginReady = false
   /// data: the app's own folder; nr_net_start has been called for it
-  init(data: String, cores: Int, event: @escaping (Event) -> Void) { self.data = data; root = data + "/root"; self.event = event; nr_cores = Int32(cores); raw = Workers("raw", min(max(cores, 2), 6)); magick = Magick(min(max(cores, 3), 6), tmp: data + "/tmp") }
+  let budget: DeviceBudget
+  init(data: String, cores: Int, budget: DeviceBudget = DeviceBudget(conservative: false), event: @escaping (Event) -> Void) { self.budget = budget; self.data = data; root = data + "/root"; self.event = event; nr_cores = Int32(cores); raw = Workers("raw", budget.decoders(cores: cores)); magick = Magick(min(max(cores, 3), 6), tmp: data + "/tmp") }
   func note(_ s: String) { log.use { $0.append(s); if $0.count > 400 { $0.removeFirst(100) } } }
   private func emit(_ e: Event) { DispatchQueue.main.async { self.event(e) } }
   private func on<T>(_ f: @escaping () throws -> T) async throws -> T { try await lua.run { defer { if self.luaOpen { self.lua.after(0, "step") { self.step() } } }; return try f() } }
@@ -135,6 +136,13 @@ final class Engine { static let BIG: Int32 = 2200, SMALL: Int32 = 1100, THUMB: I
     return cams.count }
   var dcpPackCount: Int { dcpPack.use { $0.cams.count } }
   func evictRawCache() { rawLRU.use { $0.ready.removeAll(); $0.pending.removeAll() } }
+  func relieveMemoryPressure() {
+    evictRawCache()
+    lua.add { [self] in
+      // Leave the most recent pair for the active picture and its comparison.
+      while used.count > 2 { photos[used.removeFirst() - 1].small = nil }
+    }
+  }
   private func tree(_ d: String) -> [String] { (FileManager.default.enumerator(atPath: d)?.allObjects as? [String] ?? []).filter { var x: ObjCBool = false; return FileManager.default.fileExists(atPath: d + "/" + $0, isDirectory: &x) && !x.boolValue }.sorted() }
   private func info(_ f: String) -> stat? { var s = stat(); return stat(f, &s) == 0 ? s : nil }
   // MARK: what the plug-in asks for
@@ -173,7 +181,7 @@ final class Engine { static let BIG: Int32 = 2200, SMALL: Int32 = 1100, THUMB: I
     case nil: looks[u] = .loading; net.add { let r = Reply.get("/look?id=" + enc(u)), l = r.code == 200 ? try? Look(r.data) : nil; self.lua.add { self.looks[u] = l.map { .some($0) } ?? LookState.none; if l == nil { self.emit(.error("The film look \(s["Look"]?["Name"].string ?? "") could not be loaded" + (r.code == 0 ? ": the mini PC is not reachable." : "."))) }; self.lookWaiters.removeValue(forKey: u)?.forEach { $0() }; self.step() } }; return (false, nil) } }
   func look(for s: Obj) async -> Look? { await withCheckedContinuation { k in lua.add { let l = self.look(s); if l.ready { k.resume(returning: l.look) } else { self.lookWaiters[lookId(s), default: []].append { k.resume(returning: self.look(s).look) } } } } }
   /// The working picture (6 MB each) is kept for the photos used last and read again when needed
-  private func small(_ i: Int) -> Pic? { used.removeAll { $0 == i }; used.append(i); while used.count > 40 { photos[used.removeFirst() - 1].small = nil }; let p = photos[i - 1]; if let m = p.small { return m }
+  private func small(_ i: Int) -> Pic? { used.removeAll { $0 == i }; used.append(i); while used.count > budget.workingPhotos { photos[used.removeFirst() - 1].small = nil }; let p = photos[i - 1]; if let m = p.small { return m }
     if !loading.contains(i) { loading.insert(i); raw.add(urgent: true) { let r = Result { try self.smallOf(p.src) }; self.lua.add { self.loading.remove(i); switch r { case .success(let m): p.small = m; case .failure(let x): self.fails[i] = x.localizedDescription }; self.waiters.removeValue(forKey: i)?.forEach { $0() }; self.step() } } }; return nil }
   func small(_ i: Int) async throws -> Pic { try await withCheckedThrowingContinuation { k in lua.add { let give = { if let m = self.small(i) { k.resume(returning: m) } else { k.resume(throwing: Fail(self.fails.removeValue(forKey: i) ?? "The photo could not be read")) } }; if self.photos[i - 1].small != nil { give() } else { _ = self.small(i); self.waiters[i, default: []].append(give) } } } }
   private func readPic(_ f: String, _ m: J) -> Pic? { (try? Data(contentsOf: URL(fileURLWithPath: f), options: .alwaysMapped)).flatMap { Pic($0, m[0].int ?? 0, m[1].int ?? 0) } }
@@ -213,7 +221,7 @@ final class Engine { static let BIG: Int32 = 2200, SMALL: Int32 = 1100, THUMB: I
         cache.pending[f] = nil
         if case .success(let entry) = load.result! {
           cache.ready.append(entry)
-          if cache.ready.count > 3 { cache.ready.removeFirst() }
+          if cache.ready.count > budget.decodedRaws { cache.ready.removeFirst() }
         }
       }
       load.ready.leave()

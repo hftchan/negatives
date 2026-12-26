@@ -9,7 +9,21 @@ import Foundation
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: dir) }
-    let engine = Engine(data: dir.path, cores: 6) { _ in }
+    let tablet = DeviceBudget(conservative: true)
+    let engine = Engine(data: dir.path, cores: 8, budget: tablet) { _ in }
+    precondition(nr_cores == 8 && tablet.decoders(cores: 8) == 4)
+    precondition(tablet.workingPhotos == 16 && tablet.decodedRaws == 2 && tablet.previewBytes == 96 << 20)
+    precondition(DeviceBudget(conservative: false).decoders(cores: 6) == 6)
+    for size in [CGSize(width: 834, height: 1194), CGSize(width: 1194, height: 834),
+                 CGSize(width: 1024, height: 1366), CGSize(width: 1366, height: 1024)] {
+      let layout = EditorLayout(size: size, preferred: 460)
+      precondition(layout.roomy && layout.side && size.width - layout.inspector >= 450)
+    }
+    for w in [320, 393, 507, 694] {
+      let layout = EditorLayout(size: CGSize(width: w, height: 834), preferred: 364)
+      precondition(!layout.roomy && !layout.side)
+    }
+    print("PASS iPad 11 and 12.9 layout rules, compact windows and 8-core memory policy")
 
     for ratio in [0.25, 2.0 / 3.0, 1, 1.5, 3, 9] {
       for angle in [-15.0, -0.1, 0, 0.1, 15] {
@@ -39,6 +53,8 @@ import Foundation
         for heat in [ExportSchedule.Heat.normal, .serious, .critical] {
           for budget in [0, 54, 55, 89, 90, 200] {
             let cap = ExportSchedule.limit(pixels: px, available: px * budget, heat: heat, lowPower: power, large: large)
+            let padLimit = tablet.exportLimit(pixels: px, available: px * budget, heat: heat, lowPower: power, large: large)
+            precondition(padLimit == min(cap, large ? 1 : 2))
             let thermal = heat == .critical ? 1 : ((power || heat == .serious) ? 2 : 3)
             precondition(cap == min(budget < 55 ? 1 : (budget < 90 ? 2 : 3), max(1, thermal - (large ? 1 : 0))))
           }

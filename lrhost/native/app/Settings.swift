@@ -1,5 +1,6 @@
 import SwiftUI
 struct SettingsView: View { @Environment(Model.self) private var m; @Environment(\.dismiss) private var dismiss; @State private var address = ""; @State private var used = "…"; @State private var sent: Bool?
+  @State private var confirmAll = false
   @AppStorage("editor.strip") private var strip = true
   @AppStorage("editor.largeThumbs") private var large = true
   @AppStorage("editor.grid") private var grid = CropGrid.thirds
@@ -34,13 +35,26 @@ struct SettingsView: View { @Environment(Model.self) private var m; @Environment
         if address != m.server { Button("Save Address", action: save) }
         Button { m.syncNow(verbose: true) } label: {
           HStack {
-            Label("Sync Rolls & Edits Now", systemImage: "arrow.triangle.2.circlepath")
+            Label("Sync Now", systemImage: "arrow.triangle.2.circlepath")
             Spacer()
             if m.syncingRolls { ProgressView().controlSize(.small) }
             else if let d = m.lastSync { Text(d, style: .time).font(.caption).foregroundStyle(.secondary) }
           }
-        }.disabled(m.server.isEmpty || m.offlineMode || m.syncingRolls)
-      } header: { Text("Mini PC Sync Server") } footer: { Text("Supports both public HTTPS links (no Tailscale VPN required) and private Tailnet HTTP addresses. Edits sync automatically between iPhone and iPad.") }
+        }.disabled(Model.testing || m.server.isEmpty || m.offlineMode || m.syncingRolls)
+        if let issue = m.syncIssue { Text(issue).foregroundStyle(.orange) }
+        if m.fetchingAll {
+          Text(m.downloadStatus)
+          Button("Pause Downloads") { m.stopDownloads = true }
+        } else if !Model.testing {
+          Button("Download All Originals") { confirmAll = true }
+            .disabled(m.server.isEmpty || m.offlineMode || m.syncingRolls || !m.downloadingRolls.isEmpty)
+            .confirmationDialog("Download all missing RAW files?", isPresented: $confirmAll, titleVisibility: .visible) {
+              Button("Download Originals") { m.syncNow(verbose: true, originals: true) }
+            } message: { Text("Large libraries can use many gigabytes. Keep the app open on Wi-Fi. You can pause and resume without downloading completed files again.") }
+        }
+      } header: { Text("Mini PC Sync Server") } footer: {
+        Text(Model.testing ? "The benchmark uses a separate sample roll." : "Sync Now updates rolls, edits, versions, presets and export settings. Open a roll to download its originals. Offline mode stays local to this device.")
+      }
       Section { Button { dismiss(); DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { m.managing = true; m.engine.call("LR.manager()") } } label: { Label("Licence and Plug-in Settings", systemImage: "key") }.disabled(!m.pluginReady); if case .failed(let t) = m.phase { Text(t).foregroundStyle(.secondary); Button("Try Again") { m.start() } } } header: { Text("Negative Lab Pro") }
       Section { LabeledContent("Photos and edits", value: used) } header: { Text("Storage") } footer: { Text("Raw photos are copied into the app so rolls open at once. Deleting a roll frees its space.") }
       Section("Help") { Button { Task { sent = await m.report() } } label: { HStack { Label("Send Report to the Mini PC", systemImage: "ladybug"); Spacer(); if let s = sent { Image(systemName: s ? "checkmark" : "xmark").foregroundStyle(.secondary) } } }.disabled(m.engine == nil || m.offlineMode); NavigationLink { Licences() } label: { Label("Acknowledgements", systemImage: "doc.text") } }

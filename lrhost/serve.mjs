@@ -161,7 +161,7 @@ function buildDcpPack() {
 }
 
 // ---- Cross-device Roll & Edit Sync ----
-const ROLL_RE = /^[A-Za-z0-9._-]{1,80}$/;
+const ROLL_RE = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,79}$/;
 const validName = n => typeof n === 'string' && n.length > 0 && n.length <= 180 && !n.startsWith('.') && !/[\/\\\0]/.test(n) && n !== '..';
 
 function rollPaths(id) {
@@ -182,7 +182,7 @@ function readRollMeta(id) {
       let st;
       try { st = fs.statSync(p); } catch { continue; }
       if (!st.isFile()) continue;
-      if (!obj.photos[f]) obj.photos[f] = { rot: 0, angle: 0, stretch: 0, updatedAt: Math.floor(st.mtimeMs) };
+      if (!Object.hasOwn(obj.photos, f)) obj.photos[f] = { rot: 0, angle: 0, stretch: 0, updatedAt: Math.floor(st.mtimeMs) };
       obj.photos[f].size = st.size;
       obj.photos[f].hasRaw = true;
     }
@@ -200,9 +200,9 @@ function writeRollMeta(id, obj) {
 
 function mergeRoll(id, incoming) {
   const cur = readRollMeta(id) || { id, name: incoming.name || id, updatedAt: 0, nameUpdatedAt: 0, photos: {} };
-  const inNameTs = Number(incoming.nameUpdatedAt || incoming.updatedAt || 0);
-  const curNameTs = Number(cur.nameUpdatedAt || cur.updatedAt || 0);
-  if (typeof incoming.name === 'string' && incoming.name.trim() && inNameTs >= curNameTs) {
+  const inNameTs = Number(incoming.nameUpdatedAt ?? incoming.updatedAt ?? 0);
+  const curNameTs = Number(cur.nameUpdatedAt ?? cur.updatedAt ?? 0);
+  if (typeof incoming.name === 'string' && incoming.name.trim() && inNameTs > curNameTs) {
     cur.name = incoming.name.trim().slice(0, 80);
     cur.nameUpdatedAt = inNameTs;
   }
@@ -215,10 +215,10 @@ function mergeRoll(id, incoming) {
   let maxTs = Number(cur.updatedAt || 0);
   for (const [fname, p] of Object.entries(inPhotos)) {
     if (!validName(fname) || !p || typeof p !== 'object') continue;
-    const prev = cur.photos[fname];
-    const inTs = Number(p.updatedAt || incoming.updatedAt || 0);
+    const prev = Object.hasOwn(cur.photos, fname) ? cur.photos[fname] : undefined;
+    const inTs = Number(p.updatedAt ?? incoming.updatedAt ?? 0);
     const prevTs = Number(prev?.updatedAt || 0);
-    if (!prev || inTs >= prevTs) {
+    if (!prev || inTs > prevTs) {
       cur.photos[fname] = {
         ...prev,
         rot: Number.isFinite(p.rot) ? (p.rot & 3) : (prev?.rot ?? 0),
@@ -235,7 +235,7 @@ function mergeRoll(id, incoming) {
     }
     if (inTs > maxTs) maxTs = inTs;
   }
-  cur.updatedAt = Math.max(maxTs, Number(incoming.updatedAt || 0), Date.now());
+  cur.updatedAt = Math.max(maxTs, cur.nameUpdatedAt || 0, Number(incoming.updatedAt || 0), cur.deletedAt || 0);
   writeRollMeta(id, cur);
   return readRollMeta(id);
 }
@@ -284,6 +284,30 @@ async function handle(q, s, isPublic) {
     }
 
     // ---- Sync API ----
+    if (u.pathname === '/sync/preferences' && q.method === 'POST') {
+      let updates;
+      try { updates = JSON.parse(await body(q, 2e6)); } catch { return send(400, 'bad preferences'); }
+      if (!updates || Array.isArray(updates) || typeof updates !== 'object') return send(400, 'bad preferences');
+      const file = path.join(syncDir, 'preferences.json');
+      const current = fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')) : {};
+      let changed = false;
+      for (const [key, entry] of Object.entries(updates)) {
+        if (!/^(editor\.(grid|strip|largeThumbs)|export|preset\.[a-f0-9-]{36})$/i.test(key) ||
+            !Number.isSafeInteger(entry?.updatedAt) || entry.updatedAt < 1 ||
+            (entry.value != null && typeof entry.value !== 'string')) return send(400, 'invalid setting');
+        if (entry.updatedAt > (current[key]?.updatedAt ?? 0)) {
+          current[key] = { updatedAt: entry.updatedAt, value: entry.value ?? null };
+          changed = true;
+        }
+      }
+      const data = JSON.stringify(current);
+      if (Buffer.byteLength(data) > 2e6) return send(413, 'preferences too large');
+      if (changed) {
+        fs.writeFileSync(file + '.tmp', data, { mode: 0o600 });
+        fs.renameSync(file + '.tmp', file);
+      }
+      return send(200, data, TY.json);
+    }
     if (u.pathname === '/sync/ping') return send(200, JSON.stringify({ ok: true, sync: true, rolls: listAllRolls().length }), TY.json);
     if (u.pathname === '/sync/rolls') return send(200, JSON.stringify({ rolls: listAllRolls() }), TY.json);
     if (u.pathname === '/sync/roll') {
@@ -316,7 +340,7 @@ async function handle(q, s, isPublic) {
       const dest = path.join(rawDir, name);
       if (q.method === 'POST') {
         fs.mkdirSync(rawDir, { recursive: true });
-        const tmp = path.join(rawDir, '.' + name + '.' + Date.now() + '.tmp');
+        const tmp = path.join(rawDir, '.' + randomUUID() + '.tmp');
         let bytes = 0;
         const MAX_RAW = 250 * 1024 * 1024;
         await new Promise((ok, no) => {
@@ -333,7 +357,16 @@ async function handle(q, s, isPublic) {
           fs.rmSync(tmp, { force: true });
           throw err;
         });
-        fs.renameSync(tmp, dest);
+        // A stale upload must never replace an original that another client just saved.
+        try {
+          if (!bytes) return send(400, 'empty RAW');
+          fs.linkSync(tmp, dest);
+        } catch (e) {
+          if (e.code === 'EEXIST') return send(409, 'RAW already exists');
+          throw e;
+        } finally {
+          fs.rmSync(tmp, { force: true });
+        }
         // Ensure meta.json exists and records size
         const m = readRollMeta(id) || { id, name: id, updatedAt: Date.now(), photos: {} };
         if (!m.photos[name]) m.photos[name] = { rot: 0, angle: 0, stretch: 0, updatedAt: Date.now() };
@@ -441,7 +474,7 @@ async function handle(q, s, isPublic) {
     if (!f.startsWith(web) || !fs.existsSync(f) || !fs.statSync(f).isFile()) return send(404, 'not found');
     send(200, fs.readFileSync(f), TY[f.split('.').pop()] || 'application/octet-stream');
   } catch (e) {
-    console.log(q.url, e);
+    console.log(isPublic ? 'public request' : q.url, e.message);
     if (!s.headersSent) send(500, 'error');
   }
 }

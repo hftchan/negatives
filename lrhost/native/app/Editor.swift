@@ -72,10 +72,10 @@ struct EditorView: View {
   }
 
   @ViewBuilder private func workspace(_ p: Photo, _ size: CGSize) -> some View {
-    let roomy = size.width >= 760 && size.height >= 500
-    let side = roomy || (size.width >= 580 && size.width > size.height)
+    let metrics = EditorLayout(size: size, preferred: width)
+    let roomy = metrics.roomy, side = metrics.side
     let showTools = !collapsed || tool != .none
-    let sideWidth = roomy ? min(width, size.width * 0.46) : min(360, size.width * 0.49)
+    let sideWidth = metrics.inspector
     let layout = side ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
     layout {
       VStack(spacing: 0) {

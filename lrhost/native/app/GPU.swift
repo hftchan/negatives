@@ -29,7 +29,8 @@ fragment float4 fs(V in [[stage_in]], constant float *u [[buffer(0)]], constant 
 """
 final class GPU { static let shared = GPU(); let dev: MTLDevice, queue: MTLCommandQueue, format: MTLPixelFormat
   // Use the GPU family independently of the window size or device name.
-  var conservative: Bool { !dev.supportsFamily(.apple7) }
+  let budget: DeviceBudget
+  var conservative: Bool { budget.conservative }
   private let screen: MTLRenderPipelineState, memory: MTLRenderPipelineState
   private let lock = NSLock()
   private var pics: [(id: String, t: MTLTexture, scale: SIMD3<Float>, inset: CGRect, level: Int)] = []
@@ -40,7 +41,7 @@ final class GPU { static let shared = GPU(); let dev: MTLDevice, queue: MTLComma
   private var lastFrameT = 0.0
   private(set) var frameIntervals: [Double] = []
 
-  private init?() { guard let d = MTLCreateSystemDefaultDevice(), let q = d.makeCommandQueue() else { return nil }; dev = d; queue = q; format = .bgr10a2Unorm; do { let l = try d.makeLibrary(source: shader, options: nil); func pipe(_ f: MTLPixelFormat) throws -> MTLRenderPipelineState { let p = MTLRenderPipelineDescriptor(); p.vertexFunction = l.makeFunction(name: "vs"); p.fragmentFunction = l.makeFunction(name: "fs"); p.colorAttachments[0].pixelFormat = f; return try d.makeRenderPipelineState(descriptor: p) }; screen = try pipe(format); memory = try pipe(.rgba8Unorm) } catch { NSLog("Negatives: \(error)"); return nil }; none = cube([0, 0, 0], 1, 1, 1) }
+  private init?() { guard let d = MTLCreateSystemDefaultDevice(), let q = d.makeCommandQueue() else { return nil }; dev = d; budget = DeviceBudget(conservative: !d.supportsFamily(.apple7)); queue = q; format = .bgr10a2Unorm; do { let l = try d.makeLibrary(source: shader, options: nil); func pipe(_ f: MTLPixelFormat) throws -> MTLRenderPipelineState { let p = MTLRenderPipelineDescriptor(); p.vertexFunction = l.makeFunction(name: "vs"); p.fragmentFunction = l.makeFunction(name: "fs"); p.colorAttachments[0].pixelFormat = f; return try d.makeRenderPipelineState(descriptor: p) }; screen = try pipe(format); memory = try pipe(.rgba8Unorm) } catch { NSLog("Negatives: \(error)"); return nil }; none = cube([0, 0, 0], 1, 1, 1) }
 
   private func cube(_ f: UnsafeBufferPointer<Float>, _ w: Int, _ h: Int, _ d: Int) -> MTLTexture? { let k = MTLTextureDescriptor(); k.textureType = .type3D; k.pixelFormat = .rgba16Float; k.width = w; k.height = h; k.depth = d; guard let t = dev.makeTexture(descriptor: k) else { return nil }; var a = [Float16](repeating: 1, count: w * h * d * 4); for i in 0..<(w * h * d) { for c in 0..<3 { a[4 * i + c] = Float16(f[3 * i + c]) } }; t.replace(region: MTLRegionMake3D(0, 0, 0, w, h, d), mipmapLevel: 0, slice: 0, withBytes: a, bytesPerRow: w * 8, bytesPerImage: w * h * 8); return t }
   private func cube(_ a: [Float], _ w: Int, _ h: Int, _ d: Int) -> MTLTexture? { a.withUnsafeBufferPointer { cube($0, w, h, d) } }
@@ -97,9 +98,10 @@ final class GPU { static let shared = GPU(); let dev: MTLDevice, queue: MTLComma
     pics.append((id, t, scale, inset, level))
     // One full sensor plus a bounded preview cache, including portrait textures.
     var bytes = pics.reduce(0) { $0 + ($1.level == 3 ? 0 : $1.t.allocatedSize) }
-    while pics.count > 1 && (pics.count > 12 || bytes > (conservative ? 96 : 192) << 20) {
-      let old = pics.removeFirst()
-      if old.level != 3 { bytes -= old.t.allocatedSize }
+    while pics.count > 1 && (pics.count > 12 || bytes > budget.previewBytes) {
+      // Neighbour prefetch must not evict the zoomed full sensor.
+      guard let i = pics.firstIndex(where: { $0.level != 3 }), i < pics.count - 1 else { break }
+      bytes -= pics.remove(at: i).t.allocatedSize
     }
   }
 

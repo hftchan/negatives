@@ -1,5 +1,5 @@
-// The self-test app: goes through every feature and runs the iPhone 15 Pro Hardware Potential & Optimization Lab
-// (A17 Pro GPU roofline, CPU core scaling, GPU vs CPU demosaic/develop shootout, 120Hz frame pacing, concurrency sweep, 100% offline verification).
+// The self-test app: goes through every feature and runs the device performance checks
+// (Metal GPU roofline, CPU core scaling, GPU vs CPU demosaic/develop shootout, 120Hz frame pacing, concurrency sweep, 100% offline verification).
 import ImageIO
 import Photos
 import SwiftUI
@@ -12,13 +12,70 @@ import SwiftUI
   let sim = false
 #endif
   var total: Int { steps.count }
-  func begin() { try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true); let old = try? J(parse: Data(contentsOf: URL(fileURLWithPath: dir + "/state.json"))); var from = 0; if let o = old, o["build"].string == Model.version, !o["done"].bool, let i = o["i"].int, steps.indices.contains(i) { for l in o["log"].array ?? [] { rows.append(Row(id: l["n"].int ?? 0, step: l["step"].string ?? "", ok: l["ok"].isNull ? nil : l["ok"].bool, took: l["took"].number ?? 0, info: [:])) }; state["log"] = o["log"]; rows.append(Row(id: i + 1, step: steps[i].0, ok: false, took: 0, info: ["error": "iOS stopped the app here"])); add(i, false, 0, ["error": "iOS stopped the app here"]); from = i + 1 } else { try? FileManager.default.removeItem(atPath: Model.dir("d/s/selftest.json")); for k in ["raw", "c", "out"] { try? FileManager.default.removeItem(atPath: Model.dir("d/\(k)/selftest")) } }
+  private(set) var running = false
+  var stopped = false
+  var sent = false
+  func begin() {
+    guard !running, !done else { return }
+    running = true
+    let fm = FileManager.default
+    try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    // A new process has no open editor or loaded photos. Rebuild prerequisites
+    // instead of skipping into a later test with an empty in-memory roll.
+    if let old = try? J(parse: Data(contentsOf: URL(fileURLWithPath: dir + "/state.json"))),
+       !old["done"].bool, let step = old["cur"].string {
+      state["previousInterruption"] = .str(step)
+    }
+    try? fm.removeItem(atPath: Model.dir("d/s/selftest.json"))
+    for k in ["raw", "c", "out"] { try? fm.removeItem(atPath: Model.dir("d/\(k)/selftest")) }
     state["build"] = .str(Model.version)
-    UIApplication.shared.isIdleTimerDisabled = true; Task { @MainActor in m.start()
-      // the public build has no address inside: wait until it is typed in and the plug-in is here
-      if m.server.isEmpty { now = "Waiting for the mini PC address"; await until(.infinity) { m.phase == .ready } }
-      for i in from..<steps.count { now = steps[i].0; state["i"] = J(i); state["cur"] = .str(now); save(); let t = ms(); var ok: Bool? = false, info: Obj = [:]; do { (ok, info) = try await steps[i].1() } catch { info = ["error": .str(error.localizedDescription)] }; info["MB"] = J(memory()); info["thermal"] = .str(thermalName()); rows.append(Row(id: i + 1, step: now, ok: ok, took: ms() - t, info: info)); add(i, ok, ms() - t, info) }
-      now = ""; done = true; state["done"] = true; save(); let b = Data(J.obj(state).text.utf8); _ = await Task.detached { [run] in Reply.post("/report?run=\(run)&name=log.json", b) }.value; let s = "native self-test: \(rows.filter { $0.ok == true }.count) of \(rows.count) passed; not passed: " + rows.filter { $0.ok == false }.map { "\($0.id) \($0.step) \(J.obj($0.info).text)" }.joined(separator: "; "); _ = await Task.detached { Reply.post("/log", Data(s.utf8)) }.value; open = true } }
+    m.start()
+    Task { @MainActor in
+      defer { running = false; UIApplication.shared.isIdleTimerDisabled = false }
+      now = "Connect to the mini PC"
+      await until(.infinity) { m.phase == .ready }
+      UIApplication.shared.isIdleTimerDisabled = true
+      for i in steps.indices {
+        now = steps[i].0
+        state["i"] = J(i)
+        state["cur"] = .str(now)
+        save()
+        if i == 2 || now.hasPrefix("Lab ") { await sendProgress() }
+        let t = ms()
+        var ok: Bool? = false, info: Obj = [:]
+        do { (ok, info) = try await steps[i].1() }
+        catch { info["error"] = .str(error.localizedDescription) }
+        info["MB"] = J(memory())
+        info["availableMB"] = J(Int(os_proc_available_memory() >> 20))
+        info["thermal"] = .str(thermalName())
+        let elapsed = ms() - t
+        rows.append(Row(id: i + 1, step: steps[i].0, ok: ok, took: elapsed, info: info))
+        add(i, ok, elapsed, info)
+        if (i == 2 || i == 3) && ok != true {
+          stopped = true
+          state["stopped"] = true
+          break
+        }
+      }
+      now = ""
+      done = true
+      state["done"] = true
+      save()
+      open = true
+      await sendProgress()
+    }
+  }
+  func retry() {
+    guard !running else { return }
+    if let r = roll { m.delete(r) }
+    state = [:]; rows = []; open = false; stopped = false; done = false; sent = false
+    begin()
+  }
+  func sendProgress() async {
+    let data = Data(J.obj(state).text.utf8)
+    let result = try? await SyncClient.request(method: "POST", path: "/report?run=\(run)&name=log.json", body: data, timeout: 6)
+    if done { sent = result?.0 == 200 }
+  }
   private func add(_ i: Int, _ ok: Bool?, _ t: Double, _ info: Obj) { var o: Obj = ["n": J(i + 1), "step": .str(steps[i].0), "ok": ok.map { .bool($0) } ?? .null, "took": J(Int(t))]; o.merge(info); state["log"] = .arr((state["log"]?.array ?? []) + [.obj(o)]); state["i"] = J(i); save() }
   private func save() { try? Data(J.obj(state).text.utf8).write(to: URL(fileURLWithPath: dir + "/state.json"), options: .atomic) }
   private func memory() -> Int { var i = task_vm_info_data_t(), n = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / 4); let r = withUnsafeMutablePointer(to: &i) { $0.withMemoryRebound(to: integer_t.self, capacity: Int(n)) { task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &n) } }; return r == KERN_SUCCESS ? Int(i.phys_footprint >> 20) : 0 }
@@ -34,24 +91,69 @@ import SwiftUI
   private func diff(_ a: [UInt8], _ b: [UInt8]) -> (Double, Int) { var s = 0, x = 0, n = 0; for i in 0..<min(a.count, b.count) where i & 3 != 3 { let d = abs(Int(a[i]) - Int(b[i])); s += d; x = max(x, d); n += 1 }; return (Double(s) / Double(max(1, n)), x) }
   private func diffRGB(_ a: Data, _ b: Data) -> (Double, Int) { var s = 0, x = 0, n = 0; let m = min(a.count, b.count); a.withUnsafeBytes { ab in b.withUnsafeBytes { bb in for i in 0..<m where (i & 3) != 3 { let d = abs(Int(ab[i]) - Int(bb[i])); s += d; if d > x { x = d }; n += 1 } } }; return (Double(s) / Double(max(1, n)), x) }
   private func fresh(_ n: Int) throws -> Roll { let r = Roll("selftest", "Harbour, August"); m.rolls.insert(r, at: 0); return r }
-  private func fetch(_ n: String, _ to: String) async throws { let ok = await Task.detached { () -> Int32 in nr_net_file("/files/" + n, to) }.value; if ok != 1 { throw Fail("\(n) could not be fetched from the mini PC") } }
+  private func fetch(_ n: String, _ to: String) async throws {
+    let dest = URL(fileURLWithPath: to)
+    let cache = URL(fileURLWithPath: Model.dir("samples/" + n))
+    let fm = FileManager.default
+    if !fm.fileExists(atPath: cache.path) {
+      now = "Downloading " + n
+      try await SyncClient.download(path: "/files/" + n, to: cache, sample: true)
+    }
+    try fm.copyItem(at: cache, to: dest)
+  }
   private func round1(_ v: Double) -> J { .num((v * 10).rounded() / 10) }
   private func round2(_ v: Double) -> J { .num((v * 100).rounded() / 100) }
   // MARK: the steps
   @ObservationIgnored private lazy var steps: [(String, @MainActor () async throws -> (Bool?, Obj))] = [
-    ("The app starts with the plug-in", { [self] in let t = ms(); await until(90) { m.phase == .ready || m.phase == .address || { if case .failed = m.phase { return true } else { return false } }() }; return (m.phase == .ready, ["build": .str(Model.version), "phase": .str("\(m.phase)"), "ms": J(Int(ms() - t)), "ios": .str(UIDevice.current.systemVersion), "cores": J(ProcessInfo.processInfo.activeProcessorCount), "GB": round1(Double(ProcessInfo.processInfo.physicalMemory) / 1e9), "memoryLimitMB": J(Int(os_proc_available_memory() >> 20)), "gpu": .str(GPU.shared?.dev.name ?? "none"), "conservative": .bool(GPU.shared?.conservative ?? false)]) }),
+    ("The app starts with the plug-in", { [self] in let t = ms(); await until(90) { m.phase == .ready || m.phase == .address || { if case .failed = m.phase { return true } else { return false } }() }; return (m.phase == .ready, ["build": .str(Model.version), "phase": .str("\(m.phase)"), "ms": J(Int(ms() - t)), "ios": .str(UIDevice.current.systemVersion), "cores": J(ProcessInfo.processInfo.activeProcessorCount), "GB": round1(Double(ProcessInfo.processInfo.physicalMemory) / 1e9), "availableMB": J(Int(os_proc_available_memory() >> 20)), "gpu": .str(GPU.shared?.dev.name ?? "none"), "conservative": .bool(GPU.shared?.conservative ?? false)]) }),
     ("Nothing is imported at the start", { [self] in await pause(1); if m.rolls.isEmpty { await shot("1-empty") }; return (Pickers.shared.top?.presentedViewController == nil && m.path.isEmpty, ["rolls": J(m.rolls.count)]) }),
-    ("Sample photos arrive", { [self] in let r = try fresh(0), d = Model.dir("d/raw/selftest"); try FileManager.default.createDirectory(atPath: d, withIntermediateDirectories: true); r.coming += 1; let t = ms(); for k in 1...2 { try await fetch("sample-negative-\(k).raf", d + "/DSCF0\(k)1.raf") }; let size = ((try? FileManager.default.attributesOfItem(atPath: d + "/DSCF011.raf"))?[.size] as? NSNumber)?.intValue ?? 0; r.coming -= 1; let ok = await until(5) { true }; return (ok && size > 1 << 20, ["ms": J(Int(ms() - t)), "MBeach": J(size >> 20)]) }),
+    ("Sample photos arrive", { [self] in
+      let d = Model.dir("d/raw/selftest"), t = ms()
+      try FileManager.default.createDirectory(atPath: d, withIntermediateDirectories: true)
+      for k in 1...2 { try await fetch("sample-negative-\(k).raf", d + "/DSCF0\(k)1.raf") }
+      _ = try fresh(0)
+      return (true, ["ms": J(Int(ms() - t))])
+    }),
     ("Photos are read", { [self] in
-      var r = roll
-      if r == nil { r = try fresh(0) }
-      guard let r else { throw Fail("no roll") }
-      let d = Model.dir("d/raw/selftest"); try FileManager.default.createDirectory(atPath: d, withIntermediateDirectories: true)
-      // If Step 3 was interrupted by iOS, make sure both sample photos exist completely before reading
-      for k in 1...2 { let f = d + "/DSCF0\(k)1.raf"; let sz = ((try? FileManager.default.attributesOfItem(atPath: f))?[.size] as? NSNumber)?.intValue ?? 0; if sz < 1 << 20 { try await fetch("sample-negative-\(k).raf", f) } }
-      let t = ms(); m.arrived(r, last: true); await until(90) { r.coming == 0 && !r.photos.isEmpty && r.photos.allSatisfy { $0.shot != nil || $0.failed != nil } }; let e = ms() - t; await until(5) { r.photos.allSatisfy { $0.thumb != nil } }; let bad = r.photos.compactMap(\.failed); return (r.photos.count == 2 && bad.isEmpty, ["msTwo": J(Int(e)), "failed": .str(bad.joined(separator: ", ")), "camera": .str(r.photos.first?.shot?.info.model ?? "")]) }),
+      guard let r = roll else { throw Fail("No sample roll") }
+      let t = ms()
+      m.arrived(r, last: true)
+      let ready = await until(90) { r.coming == 0 && r.photos.count == 2 && r.photos.allSatisfy { $0.shot != nil } || r.photos.contains { $0.failed != nil } }
+      guard ready, r.photos.count == 2, r.photos.allSatisfy({ $0.shot != nil }) else {
+        throw Fail(r.photos.compactMap(\.failed).first ?? "The two sample photos could not be opened.")
+      }
+      return (true, ["msTwo": J(Int(ms() - t)), "camera": .str(r.photos.first?.shot?.info.model ?? "")])
+    }),
     ("Graphics chip and processor draw the same", { [self] in let p = try need(); guard let g = GPU.shared, let q = m.plan(p), let i = p.eid else { throw Fail("no Metal") }; let pic = try await m.engine.small(i), t = ms(), a = g.read(pic, q, pic.w, pic.h), tg = ms() - t, t2 = ms(), b = render(pic, q, [0, 0, 1, 1], size: nil, space: .sRGB, stride: 4), d = diff(a, [UInt8](b.a)); return (!a.isEmpty && d.0 < 1 && d.1 < 40, ["mean": .num((d.0 * 1000).rounded() / 1000), "max": J(d.1), "gpuMs": round1(tg), "cpuMs": round1(ms() - t2), "size": .str("\(pic.w)x\(pic.h)")]) }),
     ("The photo opens and is sharp", { [self] in let p = try need(), t = ms(); m.path = [.roll(p.roll)]; await pause(0.8); m.edit(p); await until(20) { (GPU.shared?.size(p.id) ?? 0) > 0 }; let first = ms() - t - 800; await until(30) { (GPU.shared?.size(p.id) ?? 0) >= 1900 }; let n = GPU.shared?.size(p.id) ?? 0; return (n >= 1900, ["firstMs": J(Int(first)), "sharpMs": J(Int(ms() - t - 800)), "pixels": J(n)]) }),
+    ("iPad comparison and memory budget", { [self] in
+      guard UIDevice.current.userInterfaceIdiom == .pad else { return (nil, ["note": "iPad only"]) }
+      guard let root = Pickers.shared.top?.view, let gpu = GPU.shared else { throw Fail("Missing iPad editor or Metal device") }
+      let p = try need()
+      @MainActor func frames(_ view: UIView) -> [CGRect] {
+        guard !view.isHidden, view.alpha > 0, view.window != nil else { return [] }
+        if view is Canvas { return [view.convert(view.bounds, to: root)] }
+        return view.subviews.flatMap { frames($0) }
+      }
+      let center = NotificationCenter.default
+      center.post(name: .tool, object: "compare")
+      let paired = await until(4) {
+        let rects = frames(root)
+        return rects.count == 2 && !rects[0].intersects(rects[1]) &&
+          rects.allSatisfy { $0.width >= 100 && $0.height >= 100 && root.bounds.contains($0) }
+      }
+      let rects = frames(root)
+      center.post(name: .tool, object: "single")
+      let single = await until(4) { frames(root).count == 1 }
+      let budget = m.engine.budget
+      let cores = ProcessInfo.processInfo.activeProcessorCount
+      let available = Int(os_proc_available_memory())
+      let limit = budget.exportLimit(pixels: p.pixels.0 * p.pixels.1, available: available, heat: .normal, lowPower: false, large: true)
+      let ok = paired && single && budget.conservative == gpu.conservative && (!gpu.conservative || limit == 1)
+      return (ok, ["canvases": J(rects.count), "returnedToSingle": .bool(single),
+                   "gpu": .str(gpu.dev.name), "cores": J(cores), "rawWorkers": J(budget.decoders(cores: cores)),
+                   "previewCacheMiB": J(budget.previewBytes >> 20), "fullExportLimit": J(limit)])
+    }),
     ("Zoom and movement are smooth (120Hz)", { [self] in let p = try need(), v = Viewport.shared; GPU.shared?.resetFrameStats(); let f0 = GPU.shared?.frames ?? 0, t = ms(); var ticks = 0; await withCheckedContinuation { (k: CheckedContinuation<Void, Never>) in let l = Link { ticks += 1; let e = (ms() - t) / 2000; v.zoom(p, CGPoint(x: v.size.width * (0.5 + 0.3 * sin(e * 9)), y: v.size.height / 2), (1 + sin(e * 12)) * 2 / v.z + 0.01); NotificationCenter.default.post(name: .redraw, object: nil); if e < 1 { return true }; k.resume(); return false }; l.start() }; let dt = ms() - t, fps = Double((GPU.shared?.frames ?? 0) - f0) / dt * 1000; let iv = (GPU.shared?.frameIntervals ?? []).sorted(); let p50 = iv.isEmpty ? 0 : iv[iv.count / 2], p95 = iv.isEmpty ? 0 : iv[Int(Double(iv.count - 1) * 0.95)], p99 = iv.isEmpty ? 0 : iv[Int(Double(iv.count - 1) * 0.99)], dropped = iv.filter { $0 > 10.5 }.count; v.reset(); return (fps > (sim ? 5 : 90), ["fps": round1(fps), "screenTicks": J(ticks), "p50Ms": round1(p50), "p95Ms": round1(p95), "p99Ms": round1(p99), "dropped": J(dropped)]) }),
     ("Looking closely shows every pixel", { [self] in let p = try need(), v = Viewport.shared; guard max(p.shot!.w, p.shot!.h) > 3000 else { return (nil, [:]) }; let t = ms(); v.zoom(p, CGPoint(x: v.size.width / 2, y: v.size.height / 2), 6); NotificationCenter.default.post(name: .redraw, object: nil); await until(60) { GPU.shared?.level(p.id) == 3 }; let n = GPU.shared?.size(p.id) ?? 0, e = ms() - t; await shot("4-zoom"); v.reset(); return (GPU.shared?.level(p.id) == 3 && n >= max(p.shot!.w, p.shot!.h), ["ms": J(Int(e)), "pixels": J(n)]) }),
     ("Border white balance", { [self] in let p = try need(), s = try await m.engine.pickWhite(p.eid!, 0.5, 0.5); m.pickBorder(p, 0.5, 0.5, all: false); let ok = await until(5) { p.s["WhiteBalance"]?.string == "Custom" }; await pause(0.3); m.prepare([p], ["WhiteBalance": "As Shot"]); return (ok && num(s, "Temperature") >= 2000, ["K": .num(num(s, "Temperature")), "tint": .num(num(s, "Tint"))]) }),
@@ -84,7 +186,7 @@ import SwiftUI
     ("The export screen", { [self] in let p = try need(); var o = ExportOptions(); o.format = .jxl; o.store(); m.choosing = p.roll.photos; await shot("8-export"); ExportOptions().store(); await pause(0.5); m.choosing = nil; await pause(0.8); return (true, [:]) }),
     ("Save to Photos", { [self] in let p = try need(), a = await PHPhotoLibrary.requestAuthorization(for: .addOnly); guard a == .authorized || a == .limited else { return (nil, ["note": .str("not allowed: \(a.rawValue)")]) }; var o: Obj = [:], good = true; for f in [Format.jpeg, .heic, .png, .tiff, .jxl, .dng] { var x = ExportOptions(); x.format = f; x.long = 800; let j = ExportJob([p], x, .photos); await m.run(j); let ok = j.failed.isEmpty && j.n == 1; o[f.ext] = .str(ok ? "saved" : j.failed.first ?? "?"); if !ok { good = false } }; return (good, o) }),
     ("Edits are kept", { [self] in let p = try need(); m.keep(p); await pause(1.2); await until(5) { p.snap != nil }; let f = try J(parse: Data(contentsOf: URL(fileURLWithPath: Model.dir("d/s/selftest.json")))), t = f["photos"][p.name]["snap"].string ?? "", s = try await m.engine.add(p.src, rot: p.rot, snap: t); await pause(0.3); let again = await m.engine.snap([s.id])[s.id]; m.engine.remove(s.id); return (t.count > 10 && again?.sorted() == t.sorted(), ["characters": J(t.count)]) }),
-    ("A whole roll of 36", { [self] in guard let r = roll else { throw Fail("no roll") }; let d = Model.dir("d/raw/selftest"), src = r.photos.map(\.src.file); for k in r.photos.count..<36 { try? FileManager.default.copyItem(atPath: src[k % src.count], toPath: d + String(format: "/DSCF1%02d.raf", k)) }; let t = ms(); m.arrived(r, last: true); await until(300) { r.coming == 0 && r.photos.allSatisfy { $0.shot != nil || $0.failed != nil } }; let e = ms() - t; for (k, p) in r.photos.enumerated() where k % 5 == 3 && p.shot != nil { m.rotate([p]) }; m.path = [.roll(r)]; m.current = nil; await until(10) { r.photos.allSatisfy { $0.thumb != nil } }; let bad = r.photos.filter { $0.failed != nil }.count; await shot("2-roll"); NotificationCenter.default.post(name: .tool, object: "select"); await shot("2-select"); NotificationCenter.default.post(name: .tool, object: ""); m.path = []; await pause(0.5); await shot("1-rolls"); return (r.photos.count == 36 && bad == 0, ["ms": J(Int(e)), "perPhoto": J(Int(e / 34)), "failed": J(bad)]) }),
+    ("A whole roll of 36", { [self] in guard let r = roll else { throw Fail("no roll") }; let d = Model.dir("d/raw/selftest"), src = r.photos.map(\.src.file); guard !src.isEmpty, src.count <= 36 else { throw Fail("No usable sample roll") }; for k in r.photos.count..<36 { try FileManager.default.copyItem(atPath: src[k % src.count], toPath: d + String(format: "/DSCF1%02d.raf", k)) }; let t = ms(); m.arrived(r, last: true); await until(300) { r.coming == 0 && r.photos.allSatisfy { $0.shot != nil || $0.failed != nil } }; let e = ms() - t; for (k, p) in r.photos.enumerated() where k % 5 == 3 && p.shot != nil { m.rotate([p]) }; m.path = [.roll(r)]; m.current = nil; await until(10) { r.photos.allSatisfy { $0.thumb != nil } }; let bad = r.photos.filter { $0.failed != nil }.count; await shot("2-roll"); NotificationCenter.default.post(name: .tool, object: "select"); await shot("2-select"); NotificationCenter.default.post(name: .tool, object: ""); m.path = []; await pause(0.5); await shot("1-rolls"); return (r.photos.count == 36 && bad == 0, ["ms": J(Int(e)), "perPhoto": J(Int(e / 34)), "failed": J(bad)]) }),
     ("Exporting ten", { [self] in guard let r = roll else { throw Fail("no roll") }; let l = Array(r.photos.filter { $0.shot != nil }.prefix(10)); var x = ExportOptions(); x.long = 2048; let j = ExportJob(l, x, .files), t = ms(); await m.produce(j); let elapsed = ms() - t
       let ordered = j.files.map { $0.deletingPathExtension().lastPathComponent } == l.map(\.title)
       let stopped = ExportJob(l, x, .files)
@@ -93,14 +195,16 @@ import SwiftUI
       let ok = l.count == 10 && ordered && j.failed.isEmpty && stopped.n == 0 && stopped.files.isEmpty
       return (ok, ["peakLanes": J(j.peakLanes), "ordered": .bool(ordered), "perPhotoMs": J(Int(elapsed / Double(max(1, l.count)))), "failed": .str(j.failed.first ?? "")]) }),
     // MARK: Hardware Potential & Optimization Lab
-    ("Lab 1: A17 Pro GPU Roofline & UMA Bandwidth", { [self] in
+    ("Lab 1: Metal GPU Roofline & UMA Bandwidth", { [self] in
       guard let gp = GPUPipeline.shared else { return (false, ["error": .str(GPUPipeline.initError ?? "no Metal")]) }
       let roof = await Task.detached { gp.benchmarkRoofline() }.value
       let cpuBW = await Task.detached { nr_bench_memcpy(32 << 20, 8) }.value
       return (roof.umaGBps > 0, ["fp16TFLOPS": round2(roof.fp16TFLOPS), "fp32TFLOPS": round2(roof.fp32TFLOPS), "gpuGBps": round1(roof.umaGBps), "cpuGBps": round1(cpuBW)])
     }),
     ("Lab 2: CPU Core Scaling (P-cores vs E-cores)", { [self] in
-      let p = try need(), q = m.plan(p)!, pic = try await m.engine.small(p.eid!)
+      let p = try need()
+      guard let q = m.plan(p), let id = p.eid else { throw Fail("Missing preview") }
+      let pic = try await m.engine.small(id)
       let cores = ProcessInfo.processInfo.activeProcessorCount
       let sweep = Array(Set([1, 2, min(4, cores), cores])).sorted()
       let res = await Task.detached { () -> [(Int, Double)] in
@@ -189,18 +293,22 @@ import SwiftUI
       var x = ExportOptions(); x.format = .heic; x.depth["HEIC"] = 10; x.long = 2048
       var info: Obj = [:]
       var passed = l.count == n
-      for lanes in [1, 2, 3] {
+      for lanes in 1...(m.engine.budget.conservative ? 2 : 3) {
         let j = ExportJob(l, x, .files), t0 = ms()
         await m.produce(j, lanes: lanes)
         passed = passed && j.failed.isEmpty && Set(j.files).count == l.count
         let per = Int((ms() - t0) / Double(max(1, l.count)))
-        info["lanes\(lanes)"] = .str("\(per)ms/photo (\(j.failed.count) err)")
+        info["lanes\(lanes)"] = .str("\(per)ms/photo (\(j.peakLanes) active, \(j.failed.count) errors)")
       }
       // Also test full-size 24MP heterogeneous GPU+CPU dual-engine batch (2 lanes vs 1 lane)
       let fN = sim ? 2 : 4
       let fl = Array(r.photos.filter { $0.shot != nil }.prefix(fN))
       var fx = ExportOptions(); fx.format = .jpeg; fx.long = 0
       let j1 = ExportJob(fl, fx, .files), tf1 = ms(); await m.produce(j1, lanes: 1); let p1 = Int((ms() - tf1) / Double(max(1, fl.count)))
+      if m.engine.budget.conservative {
+        info["full24MP_1lane"] = .str("\(p1)ms/photo")
+        return (passed && j1.failed.isEmpty && Set(j1.files).count == fN, info)
+      }
       let j2 = ExportJob(fl, fx, .files), tf2 = ms(); await m.produce(j2, lanes: 2); let p2 = Int((ms() - tf2) / Double(max(1, fl.count)))
       info["full24MP_1lane"] = .str("\(p1)ms/photo")
       info["full24MP_hetero2lane"] = .str("\(p2)ms/photo (\(String(format: "%.2f", Double(p1) / max(1.0, Double(p2))))x)")
@@ -355,4 +463,13 @@ import SwiftUI
   /// turn a finished picture back to how the camera saw it, to compare
   private func upright(_ i: CGImage, _ p: Photo) -> CGImage { let r = p.rot & 3; if r == 0 { return i }; let w = r & 1 == 1 ? i.height : i.width, h = r & 1 == 1 ? i.width : i.height; let u = UIGraphicsImageRenderer(size: CGSize(width: w, height: h), format: { let f = UIGraphicsImageRendererFormat(); f.scale = 1; return f }()).image { _ in UIImage(cgImage: i, scale: 1, orientation: [.up, .left, .down, .right][r]).draw(in: CGRect(x: 0, y: 0, width: w, height: h)) }; return u.cgImage ?? i } }
 struct SelfTestPill: View { @State private var t = SelfTest.shared
-  var body: some View { @Bindable var t = t; if !t.hide { Button { t.open = true } label: { HStack(spacing: 10) { if t.done { Image(systemName: t.rows.contains { $0.ok == false } ? "xmark.circle.fill" : "checkmark.circle.fill").foregroundStyle(.film); Text("\(t.rows.filter { $0.ok == true }.count) of \(t.rows.count) passed") } else { ProgressView().controlSize(.small); Text("\(t.rows.count + 1)/\(t.total) \(t.now)").lineLimit(1) } }.font(.footnote.weight(.medium)).padding(.horizontal, 16).padding(.vertical, 10).glass() }.buttonStyle(.plain).padding(.bottom, 60).sheet(isPresented: $t.open) { NavigationStack { List(t.rows) { r in VStack(alignment: .leading, spacing: 3) { HStack { Image(systemName: r.ok == nil ? "minus.circle" : r.ok! ? "checkmark.circle.fill" : "xmark.circle.fill").foregroundStyle(r.ok == nil ? .secondary : r.ok! ? Color.green : .red); Text("\(r.id). \(r.step)"); Spacer(); Text(String(format: "%.1f s", r.took / 1000)).foregroundStyle(.secondary).monospacedDigit() }.font(.subheadline); Text(r.info.keys.map { k in k + " " + (r.info[k]!.string ?? r.info[k]!.text) }.joined(separator: " · ")).font(.caption2).foregroundStyle(.secondary) } }.navigationTitle("Self-Test").navigationBarTitleDisplayMode(.inline).toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { t.open = false } } } } } } } }
+  var body: some View { @Bindable var t = t; if !t.hide { Button { t.open = true } label: { HStack(spacing: 10) { if t.done { Image(systemName: t.rows.contains { $0.ok == false } ? "xmark.circle.fill" : "checkmark.circle.fill").foregroundStyle(.film); Text("\(t.rows.filter { $0.ok == true }.count) of \(t.rows.count) passed") } else { ProgressView().controlSize(.small); Text("\(t.rows.count + 1)/\(t.total) \(t.now)").lineLimit(1) } }.font(.footnote.weight(.medium)).padding(.horizontal, 16).padding(.vertical, 10).glass() }.buttonStyle(.plain).padding(.bottom, 60).sheet(isPresented: $t.open) { NavigationStack { List {
+      if t.stopped {
+        Text(t.rows.last?.info["error"]?.string ?? "The samples could not be opened. Check the mini PC address.")
+        Button("Retry Benchmark") { t.retry() }.disabled(t.running)
+      }
+      if t.done {
+        if t.sent { Label("Report sent", systemImage: "checkmark.circle") }
+        else { Button("Send Report Again") { Task { await t.sendProgress() } } }
+      }
+      ForEach(t.rows) { r in VStack(alignment: .leading, spacing: 3) { HStack { Image(systemName: r.ok == nil ? "minus.circle" : r.ok! ? "checkmark.circle.fill" : "xmark.circle.fill").foregroundStyle(r.ok == nil ? .secondary : r.ok! ? Color.green : .red); Text("\(r.id). \(r.step)"); Spacer(); Text(String(format: "%.1f s", r.took / 1000)).foregroundStyle(.secondary).monospacedDigit() }.font(.subheadline); Text(r.info.keys.map { k in k + " " + (r.info[k]!.string ?? r.info[k]!.text) }.joined(separator: " · ")).font(.caption2).foregroundStyle(.secondary) } } }.navigationTitle("Self-Test").navigationBarTitleDisplayMode(.inline).toolbar { ToolbarItem(placement: .confirmationAction) { Button("Done") { t.open = false } } } } } } } }

@@ -4,7 +4,7 @@ import UniformTypeIdentifiers
 @main struct NegativesApp: App { @Environment(\.scenePhase) private var phase; @State private var m = Model.shared
   init() { UIScrollView.appearance().keyboardDismissMode = .interactive; DispatchQueue.global(qos: .utility).async { _ = GPUPipeline.shared } }
   var body: some Scene { WindowGroup { RootView().environment(m).tint(.film).preferredColorScheme(.dark).task { if Model.testing { SelfTest.shared.begin() } else { m.start() } }
-      .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in GPU.shared?.trim(); m.engine?.evictRawCache() } }
+      .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in GPU.shared?.trim(); m.engine?.relieveMemoryPressure() } }
     .onChange(of: phase) { _, p in if p == .active { if m.current != nil { NotificationCenter.default.post(name: .redraw, object: nil) }; if m.phase == .ready { m.syncNow() } }
       if p == .background { GPU.shared?.trim(); let t = UIApplication.shared.beginBackgroundTask(); Task { @MainActor in await m.flush(); UIApplication.shared.endBackgroundTask(t) } } } } }
 extension Color { /// the orange of a film border

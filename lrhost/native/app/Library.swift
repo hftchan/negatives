@@ -5,8 +5,13 @@ struct AddMenu<L: View>: View { var roll: Roll?; @ViewBuilder let label: () -> L
 struct LibraryView: View { @Environment(Model.self) private var m; @State private var renaming: Roll?; @State private var name = ""; @State private var deleting: Roll?
   var body: some View { @Bindable var m = m
     Group { if m.phase == .address, m.rolls.isEmpty { AddressView() } else if m.rolls.isEmpty { ContentUnavailableView { Label("No Rolls Yet", systemImage: "film.stack") } description: { Text("Add the raw photos you took of your negatives. Each import becomes a roll.") } actions: { AddMenu { Label("Add Photos", systemImage: "plus").font(.headline).padding(.horizontal, 8) }.buttonStyle(.borderedProminent).controlSize(.large).foregroundStyle(.black) } } else { list } }
-      .navigationTitle("Rolls").toolbar { ToolbarItem(placement: .topBarLeading) { Button("Settings", systemImage: "gearshape") { m.showSettings = true } }; ToolbarItemGroup(placement: .topBarTrailing) { if !m.server.isEmpty && !m.offlineMode { Button { m.syncNow(verbose: true) } label: { if m.syncingRolls { ProgressView().controlSize(.small) } else { Label("Sync", systemImage: "arrow.triangle.2.circlepath") } }.disabled(m.syncingRolls) }; AddMenu { Label("Add Photos", systemImage: "plus") } } }
-      .safeAreaInset(edge: .bottom) { StartStatus() }
+      .navigationTitle("Rolls").toolbar { ToolbarItem(placement: .topBarLeading) { Button("Settings", systemImage: "gearshape") { m.showSettings = true } }; ToolbarItemGroup(placement: .topBarTrailing) { if !Model.testing && !m.server.isEmpty && !m.offlineMode { Button { m.syncNow(verbose: true) } label: { if m.syncingRolls { ProgressView().controlSize(.small) } else { Label("Sync", systemImage: "arrow.triangle.2.circlepath") } }.disabled(m.syncingRolls) }; AddMenu { Label("Add Photos", systemImage: "plus") } } }
+      .safeAreaInset(edge: .bottom) {
+        VStack {
+          if let issue = m.syncIssue { Text(issue).font(.footnote).foregroundStyle(.orange) }
+          StartStatus()
+        }
+      }
       .sheet(isPresented: $m.showSettings) { SettingsView().environment(m) }
       .alert("Rename Roll", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) { TextField("Name", text: $name); Button("Cancel", role: .cancel) {}; Button("Rename") { if let r = renaming { m.rename(r, name) } } }
       .confirmationDialog("Delete “\(deleting?.name ?? "")”?", isPresented: Binding(get: { deleting != nil }, set: { if !$0 { deleting = nil } }), titleVisibility: .visible) { Button("Delete Roll", role: .destructive) { if let r = deleting { withAnimation { m.delete(r) } } } } message: { Text("The photos and edits in this app are removed. The originals in your photo library or Files stay.") } }
@@ -32,15 +37,21 @@ struct AddressView: View { @Environment(Model.self) private var m; @State privat
   var body: some View { VStack(spacing: 18) { Image(systemName: "externaldrive.connected.to.line.below").font(.system(size: 44)).foregroundStyle(.film); Text("Connect Your Mini PC").font(.title2.bold()); Text("Negative Lab Pro is fetched from it once. After that the app works without it.").multilineTextAlignment(.center).foregroundStyle(.secondary)
       TextField("https://host:10000/token", text: $a).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled().focused($on).submitLabel(.go).onSubmit(go).padding(14).background(Color.card, in: RoundedRectangle(cornerRadius: 14)); if bad { Text("That does not look like an address. Example: https://host:10000/token or http://100.1.2.3:8790").font(.footnote).foregroundStyle(.red) }
       Button(action: go) { Text("Connect").font(.headline).frame(maxWidth: .infinity) }.buttonStyle(.borderedProminent).controlSize(.large).foregroundStyle(.black).disabled(a.isEmpty)
+      if !Model.testing {
       Divider().padding(.vertical, 4)
       Button { m.useBuiltInEngine() } label: { Label("Use Built-in Film Lab", systemImage: "film.stack").font(.headline).frame(maxWidth: .infinity) }.buttonStyle(.bordered).controlSize(.large)
       Text("Convert C-41 and B&W negatives natively on-device with no Mini PC or plug-in required.").font(.caption).multilineTextAlignment(.center).foregroundStyle(.secondary)
-    }.padding(28).frame(maxWidth: 460) }
+    } }.padding(28).frame(maxWidth: 460) }
   private func go() { bad = !m.setServer(a); if !bad { on = false } } }
 /// The photos of one roll
 struct RollView: View { let roll: Roll; @Environment(Model.self) private var m; @Environment(\.dismiss) private var dismiss; @State private var selecting = false; @State private var picked = Set<Photo>(); @State private var renaming = false; @State private var name = ""; @State private var deleting = false
   private let columns = [GridItem(.adaptive(minimum: 112), spacing: 3)]; private var chosen: [Photo] { selecting ? roll.photos.filter(picked.contains) : roll.photos }
-  var body: some View { ScrollView { LazyVGrid(columns: columns, spacing: 3) { ForEach(roll.photos) { p in cell(p) } }.padding(.bottom, 12); Text(footer).font(.footnote).foregroundStyle(.secondary).padding(.bottom, 24) }
+  var body: some View { ScrollView { LazyVGrid(columns: columns, spacing: 3) { ForEach(roll.photos) { p in cell(p) } }.padding(.bottom, 12); if m.downloadingRolls.contains(roll.id) {
+        ProgressView("Downloading originals · \(roll.photos.count)/\(roll.totalCount)", value: Double(roll.photos.count), total: Double(max(1, roll.totalCount))).padding()
+      } else if roll.photos.count < roll.remoteCount {
+        Button("Retry Missing Originals") { m.open(roll) }
+      }
+      Text(footer).font(.footnote).foregroundStyle(.secondary).padding(.bottom, 24) }
       .navigationTitle(selecting ? (picked.isEmpty ? "Select Photos" : "\(picked.count) Selected") : roll.name).navigationBarTitleDisplayMode(.inline).navigationBarBackButtonHidden(selecting)
       .toolbar { if selecting { ToolbarItem(placement: .topBarLeading) { Button(picked.count == roll.photos.count ? "None" : "All") { picked = picked.count == roll.photos.count ? [] : Set(roll.photos) } }; ToolbarItem(placement: .topBarTrailing) { Button("Done") { leave() }.bold() } } else { ToolbarItemGroup(placement: .topBarTrailing) { AddMenu(roll: roll) { Label("Add Photos", systemImage: "plus") }; Menu { Button("Select", systemImage: "checkmark.circle") { selecting = true }; Button("Rename", systemImage: "pencil") { name = roll.name; renaming = true }; Button("Rotate All", systemImage: "rotate.right") { m.rotate(roll.photos) }; Divider(); Button("Delete Roll", systemImage: "trash", role: .destructive) { deleting = true } } label: { Label("More", systemImage: "ellipsis.circle") } } } }
       .alert("Rename Roll", isPresented: $renaming) { TextField("Name", text: $name); Button("Cancel", role: .cancel) {}; Button("Rename") { m.rename(roll, name) } }
