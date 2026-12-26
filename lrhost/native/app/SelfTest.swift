@@ -20,7 +20,7 @@ import SwiftUI
     running = true
 #if SANITIZED
     // One mistake on purpose: a report without it would only mean that the detector is not listening.
-    for _ in 0..<2 { Thread.detachNewThread { for _ in 0..<1000 { deliberateRace += 1 } } }
+    for _ in 0..<2 { Thread.detachNewThread { for _ in 0..<500 { deliberateRace += 1; usleep(1000) } } }
 #endif
     let fm = FileManager.default
     try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)

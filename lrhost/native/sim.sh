@@ -19,7 +19,10 @@ CA=();[ $WAY != public ]||CA=(-k) # whether the certificate is right is for iOS 
 for i in $(seq 12);do curl -sS -f --noproxy '*' --max-time 20 ${CA[@]+"${CA[@]}"} "$ADDR/sync/ping" && break;kill -0 $PC || cat "$OUT/mini-pc.log";sleep 5;done;echo
 curl -s -f --noproxy '*' --max-time 20 ${CA[@]+"${CA[@]}"} -o /dev/null "$ADDR/sync/ping"||{ say "the stand-in mini PC does not answer at $WAY";exit 1;}
 xcrun simctl install "$U" "$A"||{ say "did not install";exit 1;};xcrun simctl privacy "$U" grant photos-add $ID;xcrun simctl status_bar "$U" override --time 9:41 --batteryState charged --batteryLevel 100 --wifiBars 3 --cellularBars 4 2>/dev/null
-go(){ local o=();[ -z "${SAN:-}" ]||[ "$1" != $ID ]||o=(--stderr="$OUT/sanitizer-$SECONDS.log");SIMCTL_CHILD_TSAN_OPTIONS=halt_on_error=0:report_signal_unsafe=0 SIMCTL_CHILD_ASAN_OPTIONS=detect_leaks=0 xcrun simctl launch ${o[@]+"${o[@]}"} "$U" "$1"; };go $ID||{ say "did not launch";exit 1;};D=$(xcrun simctl get_app_container "$U" $ID data)/Library/Negatives/d/out/test
+if [ "${SAN:-}" = thread ];then # does the detector work in this simulator at all?
+ printf '#include <pthread.h>\n#include <unistd.h>\nint planted;void*f(void*x){for(int i=0;i<200;i++){planted++;usleep(1000);}return x;}int main(){pthread_t a,b;pthread_create(&a,0,f,0);pthread_create(&b,0,f,0);pthread_join(a,0);pthread_join(b,0);}' >"$W/r.c"
+ xcrun --sdk iphonesimulator clang -target arm64-apple-ios17.0-simulator -fsanitize=thread -g "$W/r.c" -o "$W/r" && for o in "" ":log_path=$OUT/small-file";do SIMCTL_CHILD_TSAN_OPTIONS="halt_on_error=0$o" xcrun simctl spawn "$U" "$W/r" >>"$OUT/small-stderr.log" 2>&1;done;grep -c "WARNING: ThreadSanitizer" "$OUT"/small-*;fi
+go(){ local o=();[ -z "${SAN:-}" ]||[ "$1" != $ID ]||o=(--stderr="$OUT/sanitizer-$SECONDS.log");SIMCTL_CHILD_TSAN_OPTIONS=halt_on_error=0:report_signal_unsafe=0:log_path="$OUT/sanitizer-report" SIMCTL_CHILD_ASAN_OPTIONS=detect_leaks=0 xcrun simctl launch ${o[@]+"${o[@]}"} "$U" "$1"; };go $ID||{ say "did not launch";exit 1;};D=$(xcrun simctl get_app_container "$U" $ID data)/Library/Negatives/d/out/test
 stops=0;last=;bg=0;T0=$SECONDS;while [ $((SECONDS-T0)) -lt ${MAX:-1100} ];do
  IFS='|' read -r i cur shot wait fin < <(python3 -c "
 import json
@@ -44,3 +47,7 @@ for l in s['log']:
 t.append(f"\n{len(bad)} failed, {len(s['log'])} steps, the app stopped {stops} times by itself, {'finished' if s.get('done') else 'NOT finished'}")
 open(o+'/summary.md','w').write('\n'.join(t)+'\n');print('\n'.join(t));sys.exit(bool(bad or stops or not s.get('done')))
 P
+R=$?
+if [ "${SAN:-}" = thread ];then echo "races:";cat "$OUT"/sanitizer* 2>/dev/null|grep "^SUMMARY"|sort|uniq -c
+ cat "$OUT"/sanitizer* 2>/dev/null|grep -q deliberateRace||{ say "the planted race was not reported, so an empty list means nothing";exit 1;};fi
+exit $R
