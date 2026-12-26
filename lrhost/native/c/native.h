@@ -60,6 +60,9 @@ uint8_t *nr_inflate(const uint8_t *b, size_t n, size_t *out);  // zlib
 uint8_t *nr_jxl(const void *px, int w, int h, int bits, float distance, int lossless, int effort, const uint8_t *icc, size_t iccn, const uint8_t *exif, size_t exifn, size_t *n);
 /* ---- the mini PC and what is kept of it (see net.c) ---- */
 typedef struct { char *p; size_t n; int code; } NRReply;    // code 0: not reachable; free p
+typedef NRReply (*NRHttpFn)(const char *method, const char *url, const char *body, size_t n);
+typedef int (*NRFileFn)(const char *url, const char *to);
+void nr_net_set_http(NRHttpFn http_fn, NRFileFn file_fn);   // optional native HTTPS transport (URLSession on iOS)
 int nr_net_start(const char *data, const char *server, int local);
 const char *nr_net_server(void); int nr_net_set(const char *address);
 void nr_net_offline(int on); int nr_net_is_offline(void);

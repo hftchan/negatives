@@ -18,9 +18,11 @@
 #include <sys/time.h>
 #include <unistd.h>
 #define P 1100
-static char D[P], HOST[256], HPORT[8], SERVER[300]; static int core_local; static volatile int core_offline;
+static char D[P], HOST[256], HPORT[8], SERVER[512], PREFIX[256]; static int core_local, is_https; static volatile int core_offline;
+static NRHttpFn ext_http; static NRFileFn ext_file;
 static pthread_mutex_t mq = PTHREAD_MUTEX_INITIALIZER, mf = PTHREAD_MUTEX_INITIALIZER, mr = PTHREAD_MUTEX_INITIALIZER, ml = PTHREAD_MUTEX_INITIALIZER;
 typedef NRReply Buf;
+void nr_net_set_http(NRHttpFn http_fn, NRFileFn file_fn) { ext_http = http_fn; ext_file = file_fn; }
 
 static char *slurp(const char *f, size_t *n) { int d = open(f, O_RDONLY); struct stat s; if (d < 0) return 0; if (fstat(d, &s) || !S_ISREG(s.st_mode)) { close(d); return 0; }
   char *b = malloc(s.st_size + 1); size_t k = 0; ssize_t r; while (b && k < (size_t)s.st_size && (r = read(d, b + k, s.st_size - k)) > 0) k += r; close(d); if (!b) return 0; if (k != (size_t)s.st_size) { free(b); return 0; } b[k] = 0; if (n) *n = k; return b; }
@@ -41,8 +43,10 @@ static int dial(const char *h, const char *port, int ms) { struct addrinfo hint 
 static int sendall(int s, const char *b, size_t n) { while (n) { ssize_t r = send(s, b, n, 0); if (r <= 0) { if (r < 0 && errno == EINTR) continue; return -1; } b += r; n -= r; } return 0; }
 static const char *hdr(const char *h, const char *name) { size_t n = strlen(name); for (const char *p = h; (p = strstr(p, "\r\n")); ) { p += 2; if (!strncasecmp(p, name, n) && p[n] == ':') { p += n + 1; while (*p == ' ') p++; return p; } } return 0; }
 /** one request to the mini PC; code 0 when offline, unreachable or cut short */
-static Buf ask(const char *method, const char *path, const char *b, size_t n, int ms) { Buf r = {0}; char h[1500]; if (core_offline || !HOST[0] || strlen(path) > 1000) return r; int s = dial(HOST, HPORT, ms); if (s < 0) return r;
-  int k = snprintf(h, sizeof h, "%s %s HTTP/1.0\r\nHost: %s:%s\r\nContent-Length: %zu\r\n\r\n", method, path, HOST, HPORT, n); size_t cap = 65536, len = 0; char *a = 0;
+static Buf ask(const char *method, const char *path, const char *b, size_t n, int ms) { Buf r = {0}; char h[1800]; if (core_offline || !HOST[0] || strlen(path) > 1000) return r;
+  if (is_https) { if (!ext_http) return r; char u[1800]; if (snprintf(u, sizeof u, "%s%s", SERVER, path) >= (int)sizeof u) return r; return ext_http(method, u, b, n); }
+  int s = dial(HOST, HPORT, ms); if (s < 0) return r;
+  int k = snprintf(h, sizeof h, "%s %s%s HTTP/1.0\r\nHost: %s:%s\r\nContent-Length: %zu\r\n\r\n", method, PREFIX, path, HOST, HPORT, n); size_t cap = 65536, len = 0; char *a = 0;
   if (!sendall(s, h, k) && (!n || !sendall(s, b, n))) { a = malloc(cap + 1); ssize_t g; while (a && (g = recv(s, a + len, cap - len, 0)) > 0) { len += g; if (len == cap) { char *z = realloc(a, (cap *= 2) + 1); if (!z) { free(a); a = 0; } else a = z; } } }
   close(s); if (!a) return r; a[len] = 0; char *e = strstr(a, "\r\n\r\n"); if (!e || strncmp(a, "HTTP/1.", 7)) { free(a); return r; } *e = 0; size_t body = len - (e + 4 - a); const char *c = hdr(a, "content-length"); int code = atoi(a + 9); if (!c && code == 204) body = 0; else if (!c || (size_t)atoll(c) != body) { free(a); return r; }
   r.code = code; r.n = body; memmove(a, e + 4, body); a[body] = 0; r.p = a; return r; }
@@ -78,10 +82,31 @@ NRReply nr_net_state(void) { char f[P]; keepname(f, "/state"); Buf r = {0};
 int nr_net_later(const char *path, const char *key, const char *b, size_t n) { char f[P]; Str o = {0}; add(&o, path, strlen(path)); add(&o, "\n", 1); add(&o, b, n); snprintf(f, P, "%s/q/%016llx", D, fnv(key)); pthread_mutex_lock(&mq); int bad = spit(f, o.p, o.n);
   if (!bad && !strcmp(path, "/state")) { keepname(f, "/state"); char *old = slurp(f, 0), *m = old ? strstr(old, "\"machine\":\"") : 0, *e = m ? strchr(m + 11, '"') : 0; if (e) { o.n = 0; add(&o, "{", 1); add(&o, m, e + 1 - m); add(&o, ",\"prefs\":\"", 10); addj(&o, b, n); add(&o, "\"}", 2); bad = spit(f, o.p, o.n); } free(old); }
   pthread_mutex_unlock(&mq); free(o.p); if (!bad && !core_offline) bg(flusher, 0); return !bad; }
-static int setserver(const char *u) { char h[256], p[8] = "80"; int used = 0; if (sscanf(u, "http://%255[A-Za-z0-9.-]%n", h, &used) != 1) return -1; if (u[used] == ':') { int k = 0; if (sscanf(u + used, ":%7[0-9]%n", p, &k) != 1) return -1; used += k; } if (u[used] == '/') used++; if (u[used]) return -1; strcpy(HOST, h); strcpy(HPORT, p); snprintf(SERVER, sizeof SERVER, "http://%s:%s", h, p); return 0; }
+static int setserver(const char *u) {
+  char h[256], p[8] = "80", pref[256] = ""; int used = 0, https = 0;
+  if (!strncmp(u, "https://", 8)) { https = 1; strcpy(p, "443"); if (sscanf(u + 8, "%255[A-Za-z0-9.-]%n", h, &used) != 1) return -1; used += 8; }
+  else if (!strncmp(u, "http://", 7)) { if (sscanf(u + 7, "%255[A-Za-z0-9.-]%n", h, &used) != 1) return -1; used += 7; }
+  else return -1;
+  if (!h[0]) return -1;
+  if (u[used] == ':') { int k = 0; if (sscanf(u + used, ":%7[0-9]%n", p, &k) != 1) return -1; used += k; }
+  if (u[used] == '/') {
+    size_t pl = strlen(u + used);
+    while (pl > 0 && u[used + pl - 1] == '/') pl--;
+    if (pl >= sizeof pref) return -1;
+    for (size_t i = 0; i < pl; i++) { unsigned char c = (unsigned char)u[used + i]; if (c <= 32 || c == '?' || c == '#' || c == '"') return -1; }
+    memcpy(pref, u + used, pl); pref[pl] = 0;
+  } else if (u[used]) return -1;
+  strcpy(HOST, h); strcpy(HPORT, p); strcpy(PREFIX, pref); is_https = https;
+  int defport = (https && !strcmp(p, "443")) || (!https && !strcmp(p, "80"));
+  if (defport) snprintf(SERVER, sizeof SERVER, "%s://%s%s", https ? "https" : "http", h, pref);
+  else snprintf(SERVER, sizeof SERVER, "%s://%s:%s%s", https ? "https" : "http", h, p, pref);
+  return 0;
+}
 
 NRReply nr_net_post(const char *path, const char *b, size_t n) { return ask("POST", path, b, n, 6000); }
-int nr_net_file(const char *path, const char *to) { char h[1500], part[P]; if (core_offline || !HOST[0] || snprintf(part, sizeof part, "%s.part", to) >= (int)sizeof part) return 0; int s = dial(HOST, HPORT, 6000); if (s < 0) return 0; int k = snprintf(h, sizeof h, "GET %s HTTP/1.0\r\nHost: %s:%s\r\n\r\n", path, HOST, HPORT), ok = 0; char *b = malloc(65537), *e = 0; size_t n = 0; ssize_t r; if (sendall(s, h, k)) goto end;
+int nr_net_file(const char *path, const char *to) { char h[1800], part[P]; if (core_offline || !HOST[0] || snprintf(part, sizeof part, "%s.part", to) >= (int)sizeof part) return 0;
+  if (is_https) { if (!ext_file) return 0; char u[1800]; if (snprintf(u, sizeof u, "%s%s", SERVER, path) >= (int)sizeof u) return 0; return ext_file(u, to); }
+  int s = dial(HOST, HPORT, 6000); if (s < 0) return 0; int k = snprintf(h, sizeof h, "GET %s%s HTTP/1.0\r\nHost: %s:%s\r\n\r\n", PREFIX, path, HOST, HPORT), ok = 0; char *b = malloc(65537), *e = 0; size_t n = 0; ssize_t r; if (sendall(s, h, k)) goto end;
   while (n < 65536 && (r = recv(s, b + n, 65536 - n, 0)) > 0) { n += r; b[n] = 0; if ((e = strstr(b, "\r\n\r\n"))) break; } if (!e || strncmp(b, "HTTP/1.", 7) || atoi(b + 9) != 200) goto end; *e = 0; const char *l = hdr(b, "content-length"); long long left = l ? atoll(l) : -1; if (left <= 0) goto end; int d = open(part, O_WRONLY | O_CREAT | O_TRUNC, 0600); if (d < 0) goto end; size_t at = e + 4 - b;
   while (left > 0) { if (at == n) { r = recv(s, b, 65536, 0); if (r <= 0) break; n = r; at = 0; } ssize_t w = write(d, b + at, n - at); if (w <= 0) break; at += w; left -= w; } ok = !close(d) && !left && !rename(part, to); if (!ok) unlink(part);
 end: free(b); close(s); return ok; }

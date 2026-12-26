@@ -5,7 +5,7 @@ struct AddMenu<L: View>: View { var roll: Roll?; @ViewBuilder let label: () -> L
 struct LibraryView: View { @Environment(Model.self) private var m; @State private var renaming: Roll?; @State private var name = ""; @State private var deleting: Roll?
   var body: some View { @Bindable var m = m
     Group { if m.phase == .address, m.rolls.isEmpty { AddressView() } else if m.rolls.isEmpty { ContentUnavailableView { Label("No Rolls Yet", systemImage: "film.stack") } description: { Text("Add the raw photos you took of your negatives. Each import becomes a roll.") } actions: { AddMenu { Label("Add Photos", systemImage: "plus").font(.headline).padding(.horizontal, 8) }.buttonStyle(.borderedProminent).controlSize(.large).foregroundStyle(.black) } } else { list } }
-      .navigationTitle("Rolls").toolbar { ToolbarItem(placement: .topBarLeading) { Button("Settings", systemImage: "gearshape") { m.showSettings = true } }; ToolbarItem(placement: .topBarTrailing) { AddMenu { Label("Add Photos", systemImage: "plus") } } }
+      .navigationTitle("Rolls").toolbar { ToolbarItem(placement: .topBarLeading) { Button("Settings", systemImage: "gearshape") { m.showSettings = true } }; ToolbarItemGroup(placement: .topBarTrailing) { if !m.server.isEmpty && !m.offlineMode { Button { m.syncNow(verbose: true) } label: { if m.syncingRolls { ProgressView().controlSize(.small) } else { Label("Sync", systemImage: "arrow.triangle.2.circlepath") } }.disabled(m.syncingRolls) }; AddMenu { Label("Add Photos", systemImage: "plus") } } }
       .safeAreaInset(edge: .bottom) { StartStatus() }
       .sheet(isPresented: $m.showSettings) { SettingsView().environment(m) }
       .alert("Rename Roll", isPresented: Binding(get: { renaming != nil }, set: { if !$0 { renaming = nil } })) { TextField("Name", text: $name); Button("Cancel", role: .cancel) {}; Button("Rename") { if let r = renaming { m.rename(r, name) } } }
@@ -14,8 +14,13 @@ struct LibraryView: View { @Environment(Model.self) private var m; @State privat
 struct RollCard: View { let roll: Roll
   var body: some View { VStack(alignment: .leading, spacing: 8) { Color.card.aspectRatio(1, contentMode: .fit).overlay { mosaic }.clipShape(RoundedRectangle(cornerRadius: 18, style: .continuous)).overlay { RoundedRectangle(cornerRadius: 18, style: .continuous).strokeBorder(.white.opacity(0.08)) }.overlay(alignment: .bottomTrailing) { if roll.coming > 0 { ProgressView().controlSize(.small).padding(8).glass(Circle()).padding(8) } }
       VStack(alignment: .leading, spacing: 2) { Text(roll.name).font(.headline).lineLimit(1); Text(sub).font(.subheadline).foregroundStyle(.secondary).lineLimit(1) }.padding(.horizontal, 4) } .accessibilityElement(children: .combine) }
-  private var sub: String { "\(roll.photos.count) photo" + (roll.photos.count == 1 ? "" : "s") + (roll.done == 0 ? "" : roll.done == roll.photos.count ? " · all converted" : " · \(roll.done) converted") }
-  @ViewBuilder private var mosaic: some View { let p = roll.photos.prefix(4); if p.count == 4 { VStack(spacing: 2) { ForEach(0..<2, id: \.self) { y in HStack(spacing: 2) { ForEach(0..<2, id: \.self) { x in Thumb(photo: p[p.startIndex + 2 * y + x]) } } } } } else if let f = p.first { Thumb(photo: f) } else { Image(systemName: "film").font(.largeTitle).foregroundStyle(.tertiary) } } }
+  private var sub: String {
+    let n = roll.totalCount
+    if roll.photos.isEmpty && roll.remoteCount > 0 { return "\(n) photo\(n == 1 ? "" : "s") · tap to download" }
+    if roll.photos.count < roll.remoteCount { return "\(roll.photos.count)/\(n) downloaded" }
+    return "\(n) photo" + (n == 1 ? "" : "s") + (roll.done == 0 ? "" : roll.done == n ? " · all converted" : " · \(roll.done) converted")
+  }
+  @ViewBuilder private var mosaic: some View { let p = roll.photos.prefix(4); if p.count == 4 { VStack(spacing: 2) { ForEach(0..<2, id: \.self) { y in HStack(spacing: 2) { ForEach(0..<2, id: \.self) { x in Thumb(photo: p[p.startIndex + 2 * y + x]) } } } } } else if let f = p.first { Thumb(photo: f) } else if roll.remoteCount > 0 { Image(systemName: "icloud.and.arrow.down").font(.largeTitle).foregroundStyle(.film) } else { Image(systemName: "film").font(.largeTitle).foregroundStyle(.tertiary) } } }
 struct Thumb: View { let photo: Photo; var fit = false
   var body: some View { Color.card.overlay { if let t = photo.thumb { Image(uiImage: t).resizable().interpolation(.medium).aspectRatio(contentMode: fit ? .fit : .fill) } else if photo.failed != nil { Image(systemName: "exclamationmark.triangle").foregroundStyle(.secondary) } else { ProgressView().controlSize(.small) } }.clipped() } }
 struct StartStatus: View { @Environment(Model.self) private var m
@@ -25,7 +30,7 @@ struct StartStatus: View { @Environment(Model.self) private var m
 /// asked once, and only when the app was built without an address
 struct AddressView: View { @Environment(Model.self) private var m; @State private var a = ""; @State private var bad = false; @FocusState private var on: Bool
   var body: some View { VStack(spacing: 18) { Image(systemName: "externaldrive.connected.to.line.below").font(.system(size: 44)).foregroundStyle(.film); Text("Connect Your Mini PC").font(.title2.bold()); Text("Negative Lab Pro is fetched from it once. After that the app works without it.").multilineTextAlignment(.center).foregroundStyle(.secondary)
-      TextField("http://100.1.2.3:8790", text: $a).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled().focused($on).submitLabel(.go).onSubmit(go).padding(14).background(Color.card, in: RoundedRectangle(cornerRadius: 14)); if bad { Text("That does not look like an address. Example: http://100.1.2.3:8790").font(.footnote).foregroundStyle(.red) }
+      TextField("https://host:10000/token", text: $a).keyboardType(.URL).textInputAutocapitalization(.never).autocorrectionDisabled().focused($on).submitLabel(.go).onSubmit(go).padding(14).background(Color.card, in: RoundedRectangle(cornerRadius: 14)); if bad { Text("That does not look like an address. Example: https://host:10000/token or http://100.1.2.3:8790").font(.footnote).foregroundStyle(.red) }
       Button(action: go) { Text("Connect").font(.headline).frame(maxWidth: .infinity) }.buttonStyle(.borderedProminent).controlSize(.large).foregroundStyle(.black).disabled(a.isEmpty)
       Divider().padding(.vertical, 4)
       Button { m.useBuiltInEngine() } label: { Label("Use Built-in Film Lab", systemImage: "film.stack").font(.headline).frame(maxWidth: .infinity) }.buttonStyle(.bordered).controlSize(.large)

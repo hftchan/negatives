@@ -5,7 +5,7 @@ import UniformTypeIdentifiers
   init() { UIScrollView.appearance().keyboardDismissMode = .interactive; DispatchQueue.global(qos: .utility).async { _ = GPUPipeline.shared } }
   var body: some Scene { WindowGroup { RootView().environment(m).tint(.film).preferredColorScheme(.dark).task { if Model.testing { SelfTest.shared.begin() } else { m.start() } }
       .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in GPU.shared?.trim(); m.engine?.evictRawCache() } }
-    .onChange(of: phase) { _, p in if p == .active, m.current != nil { NotificationCenter.default.post(name: .redraw, object: nil) }
+    .onChange(of: phase) { _, p in if p == .active { if m.current != nil { NotificationCenter.default.post(name: .redraw, object: nil) }; if m.phase == .ready { m.syncNow() } }
       if p == .background { GPU.shared?.trim(); let t = UIApplication.shared.beginBackgroundTask(); Task { @MainActor in await m.flush(); UIApplication.shared.endBackgroundTask(t) } } } } }
 extension Color { /// the orange of a film border
   static let film = Color(red: 1, green: 0.62, blue: 0.27), card = Color(white: 0.11) }
