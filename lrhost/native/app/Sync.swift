@@ -127,7 +127,7 @@ enum SyncClient {
 // MARK: - Model Seamless Two-Way Sync
 extension Model {
   /// Builds the JSON payload for one local roll matching `serve.mjs` `/sync/roll`.
-  @MainActor func rollSyncPayload(_ r: Roll) -> Obj {
+  func rollSyncPayload(_ r: Roll) -> Obj {
     var photosObj = Obj()
     let rawDir = Model.dir("d/raw/" + r.id)
     let allNames = Set(r.saved.keys).union(r.photos.map(\.name))
@@ -168,7 +168,7 @@ extension Model {
   }
 
   /// Quietly pushes one roll's edits (and any local RAWs not yet on the server) to the Mini PC.
-  @MainActor func pushRollToServer(_ r: Roll) {
+  func pushRollToServer(_ r: Roll) {
     guard !Model.testing, !offlineMode, !server.isEmpty, !r.gone, r.id != "selftest" else { return }
     let rollId = r.id
     let payload = Data(J.obj(rollSyncPayload(r)).text.utf8)
@@ -197,7 +197,7 @@ extension Model {
   }
 
   /// Full two-way metadata sync across all rolls: pulls new server rolls (metadata only until opened!) + newer edits from your other device, and pushes local rolls.
-  @MainActor func syncNow(verbose: Bool = false) {
+  func syncNow(verbose: Bool = false) {
     guard !Model.testing, !offlineMode, !server.isEmpty, !syncingRolls else { return }
     syncingRolls = true
     Task { @MainActor in
@@ -247,7 +247,7 @@ extension Model {
   }
 
   /// Merges remote metadata for a roll into local state (strictly per-photo newer `updatedAt` wins).
-  @discardableResult @MainActor func applyMergedRoll(_ r: Roll, remote: J) -> Bool {
+  @discardableResult func applyMergedRoll(_ r: Roll, remote: J) -> Bool {
     guard !r.gone else { return false }
     var changedAny = false
     let remoteName = remote["name"].string ?? r.name
@@ -312,7 +312,7 @@ extension Model {
   }
 
   /// Downloads any missing RAW files for a synced roll on demand when the user opens it (max 2 concurrent streams).
-  @MainActor func downloadRollRawsIfNeeded(_ r: Roll) {
+  func downloadRollRawsIfNeeded(_ r: Roll) {
     guard !Model.testing, !offlineMode, !server.isEmpty, !r.gone, r.id != "selftest", !downloadingRolls.contains(r.id) else { return }
     let rawDir = Model.dir("d/raw/" + r.id)
     let missing = r.saved.keys.sorted().filter { name in
