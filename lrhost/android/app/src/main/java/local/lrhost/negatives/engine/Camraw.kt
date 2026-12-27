@@ -515,7 +515,10 @@ fun isConvertedSnap(snap: String): Boolean {
     return isConvertedCurve(vals.toDoubleArray())
 }
 
-class DevelopPlan(val prof: CameraProfile, neutral: DoubleArray, settings: JSONObject, val look: FilmLook?) {
+class DevelopPlan(val prof: CameraProfile, neutral: DoubleArray, settings: JSONObject, chosen: FilmLook?, fine: Boolean = false) {
+    val look: FilmLook?
+    /** Film Lab 2: camera colour -> density -> one colour table; the camera profile is not used. */
+    val plain: Boolean
     val n: DoubleArray
     val M: DoubleArray
     val e: Double
@@ -526,54 +529,73 @@ class DevelopPlan(val prof: CameraProfile, neutral: DoubleArray, settings: JSONO
     val to: DoubleArray
     val from: DoubleArray
 
+    val curve: CurveTable? get() = if (plain) null else prof.curve
+    val hsv: FloatArray? get() = if (plain) null else prof.hsv
+
     // Packed JNI arrays ready for zero-overhead native calls
     val jniScalars: FloatArray
     val jniInts: IntArray
 
     init {
-        amount = settings.optJSONObject("Look")?.optDouble("Amount", 1.0) ?: 1.0
-        val xy = whiteXY(prof, neutral, settings)
-        val cMat = prof.cmFor(xy)
-        val rawN = mv3(cMat, xyToXyz(xy))
-        val mx = rawN.max()
-        n = DoubleArray(3) { rawN[it] / mx }
-        val m = mul3(ColorSpaceMode.TO_PP, mul3(adaptD50(xyToXyz(xy)), inv3(cMat)))
-        val w = mv3(m, n)
-        M = DoubleArray(9) { m[it] / w[it / 3] }
+        val steps = if (fine) 49 else 33
+        val print = FilmPrint.of(settings)?.bake(steps)
+        plain = print != null
+        if (print != null) {
+            val g = print.first
+            fun one() = doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+            n = doubleArrayOf(1e6, 1e6, 1e6)
+            M = doubleArrayOf(g[0].toDouble(), 0.0, 0.0, 0.0, g[1].toDouble(), 0.0, 0.0, 0.0, g[2].toDouble())
+            e = 1.0; sat = 1.0; amount = 1.0
+            main = null
+            rgb = Array(3) { FilmPrint.curve }
+            look = FilmLook(print.second, steps)
+            to = one(); from = one()
+        } else {
+            look = chosen
+            amount = settings.optJSONObject("Look")?.optDouble("Amount", 1.0) ?: 1.0
+            val xy = whiteXY(prof, neutral, settings)
+            val cMat = prof.cmFor(xy)
+            val rawN = mv3(cMat, xyToXyz(xy))
+            val mx = rawN.max()
+            n = DoubleArray(3) { rawN[it] / mx }
+            val m = mul3(ColorSpaceMode.TO_PP, mul3(adaptD50(xyToXyz(xy)), inv3(cMat)))
+            val w = mv3(m, n)
+            M = DoubleArray(9) { m[it] / w[it / 3] }
 
-        val tc = flatCurve(settings.optJSONArray("ToneCurvePV2012"))
-        val mains = ArrayList<CurveTable>()
-        if (tc.isNotEmpty() && !tc.contentEquals(doubleArrayOf(0.0, 0.0, 255.0, 255.0))) {
-            mains.add(CurveTable.cachedSpline(tc))
-        }
-        val rawMasks = settings.optJSONArray("MaskGroupBasedCorrections")
-        if (rawMasks != null) {
-            for (i in 0 until rawMasks.length()) {
-                val mk = rawMasks.optJSONObject(i)
-                if (wholeImageMask(mk)) {
-                    val mc = flatCurve(mk!!.optJSONArray("MainCurve"))
-                    if (mc.isNotEmpty() && !mc.contentEquals(doubleArrayOf(0.0, 0.0, 255.0, 255.0))) {
-                        mains.add(CurveTable.cachedSpline(mc))
+            val tc = flatCurve(settings.optJSONArray("ToneCurvePV2012"))
+            val mains = ArrayList<CurveTable>()
+            if (tc.isNotEmpty() && !tc.contentEquals(doubleArrayOf(0.0, 0.0, 255.0, 255.0))) {
+                mains.add(CurveTable.cachedSpline(tc))
+            }
+            val rawMasks = settings.optJSONArray("MaskGroupBasedCorrections")
+            if (rawMasks != null) {
+                for (i in 0 until rawMasks.length()) {
+                    val mk = rawMasks.optJSONObject(i)
+                    if (wholeImageMask(mk)) {
+                        val mc = flatCurve(mk!!.optJSONArray("MainCurve"))
+                        if (mc.isNotEmpty() && !mc.contentEquals(doubleArrayOf(0.0, 0.0, 255.0, 255.0))) {
+                            mains.add(CurveTable.cachedSpline(mc))
+                        }
                     }
                 }
             }
-        }
-        main = if (mains.isEmpty()) null else CurveTable.compose(mains)
-        val chs = channelTables(settings)
-        rgb = Array(3) { CurveTable.compose(chs[it]) }
-        e = 2.0.pow(prof.baselineExposure + settingNum(settings, "Exposure2012", 0.0))
-        sat = if (settings.optBoolean("ConvertToGrayscale", false)) 0.0
-        else (1.0 + settingNum(settings, "Saturation", 0.0) / 100.0).coerceIn(0.0, 2.0)
+            main = if (mains.isEmpty()) null else CurveTable.compose(mains)
+            val chs = channelTables(settings)
+            rgb = Array(3) { CurveTable.compose(chs[it]) }
+            e = 2.0.pow(prof.baselineExposure + settingNum(settings, "Exposure2012", 0.0))
+            sat = if (settings.optBoolean("ConvertToGrayscale", false)) 0.0
+            else (1.0 + settingNum(settings, "Saturation", 0.0) / 100.0).coerceIn(0.0, 2.0)
 
-        val prim = if (look != null) {
-            when (look.prim) {
-                0 -> ColorSpaceMode.SRGB.xyzMatrix
-                1 -> ColorSpaceMode.ADOBE.xyzMatrix
-                else -> ColorSpaceMode.TO_PP
-            }
-        } else ColorSpaceMode.TO_PP
-        to = mul3(prim, ColorSpaceMode.FROM_PP)
-        from = inv3(to)
+            val prim = if (look != null) {
+                when (look.prim) {
+                    0 -> ColorSpaceMode.SRGB.xyzMatrix
+                    1 -> ColorSpaceMode.ADOBE.xyzMatrix
+                    else -> ColorSpaceMode.TO_PP
+                }
+            } else ColorSpaceMode.TO_PP
+            to = mul3(prim, ColorSpaceMode.FROM_PP)
+            from = inv3(to)
+        }
 
         jniScalars = FloatArray(33).apply {
             this[0] = n[0].toFloat(); this[1] = n[1].toFloat(); this[2] = n[2].toFloat()
@@ -585,9 +607,9 @@ class DevelopPlan(val prof: CameraProfile, neutral: DoubleArray, settings: JSONO
             for (i in 0..8) this[24 + i] = from[i].toFloat()
         }
         jniInts = intArrayOf(
-            if (prof.hsv != null) prof.h else 0,
-            if (prof.hsv != null) prof.s else 0,
-            if (prof.hsv != null) prof.v else 0,
+            if (hsv != null) prof.h else 0,
+            if (hsv != null) prof.s else 0,
+            if (hsv != null) prof.v else 0,
             if (prof.srgb) 1 else 0,
             look?.n ?: 0,
             look?.gamma ?: 0,
@@ -609,8 +631,8 @@ fun renderPic(im: Pic, plan: DevelopPlan, b: DoubleArray, size: Pair<Int, Int>?,
     val bytes = NativeBridge.nativeRenderPic(
         im.ptr, im.w, im.h, x0, y0, cw, ch, outW, outH,
         plan.jniScalars, plan.jniInts,
-        plan.prof.curve?.data, plan.main?.data, plan.rgb[0].data, plan.rgb[1].data, plan.rgb[2].data,
-        plan.prof.hsv, plan.look?.lut,
+        plan.curve?.data, plan.main?.data, plan.rgb[0].data, plan.rgb[1].data, plan.rgb[2].data,
+        plan.hsv, plan.look?.lut,
         if (space == ColorSpaceMode.PRO_PHOTO) null else space.matrixFloat, space.curve, 8, stride
     ) ?: ByteArray(outW * outH * stride)
     return Pixels(outW, outH, bytes)

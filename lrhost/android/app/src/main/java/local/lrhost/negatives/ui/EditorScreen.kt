@@ -303,11 +303,25 @@ fun EditorScreen(
                             .pointerInput(photo.id, tool, allWB) {
                                 detectTapGestures(
                                     onTap = { off ->
-                                        if (tool == EditorTool.BORDER && size.width > 0 && size.height > 0) {
-                                            val nx = (off.x / size.width).toDouble().coerceIn(0.0, 1.0)
-                                            val ny = (off.y / size.height).toDouble().coerceIn(0.0, 1.0)
-                                            state.pickBorderWhiteBalance(photo, nx, ny, allWB)
-                                            tool = EditorTool.NONE
+                                        val picking = tool == EditorTool.BORDER || (tool == EditorTool.NONE && state.greyPick)
+                                        val r = glViewRef.value?.renderer
+                                        val req = r?.currentDraw
+                                        if (picking && r != null && req != null) {
+                                            // while comparing, this photo is the right or lower half
+                                            var w = size.width; var h = size.height; var x = off.x; var y = off.y
+                                            if (r.compareDraw != null) {
+                                                if (w >= h) { x -= (w / 2 + 2).toFloat(); w = w / 2 - 2 } else { y -= (h / 2 + 2).toFloat(); h = h / 2 - 2 }
+                                            }
+                                            val at = DevelopRenderer.photoPoint(req, photo.shot?.w ?: 0, photo.shot?.h ?: 0, w, h, x, y)
+                                            if (at == null) {
+                                                state.say("Tap inside the photo")
+                                            } else if (tool == EditorTool.BORDER) {
+                                                state.pickBorderWhiteBalance(photo, at.first, at.second, allWB)
+                                                tool = EditorTool.NONE
+                                            } else {
+                                                state.greyPick = false
+                                                state.pickGrey(photo, at.first, at.second)
+                                            }
                                         }
                                     },
                                     onDoubleTap = {

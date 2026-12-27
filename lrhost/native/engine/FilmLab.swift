@@ -86,12 +86,15 @@ enum FilmLab {
     var highTint: Double = 0.0          // -50..+50
     var saturation: Double = 8.0        // -100..+100
     var analysis: Analysis?
+    /// Film Lab 2 (Film.swift). nil: this photo uses the older conversion above
+    var print: String?
 
     /// Copies creative look controls from another recipe while keeping this photo's own density analysis.
     mutating func applyLook(from other: Recipe) {
-      let own = analysis
+      let own = analysis, mine = print.flatMap(FilmPrint.init(text:))
       self = other
       self.analysis = own
+      if let look = other.print.flatMap(FilmPrint.init(text:)) { self.print = mine.map { var p = $0; p.copyLook(from: look); return p.text } }
     }
   }
 

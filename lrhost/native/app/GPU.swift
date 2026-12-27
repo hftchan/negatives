@@ -56,7 +56,7 @@ final class GPU { static let shared = GPU(); let dev: MTLDevice, queue: MTLComma
   /// Shared 3D LUT textures for both screen renderer and GPUPipeline compute shaders
   func lutTextures(_ p: Plan) -> (hsv: MTLTexture, lut: MTLTexture) {
     let f = p.prof
-    let hsvT = f.hsv.map { cached($0, Int(f.S), Int(f.H), Int(f.V)) } ?? none!
+    let hsvT = p.hsv.map { cached($0, Int(f.S), Int(f.H), Int(f.V)) } ?? none!
     let lutT = p.look.map { cached($0.lut, $0.n, $0.n, $0.n) } ?? none!
     return (hsvT, lutT) }
 
@@ -68,7 +68,7 @@ final class GPU { static let shared = GPU(); let dev: MTLDevice, queue: MTLComma
     let n = 4098
     guard let b = dev.makeBuffer(length: 5 * n * 4, options: .storageModeShared) else { return nil }
     let q = b.contents().assumingMemoryBound(to: Float.self)
-    for (i, t) in [p.prof.curve, p.main, p.rgb[0], p.rgb[1], p.rgb[2]].enumerated() {
+    for (i, t) in [p.curve, p.main, p.rgb[0], p.rgb[1], p.rgb[2]].enumerated() {
       if let t { (q + i * n).update(from: t.p, count: n) }
     }
     curveCache.append((k, b, p)); if curveCache.count > 16 { curveCache.removeFirst() }
@@ -132,9 +132,9 @@ final class GPU { static let shared = GPU(); let dev: MTLDevice, queue: MTLComma
     u[68] = scale.x; u[69] = scale.y; u[70] = scale.z
     let (hsvT, lutT) = lutTextures(p)
     let f = p.prof
-    if f.hsv != nil { u[62] = 1; u[63] = f.srgb ? 1 : 0; put(22, [Double(f.S), Double(f.H), Double(f.V)]) }
+    if p.hsv != nil { u[62] = 1; u[63] = f.srgb ? 1 : 0; put(22, [Double(f.S), Double(f.H), Double(f.V)]) }
     if let l = p.look { u[64] = 1; u[20] = l.gamut == 1 ? 1 : 0; u[21] = Float(l.n); u[66] = Float(l.gamma) }
-    u[65] = p.main == nil ? 0 : 1; u[67] = f.curve == nil ? 0 : 1
+    u[65] = p.main == nil ? 0 : 1; u[67] = p.curve == nil ? 0 : 1
     guard let b = curveBuffer(p) else { return }
     e.setFragmentTexture(hsvT, index: 1); e.setFragmentTexture(lutT, index: 2)
     e.setVertexBytes(u, length: 72 * 4, index: 0); e.setFragmentBytes(u, length: 72 * 4, index: 0)

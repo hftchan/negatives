@@ -39,6 +39,7 @@ import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.max
+import kotlin.math.min
 
 data class SavedEdit(
     val rot: Int = 0,
@@ -288,6 +289,8 @@ class NegativesAppState(val context: Context) {
     var activeRoll by mutableStateOf<RollModel?>(null)
     var currentPhoto by mutableStateOf<PhotoModel?>(null)
     var filmLabSession by mutableStateOf<FilmLabSession?>(null)
+    /** Film Lab 2: the next tap on the photo names something grey. */
+    var greyPick by mutableStateOf(false)
     val plugWindows = mutableStateListOf<PlugWindow>()
     var toast by mutableStateOf<String?>(null)
     var plugBusy by mutableStateOf(false)
@@ -766,7 +769,7 @@ class NegativesAppState(val context: Context) {
         val session = FilmLabSession(ready)
         filmLabSession = session
         plugBusy = true
-        plugProgress = if (ready.size > 1) "Analyzing ${ready.size} negatives…" else "Analyzing negative…"
+        plugProgress = if (ready.size > 1) "Reading ${ready.size} negatives…" else "Reading the negative…"
         scope.launch {
             try {
                 for (p in ready) {
@@ -778,13 +781,68 @@ class NegativesAppState(val context: Context) {
                             .onFailure { say("${p.name}: ${it.message}") }.getOrNull() ?: continue
                         recipe = recipe.copy(analysis = analysis)
                     }
-                    updateFilmLab(p, recipe)
+                    // an edit made before Film Lab 2 stays as it was until the user switches it
+                    if (p.filmLab == null) p.filmLab = recipe else updateFilmLab(p, recipe)
                 }
+                learnFilm(ready.filter { session.backups[it.id]?.second == null && it.filmLab != null })
                 if (currentPhoto == null || !ready.contains(currentPhoto)) currentPhoto = active
             } finally {
                 plugBusy = false
                 plugProgress = ""
             }
+        }
+    }
+
+    /**
+     * Film Lab 2: learn the film from these photos and their neighbours, and give each of these its print.
+     * Sliders already set on a photo are kept.
+     */
+    suspend fun learnFilm(list: List<PhotoModel>) {
+        val session = filmLabSession ?: return
+        val roll = list.firstOrNull()?.roll ?: return
+        val all = roll.photos.filter { it.eid != null }.sortedWith { a, b -> compareNames(a.name, b.name) }
+        val want = list.mapTo(HashSet()) { it.id }
+        val at = all.indices.filter { all[it].id in want }
+        val first = at.firstOrNull() ?: return
+        val last = at.last()
+        // the film is learned from at least 40 photos in a row when there are that many
+        val lo = max(0, first - max(0, 40 - (last - first + 1)) / 2)
+        val hi = min(all.size - 1, max(last, lo + 39))
+        val use = all.subList(max(0, min(lo, hi - 39)), hi + 1).toList()
+        val scans = ArrayList<ByteArray>(); val cameras = ArrayList<Int>(); val from = ArrayList<PhotoModel>()
+        for ((k, p) in use.withIndex()) {
+            if (filmLabSession !== session) return
+            val id = p.eid ?: continue
+            plugProgress = "Learning the film, photo ${k + 1} of ${use.size}…"
+            runCatching { engine!!.scanFilm(id) }
+                .onSuccess { scans.add(it.first); cameras.add(it.second); from.add(p) }
+                .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it; if (p.id in want) say("${p.name}: ${it.message}") }
+        }
+        if (scans.isEmpty()) return
+        val prints = runCatching { withContext(Dispatchers.Default) { FilmPrint.learn(scans, cameras) } }
+            .onFailure { say(it.message ?: "The film could not be measured") }.getOrNull() ?: return
+        if (filmLabSession !== session) return
+        for ((p, fresh) in from.zip(prints)) {
+            if (p.id !in want) continue
+            val recipe = p.filmLab ?: FilmLab.Recipe()
+            var q = fresh
+            FilmPrint.parse(recipe.print)?.let { q = q.withLookOf(it) }
+            q = q.withBw(recipe.filmType == FilmLab.FilmType.BW)
+            updateFilmLab(p, recipe.copy(print = q.text))
+        }
+    }
+
+    /** The user tapped something that should be grey. */
+    fun pickGrey(p: PhotoModel, x: Double, y: Double) {
+        val id = p.eid ?: return
+        scope.launch {
+            runCatching { engine!!.filmColour(id, x, y) }
+                .onSuccess { c ->
+                    val recipe = p.filmLab ?: return@onSuccess
+                    val q = FilmPrint.parse(recipe.print) ?: return@onSuccess
+                    updateFilmLab(p, recipe.copy(print = q.withGrey(c).text))
+                }
+                .onFailure { say(it.message ?: "That spot could not be read") }
         }
     }
 
@@ -794,6 +852,9 @@ class NegativesAppState(val context: Context) {
         if (dev.length() == 0) return
         val next = JSONObject(p.settings.toString())
         for (k in dev.keys()) next.put(k, dev.opt(k))
+        val print = FilmPrint.parse(recipe.print)
+        // "" rather than nothing: the plug-in side only ever adds keys
+        if (print != null) print.write(next) else if (next.has(FilmPrint.KEY)) next.put(FilmPrint.KEY, "")
         p.settings = next
         p.version++
         p.cachedPlan = null
@@ -806,8 +867,12 @@ class NegativesAppState(val context: Context) {
         val id = p.eid ?: return
         val r = p.filmLab ?: FilmLab.Recipe()
         runCatching { engine!!.analyzeNegative(id, r.borderBuffer) }
-            .onSuccess { updateFilmLab(p, r.copy(analysis = it)) }
+            .onSuccess {
+                updateFilmLab(p, r.copy(analysis = it))
+                if (r.print != null) learnFilm(listOf(p))
+            }
             .onFailure { say(it.message ?: "Analysis failed") }
+        plugProgress = ""
     }
 
     fun syncFilmLabLook(from: PhotoModel) {
@@ -824,6 +889,7 @@ class NegativesAppState(val context: Context) {
     fun commitFilmLab() {
         val session = filmLabSession ?: return
         filmLabSession = null
+        greyPick = false
         for (p in session.photos) {
             p.eid?.let { engine?.prepare(listOf(it), p.settings) }
             redrawThumb(p)
@@ -834,6 +900,7 @@ class NegativesAppState(val context: Context) {
     fun cancelFilmLab() {
         val session = filmLabSession ?: return
         filmLabSession = null
+        greyPick = false
         for (p in session.photos) {
             session.backups[p.id]?.let { (sJson, rec, wasDone) ->
                 p.settings = JSONObject(sJson)
@@ -1032,7 +1099,7 @@ class NegativesAppState(val context: Context) {
         r.photos.remove(p)
         onGpuDrop?.invoke(p.id)
         File(p.src.file).delete()
-        listOf("json", "s", "t", "jpg").forEach { File("${p.src.cache}.$it").delete() }
+        listOf("json", "s", "t", "jpg", "film1").forEach { File("${p.src.cache}.$it").delete() }
     }
 
     fun removePhotoEverywhere(p: PhotoModel) {
@@ -1779,4 +1846,23 @@ class NegativesAppState(val context: Context) {
         for ((k, v) in deletedRolls) j.put(k, v)
         prefs.edit().putString("deletedRolls", j.toString()).apply()
     }
+}
+
+/** File names in the order they were taken: numbers count as numbers. */
+internal fun compareNames(a: String, b: String): Int {
+    var i = 0; var j = 0
+    while (i < a.length && j < b.length) {
+        if (a[i].isDigit() && b[j].isDigit()) {
+            val x = a.substring(i).takeWhile { it.isDigit() }; val y = b.substring(j).takeWhile { it.isDigit() }
+            i += x.length; j += y.length
+            val p = x.trimStart('0'); val q = y.trimStart('0')
+            val c = if (p.length != q.length) p.length - q.length else p.compareTo(q)
+            if (c != 0) return c
+        } else {
+            val c = a[i].lowercaseChar().compareTo(b[j].lowercaseChar())
+            if (c != 0) return c
+            i++; j++
+        }
+    }
+    return (a.length - i) - (b.length - j)
 }

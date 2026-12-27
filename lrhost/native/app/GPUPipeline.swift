@@ -1059,8 +1059,8 @@ final class GPUPipeline {
     for e in 0...3 { g[e] = Float(exp(-Double(e * e) / (2 * sg * sg))); gs += (e > 0 ? 2.0 : 1.0) * Double(g[e]) }
     for e in 0...3 { g[e] /= Float(gs) }
     dp.g = (g[0], g[1], g[2], g[3])
-    if plan.prof.hsv != nil { dp.hasHSV = 1; dp.srgbHSV = plan.prof.srgb ? 1 : 0; dp.H = plan.prof.H; dp.S = plan.prof.S; dp.V = plan.prof.V }
-    dp.hasCurve = plan.prof.curve != nil ? 1 : 0; dp.hasMain = plan.main != nil ? 1 : 0
+    if plan.hsv != nil { dp.hasHSV = 1; dp.srgbHSV = plan.prof.srgb ? 1 : 0; dp.H = plan.prof.H; dp.S = plan.prof.S; dp.V = plan.prof.V }
+    dp.hasCurve = plan.curve != nil ? 1 : 0; dp.hasMain = plan.main != nil ? 1 : 0
     if let l = plan.look { dp.hasLUT = 1; dp.lutN = Int32(l.n); dp.lutGamma = Int32(l.gamma); dp.lutGamut = Int32(l.gamut) }
     dp.hasSpM = space == .proPhoto ? 0 : 1; dp.spCurve = space.curve
     dp.cropX = Int32(crop[0]); dp.cropY = Int32(crop[1]); dp.cropW = Int32(crop[2]); dp.cropH = Int32(crop[3])

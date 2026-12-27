@@ -13,3 +13,5 @@ node_modules/
 *.nef
 *.cr3
 *.arw
+# fitted from data that may not be shared here: see lrhost/licenses/FilmData.txt. GitHub gets it as the secret FILM_DATA
+lrhost/native/c/film_data.h

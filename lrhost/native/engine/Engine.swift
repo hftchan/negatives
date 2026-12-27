@@ -41,6 +41,7 @@ final class Engine { static let BIG: Int32 = 2200, SMALL: Int32 = 1100, THUMB: I
   private final class CachedRaw { let path: String, h: OpaquePointer, info: Info, j: J; let lock = NSLock(); init(_ path: String, _ h: OpaquePointer, _ info: Info, _ j: J) { self.path = path; self.h = h; self.info = info; self.j = j }; deinit { nr_raw_close(h) } }
   let lua = Workers("plug-in", 1, .userInteractive), raw: Workers, net = Workers("net", 2), io = Workers("io", 1, .utility), magick: Magick; let data: String, root: String; let event: (Event) -> Void
   private var photos: [Photo] = [], looks: [String: LookState] = [:], runs: [String: String?] = [:], http: [String: String] = [:], hid = 0, fails: [Int: String] = [:], used: [Int] = [], loading = Set<Int>(), waiters: [Int: [() -> Void]] = [:], lookWaiters: [String: [() -> Void]] = [:], seen: [String: String]?, presets = "{}", machine = "", prefs = "{}", icc = Data()
+  private let filmScans = Locked([String: NFScan]())
   private let dcps = Locked([String: Profile]()), asks = Locked([Int: (Bool) -> Void]())
   private final class RawLoad {
     let ready = DispatchGroup()
@@ -101,6 +102,23 @@ final class Engine { static let BIG: Int32 = 2200, SMALL: Int32 = 1100, THUMB: I
       FilmLab.analyze(pic: m, profile: p.prof, neutral: p.neutral, settings: settings, borderBuffer: borderBuffer)
     }
   }
+  /// Film Lab 2: measure one scan (film edge and densities). Kept in memory and next to the photo's other small files
+  func scanFilm(_ id: Int) async throws -> (NFScan, Int32) {
+    let (p, settings, _) = try await snapshot(id), b = box(settings), cropped = b != [0, 0, 1, 1]
+    let key = p.src.cache + ".film" + (cropped ? String(format: "-%.3f-%.3f-%.3f-%.3f", b[0], b[1], b[2], b[3]) : "")
+    if let hit = filmScans.use({ $0[key] }) { return (hit, p.info.filmCamera) }
+    let file = URL(fileURLWithPath: p.src.cache + ".film1")
+    if !cropped, let d = try? Data(contentsOf: file), let s = NFScan(d) { filmScans.use { $0[key] = s }; return (s, p.info.filmCamera) }
+    let m = try await small(id)
+    let s: NFScan = try await raw.run(urgent: true) { var s = NFScan(); if cropped { _ = nf_scan(m.p, Int32(m.w), Int32(m.h), b.map(Float.init), &s) } else { _ = nf_scan(m.p, Int32(m.w), Int32(m.h), nil, &s) }; return s }
+    filmScans.use { if $0.count > 600 { $0.removeAll() }; $0[key] = s }
+    if !cropped { try? s.data.write(to: file) }
+    return (s, p.info.filmCamera) }
+  /// what the average colour is at a tapped spot (0..1 of the uncropped picture)
+  func filmColour(_ id: Int, _ x: Double, _ y: Double) async throws -> [Double] {
+    let m = try await small(id); var c = [0.0, 0, 0], n = 0.0, f = [Float](repeating: 0, count: 4)
+    for j in -4...4 { for k in -4...4 { let X = Int((x * Double(m.w - 1)).rounded()) + k, Y = Int((y * Double(m.h - 1)).rounded()) + j; if X < 0 || Y < 0 || X >= m.w || Y >= m.h { continue }; n += 1; nr_half(m.p + 4 * (Y * m.w + X), &f, 4); for q in 0..<3 { c[q] += Double(f[q]) } } }
+    guard n > 0 else { throw Fail("Tap inside the photo") }; return c.map { $0 / n } }
   func loadDCPPack(cachedOnly: Bool = false) -> Int {
     packLoad.lock(); defer { packLoad.unlock() }
     let existing = dcpPack.use { ($0.current, $0.cams.count) }
@@ -326,7 +344,7 @@ final class Engine { static let BIG: Int32 = 2200, SMALL: Int32 = 1100, THUMB: I
   func develop(_ id: Int, long: Int?, space: Space, bits: Int, channels: Int, sharpen: Double, best: Bool = true) async throws -> (Bitmap, Info) { let (p, s, rot) = try await snapshot(id), l = await look(for: s)
     return try await raw.run { try self.withRaw(p.src.file) { h, _ in var w: Int32 = 0, k: Int32 = 0, sc: [Float] = [0, 0, 0]; let t = ms(); guard let px = nr_raw_full(h.h, best ? 1 : 0, &w, &k, &sc) else { throw Fail("Not enough memory for this photo") }; let b = box(s), c = p.info.crop.map(Double.init), x0 = Int(c[0] + b[0] * c[2]), y0 = Int(c[1] + b[1] * c[3]), cw = max(1, min(Int(w) - x0, Int((b[2] - b[0]) * c[2]))), ch = max(1, min(Int(k) - y0, Int((b[3] - b[1]) * c[3]))), f = long.map { min(1, Double($0) / Double(max(cw, ch))) } ?? 1
         var W = max(1, Int((Double(cw) * f).rounded())), H = max(1, Int((Double(ch) * f).rounded())); if rot & 1 == 1 { swap(&W, &H) }; var o = Data(count: W * H * channels * bits / 8); let m = space == .proPhoto ? [1, 0, 0, 0, 1, 0, 0, 0, 1] : space.matrix.map(Float.init), t2 = ms(); var d = NRDevelop(); d.px = px; d.w = w; d.h = k; d.scale = (sc[0], sc[1], sc[2]); d.crop = (Int32(x0), Int32(y0), Int32(cw), Int32(ch)); d.rot = Int32(rot); d.W = Int32(W); d.H = Int32(H); d.sharpen = Float(sharpen); d.M = (m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8]); d.curve = space.curve; d.bits = Int32(bits); d.stride = Int32(channels)
-        let ok = Plan(p.prof, p.neutral, s, l).with { q in o.withUnsafeMutableBytes { nr_develop(&d, q, $0.baseAddress!, nil) } }; if ok == 0 { throw Fail("Not enough memory for this photo") }; self.note("develop \(W)x\(H): colour \(Int(t2 - t)), picture \(Int(ms() - t2)) ms"); return (Bitmap(w: W, h: H, bits: bits, channels: channels, data: o), p.info) } } }
+        let ok = Plan(p.prof, p.neutral, s, l, fine: true).with { q in o.withUnsafeMutableBytes { nr_develop(&d, q, $0.baseAddress!, nil) } }; if ok == 0 { throw Fail("Not enough memory for this photo") }; self.note("develop \(W)x\(H): colour \(Int(t2 - t)), picture \(Int(ms() - t2)) ms"); return (Bitmap(w: W, h: H, bits: bits, channels: channels, data: o), p.info) } } }
   /// the uncropped picture at full size in camera colour, for looking closely
   func full(_ s: Source) async throws -> (Pic, Info) { try await raw.run(urgent: true) { try self.withRaw(s.file) { h, _ in var w: Int32 = 0, k: Int32 = 0, sc: [Float] = [0, 0, 0]; guard let px = nr_raw_full(h.h, 0, &w, &k, &sc) else { throw Fail("Not enough memory for this photo") }; let c = h.info.crop.map(Int32.init); guard let o = nr_full_half(px, w, &sc, c) else { throw Fail("Not enough memory for this photo") }; return (Pic(take: o, Int(c[2]), Int(c[3])), h.info) } } }
   // MARK: internet and saving

@@ -78,3 +78,4 @@ void nr_net_flush(void);
 #ifdef __cplusplus
 }
 #endif
+#include "film.h"

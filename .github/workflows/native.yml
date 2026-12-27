@@ -36,6 +36,13 @@ jobs:
       MAX: ${{ inputs.san && 2400 || 1100 }}
     steps:
       - uses: actions/checkout@v4
+      - name: Film Lab 2 constants (not public, see lrhost/licenses/FilmData.txt)
+        env:
+          FILM_DATA: ${{ secrets.FILM_DATA }}
+        run: |
+          [ -n "$FILM_DATA" ] || { echo "::error::The secret FILM_DATA is missing"; exit 1; }
+          printf %s "$FILM_DATA" | openssl base64 -d -A | gunzip > lrhost/native/c/film_data.h
+          grep -q ND_PAPER lrhost/native/c/film_data.h
       - uses: actions/cache/restore@v4
         id: libs
         with:
@@ -83,6 +90,13 @@ jobs:
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
+      - name: Film Lab 2 constants (not public, see lrhost/licenses/FilmData.txt)
+        env:
+          FILM_DATA: ${{ secrets.FILM_DATA }}
+        run: |
+          [ -n "$FILM_DATA" ] || { echo "::error::The secret FILM_DATA is missing"; exit 1; }
+          printf %s "$FILM_DATA" | openssl base64 -d -A | gunzip > lrhost/native/c/film_data.h
+          grep -q ND_PAPER lrhost/native/c/film_data.h
       - name: Newest Xcode 26, for the iOS 26 look
         run: X=$(ls -d /Applications/Xcode_26*.app | sort -V | tail -1) && sudo xcode-select -s "$X" && xcodebuild -version && xcrun --sdk iphoneos --show-sdk-version
       - uses: actions/cache/restore@v4
@@ -103,9 +117,15 @@ jobs:
             libs/include
           key: libs-iphoneos-macos-26-${{ hashFiles('lrhost/native/deps.sh', 'lrhost/native/xtrans.py') }}
       - run: lrhost/native/build.sh iphoneos libs ask '' app && lrhost/native/build.sh iphoneos libs ask Test test
+      - name: Lock the apps, which contain those constants
+        env:
+          FILM_KEY: ${{ secrets.FILM_KEY }}
+        run: |
+          [ -n "$FILM_KEY" ] || { echo "::error::The secret FILM_KEY is missing"; exit 1; }
+          for f in app/*.ipa test/*.ipa; do openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:FILM_KEY -in "$f" -out "$f.locked"; done
       - uses: actions/upload-artifact@v4
         with:
           name: ipa-${{ matrix.mac }}
           path: |
-            app/*.ipa
-            test/*.ipa
+            app/*.ipa.locked
+            test/*.ipa.locked

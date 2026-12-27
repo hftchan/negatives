@@ -774,6 +774,47 @@ class NativeEngine(
         return d.await()
     }
 
+    private val filmScans = object : LinkedHashMap<String, ByteArray>(64, 0.75f, true) {
+        override fun removeEldestEntry(e: MutableMap.MutableEntry<String, ByteArray>?) = size > 600
+    }
+
+    /** Film Lab 2: measure one scan (film edge and densities). Kept in memory and next to the photo's other small files. */
+    suspend fun scanFilm(id: Int): Pair<ByteArray, Int> {
+        val st = photoState(id)
+        val b = cropBox(st.settings)
+        val cropped = !b.contentEquals(doubleArrayOf(0.0, 0.0, 1.0, 1.0))
+        val key = st.src.cache + ".film" + if (cropped) b.joinToString("") { "-%.3f".format(java.util.Locale.ROOT, it) } else ""
+        synchronized(filmScans) { filmScans[key] }?.let { return Pair(it, st.info.filmCamera) }
+        val file = File("${st.src.cache}.film1")
+        if (!cropped && file.exists()) {
+            val kept = runCatching { file.readBytes() }.getOrNull()
+            if (kept != null && kept.size == NativeBridge.nativeFilmScanSize()) {
+                synchronized(filmScans) { filmScans[key] = kept }
+                return Pair(kept, st.info.filmCamera)
+            }
+        }
+        val m = small(id)
+        val d = CompletableDeferred<ByteArray>()
+        rawExec.execute {
+            runCatching {
+                NativeBridge.nativeFilmScan(m.ptr, m.w, m.h, if (cropped) FloatArray(4) { b[it].toFloat() } else null)
+                    ?: error("The film could not be measured")
+            }.onSuccess(d::complete).onFailure(d::completeExceptionally)
+        }
+        val s = d.await()
+        synchronized(filmScans) { filmScans[key] = s }
+        if (!cropped) runCatching { file.writeBytes(s) }
+        return Pair(s, st.info.filmCamera)
+    }
+
+    /** The average camera colour at a tapped spot (0..1 of the uncropped picture). */
+    suspend fun filmColour(id: Int, x: Double, y: Double): DoubleArray {
+        val m = small(id)
+        val a = NativeBridge.nativeHalfPixelAvg(m.ptr, m.w, m.h, x, y)
+        if (a == null || a[3] <= 0f) error("Tap inside the photo")
+        return DoubleArray(3) { (a[it] / a[3]).toDouble() }
+    }
+
     suspend fun pickWhite(id: Int, x: Double, y: Double): JSONObject {
         val m = small(id)
         val snap = photoState(id)
@@ -890,14 +931,14 @@ class NativeEngine(
                 var outW = max(1, Math.round(cw * f).toInt())
                 var outH = max(1, Math.round(ch * f).toInt())
                 if ((st.rot and 1) == 1) { val tmp = outW; outW = outH; outH = tmp }
-                val plan = DevelopPlan(st.prof, st.neutral, st.settings, st.look)
+                val plan = DevelopPlan(st.prof, st.neutral, st.settings, st.look, fine = true)
                 val bytes = withRaw(st.src.file) { h, _, _ ->
                     NativeBridge.nativeDevelop(
                         h, if (best) 1 else 0, intArrayOf(x0, y0, cw, ch), st.rot, outW, outH,
                         sharpen.toFloat(), space.matrixFloat, space.curve, bits, channels,
                         plan.jniScalars, plan.jniInts,
-                        plan.prof.curve?.data, plan.main?.data, plan.rgb[0].data, plan.rgb[1].data, plan.rgb[2].data,
-                        plan.prof.hsv, plan.look?.lut
+                        plan.curve?.data, plan.main?.data, plan.rgb[0].data, plan.rgb[1].data, plan.rgb[2].data,
+                        plan.hsv, plan.look?.lut
                     ) ?: error("Not enough memory to develop photo")
                 }
                 Pair(RawBitmap(outW, outH, bits, channels, bytes), st.info)
@@ -922,14 +963,14 @@ class NativeEngine(
                 var outW = max(1, Math.round(cw * f).toInt())
                 var outH = max(1, Math.round(ch * f).toInt())
                 if ((st.rot and 1) == 1) { val tmp = outW; outW = outH; outH = tmp }
-                val plan = DevelopPlan(st.prof, st.neutral, st.settings, st.look)
+                val plan = DevelopPlan(st.prof, st.neutral, st.settings, st.look, fine = true)
                 val res = withRaw(st.src.file) { h, _, _ ->
                     NativeBridge.nativeDevelopUltraHdr(
                         h, if (best) 1 else 0, intArrayOf(x0, y0, cw, ch), st.rot, outW, outH,
                         sharpen.toFloat(), space.matrixFloat, space.curve,
                         plan.jniScalars, plan.jniInts,
-                        plan.prof.curve?.data, plan.main?.data, plan.rgb[0].data, plan.rgb[1].data, plan.rgb[2].data,
-                        plan.prof.hsv, plan.look?.lut
+                        plan.curve?.data, plan.main?.data, plan.rgb[0].data, plan.rgb[1].data, plan.rgb[2].data,
+                        plan.hsv, plan.look?.lut
                     ) ?: error("Ultra HDR develop failed")
                 }
                 UltraHdrResult(res[0] as ByteArray, res[1] as ByteArray, outW, outH, res[2] as Int, res[3] as Int, st.info)

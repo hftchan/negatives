@@ -265,7 +265,7 @@ struct EditorView: View {
     reference = ref
   }
   private func place(_ p: Photo) -> String { "\((list.firstIndex(of: p) ?? 0) + 1) of \(list.count)" + (p.shot.map { $0.info.iso > 0 ? " · ISO \(Int($0.info.iso))" : "" } ?? "") }
-  private func picture(_ p: Photo) -> some View { ZStack { if port.sharp == 0, let t = p.thumb { Image(uiImage: t).resizable().aspectRatio(contentMode: .fit).opacity(p.shot == nil ? 1 : 0) }; Preview(photo: p, view: port, bare: bare, tapped: tool == .border ? { m.pickBorder(p, $0.x, $0.y, all: allWB); tool = .none } : nil, swiped: { step($0) }, hold: { bare = $0 }); if tool == .crop {
+  private func picture(_ p: Photo) -> some View { ZStack { if port.sharp == 0, let t = p.thumb { Image(uiImage: t).resizable().aspectRatio(contentMode: .fit).opacity(p.shot == nil ? 1 : 0) }; Preview(photo: p, view: port, bare: bare, tapped: tool == .border ? { m.pickBorder(p, $0.x, $0.y, all: allWB); tool = .none } : m.greyPick ? { m.greyPick = false; m.pickGrey(p, $0.x, $0.y) } : nil, swiped: { step($0) }, hold: { bare = $0 }); if tool == .crop {
           if port.draft == nil { CropFrame(photo: p, port: port, rect: $crop, ratio: ratio, grid: grid) }
           else { GridOverlay(rect: port.place(p).at, grid: grid).allowsHitTesting(false) }
         }

@@ -1,0 +1,58 @@
+// Film Lab 2: camera-scanned colour negatives to accurate colour. One implementation for iOS and Android.
+// How and why: lrhost/docs/COLOUR-RESEARCH.md. No code from other converters; numbers in film_data.h carry their own credit.
+#pragma once
+#include <stdint.h>
+#include "native.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+#define NF_GRID_W 36
+#define NF_GRID_H 26
+#define NF_GRID (NF_GRID_W * NF_GRID_H)
+#define NF_FEAT 16
+enum { NF_LOOK_ACCURATE = 0, NF_LOOK_KODAK = 1, NF_LOOK_FUJI = 2, NF_LOOKS = 3 };
+enum { NF_MODEL_GENERAL = 0, NF_MODEL_KODAK = 1, NF_MODELS = 2 };
+/* The clear film edge of one scan. sides: how many edges agreed (0 = none found). rect: the picture inside the edges, 0..1 */
+typedef struct { float rim[3], rect[4]; int sides; float side[4][3]; int has[4]; float top; } NFEdge;
+/* What a roll of film taught us. axis: red then blue, three numbers each. model: which film family fits */
+typedef struct { float rim[3], axis[6]; int model, frames, rejected; } NFRoll;                    // model in: 3 * camera (0 any, 1 Fujifilm X-T4). out: + film family (0 unsure, 1 Kodak, 2 Japanese Fujifilm)
+/* Everything one photo needs. All sliders are 0 when untouched */
+typedef struct {
+  float rim[3], axis[6], light[2];                          // light: this photo's own light colour, red and blue
+  int model, look, bw;
+  float exposure;                                           // stops
+  float pivot, range;                                       // middle density of this photo and how much its range is squeezed (1 = not)
+  float contrast, highlights, shadows, blacks;              // -1..1
+  float warmth, tint, lightAmount;                          // -1..1, -1..1, 0..1 (how much of `light` is taken out)
+  float shadowWarmth, highlightWarmth;                      // -1..1: print filters that act only in the dark or bright part
+  float saturation, skies, stone, leaves;                   // -1..1: overall, and three natural colours on their own
+} NFPhoto;
+/* im: half-float RGBA camera colour, uncropped */
+int nf_edge(const uint16_t *im, int w, int h, NFEdge *out);
+/* one common film edge for a roll: photos whose edge is missing or odd get the roll's. returns how many had their own */
+int nf_roll_edge(NFEdge *e, int n);
+/* densities over the film edge on a small grid inside rect; out: NF_GRID * 3 */
+void nf_grid(const uint16_t *im, int w, int h, const float rect[4], const float rim[3], float *out);
+/* grids: n * NF_GRID * 3; use: n flags (0 = leave this photo out). light: n * 2 */
+void nf_roll(const float *grids, const unsigned char *use, int n, NFRoll *roll, float *light);
+/* starting exposure for one photo from its grid; range: 1 = keep the negative's own contrast */
+void nf_expose(const float *grid, NFPhoto *p);
+/* the user tapped something that should be grey; d: its density over the film edge */
+void nf_grey(NFPhoto *p, const float d[3]);
+/* One scan, measured once and kept: its film edge and the picture's densities. crop: where to look (null = inside the film edges) */
+typedef struct { NFEdge edge; float grid[NF_GRID * 3]; } NFScan;                // grid here is before the film edge is taken off
+int nf_scan(const uint16_t *im, int w, int h, const float *crop, NFScan *out);
+/* A folder of scans in the order they were taken, which may hold several films. Finds where the film changes, learns each film
+   from all its photos and fills in everything but the sliders. camera: per photo, 0 any, 1 Fujifilm X-T4 sensor. film: per photo, which film it is on (may be null) */
+int nf_film(const NFScan *s, const int *camera, int n, NFPhoto *out, int *film);
+/* The same thing as a row of numbers, which is how it is stored and synced: [0] = 1 (version), then the fields of NFPhoto in order */
+#define NF_VALUES 31
+int nf_load(const double *v, int n, NFPhoto *p);                 // 0 = not one of ours
+void nf_save(const NFPhoto *p, double *v);
+/* the renderer's tables; any of them may be null, and p too when only the curve is wanted. curve: NR_T values, encoded transmission to table position. gain: what camera colour is multiplied by. lut: 3*N^3, encoded ProPhoto */
+void nf_bake(const NFPhoto *p, int N, float gain[3], float *curve, float *lut);
+/* one colour through the whole recipe: density over the film edge to linear sRGB (reference for tests) */
+void nf_colour(const NFPhoto *p, const float d[3], float out[3]);
+#ifdef __cplusplus
+}
+#endif

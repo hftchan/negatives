@@ -92,7 +92,7 @@ import Foundation
     sensor.pitch = 7
     precondition(sensorByteCount(sensor) == nil)
 
-    let tables = [curve([0,255,128,90,255,0]), curve([0,0,64,23,255,255])]
+    let tables = [pointCurve([0,255,128,90,255,0]), pointCurve([0,0,64,23,255,255])]
     let result = Table.compose(tables)
     precondition(result === Table.compose(tables))
     precondition(result !== Table.compose(Array(tables.reversed())))
@@ -169,6 +169,36 @@ import Foundation
     let bwDev = FilmLab.developSettings(for: recipe)
     precondition(bwDev["ConvertToGrayscale"]?.bool == true)
     print(String(format: "PASS FilmLab analysis (%.1f ms, %.2f D / %.1f stops), monotonic splines, B&W & Codable", analyzeMs, analysis.densitySpan, analysis.estimatedStops))
+
+    // Film Lab 2: measuring, storage, the fallback rule, and the renderer's tables against the recipe itself
+    do {
+      var scan = NFScan(); let edges = nf_scan(pic.p, Int32(pic.w), Int32(pic.h), nil, &scan)
+      precondition(NFScan(scan.data)!.data == scan.data)
+      // the same edit written by Android (EngineParityTest.kt has the same text): both must read it the same way
+      let shared = "1 0.412346 0.31 0.123457 0.0101452 1.18022 -0.0239215 0.0185394 0.888608 -0.00496018 -0.0312 1.234e-05 4 1 0 -0.5 0.765432 0.95 0.12 -0.3 0.25 0 0.2 -0.1 0.5 0 0.05 0.1 -0.2 0.3 0"
+      var wire: Obj = ["ToneCurvePV2012": .arr([0, 0, 255, 255]), "ToneCurvePV2012Red": .arr([0, 255, 12.3, 250.1, 255, 0.4]), "ToneCurvePV2012Green": .arr([0, 254.9, 255, 0]), "ToneCurvePV2012Blue": .arr([0, 255, 128, 100.2, 255, 0]), "NegativesFilm": .str("269793 " + shared)]
+      precondition(FilmPrint(settings: wire)?.text == shared && FilmPrint(text: shared)!.film == "Kodak film", "the shared edit"); FilmPrint(text: shared)!.write(to: &wire); precondition(wire["NegativesFilm"]?.string == "269793 " + shared)
+      let (prints, films) = filmPrints([(scan, 1), (scan, 1), (scan, 0)])
+      precondition(prints.count == 3 && films == [0, 0, 1], "another camera is another film")
+      var q = prints[0]; q.look = .kodak; q[.warmth] = 0.25; q[.exposure] = -0.5
+      let again = FilmPrint(text: q.text)!; precondition(again.text == q.text && again.look == .kodak && abs(again[.warmth] - 0.25) < 1e-6)
+      var other = prints[1]; other.copyLook(from: q); precondition(other[.exposure] == -0.5 && other.look == .kodak && other.v[1...3] == prints[1].v[1...3] && other.v[16] == prints[1].v[16])
+      q.reset(); precondition(q.text == prints[0].text)
+      let (same, _) = filmPrints([(scan, 1), (scan, 1), (scan, 0)]); precondition(same == prints, "the same film gives the same result")
+      var s = FULL; s.merge(FilmLab.developSettings(for: FilmLab.Recipe(analysis: analysis))); let older = Plan(prof, neutral, s, nil); prints[0].write(to: &s)
+      precondition(!older.plain && Plan(prof, neutral, s, nil).plain)
+      let stored = try J(parse: J.obj(s).text).object!; precondition(FilmPrint(settings: stored) == FilmPrint(text: prints[0].text), "settings survive storage")
+      var touched = s; touched["ToneCurvePV2012Red"] = .arr([0, 255, 255, 0]); precondition(!Plan(prof, neutral, touched, nil).plain, "other edits win")
+      var gone = s; gone[FilmPrint.key] = ""; precondition(!Plan(prof, neutral, gone, nil).plain)
+      precondition(!xmp(s, nil).contains(FilmPrint.key))
+      for look in FilmPrint.Look.allCases { for fine in [false, true] {
+        var p = prints[0]; p.look = look; var t = s; p.write(to: &t); let plan = Plan(prof, neutral, t, nil, fine: fine), rim = p.v[1...3].map(Float.init); var photo = p.photo!, worst: Float = 0, total: Float = 0, n: Float = 0
+        for i in 0..<9 { for j in -2...2 { for k in -2...2 { let g = 0.08 + 0.16 * Float(i); var d = [g + 0.05 * Float(j), g, g + 0.05 * Float(k)], want = [Float](repeating: 0, count: 3), got = want, px = (0..<3).map { rim[$0] * pow(10, -d[$0]) }
+          nf_colour(&photo, &d, &want); plan.with { nr_render($0, &px, &got, 1) }; var out = [UInt8](repeating: 0, count: 3); nr_space(got, 1, Space.sRGB.matrix.map(Float.init), 0, 8, 3, &out)
+          for c in 0..<3 { let e = abs(Float(out[c]) / 255 - Float(FilmLab.linearToSRGB(Double(want[c])))); worst = max(worst, e); total += e; n += 1 } } } }
+        print(String(format: "  look %d, %@: average error %.4f, worst %.4f", look.rawValue, fine ? "files" : "screen", total / n, worst)); precondition(total / n < (fine ? 0.004 : 0.008) && worst < 0.1, "the largest errors sit where a colour is about to clip to white") } }
+      let t1 = Date().timeIntervalSinceReferenceDate; for _ in 0..<20 { _ = Plan(prof, neutral, s, nil) }; print(String(format: "PASS Film Lab 2: %d film edges, %@, storage, fallback, tables (%.1f ms per change)", edges, prints[0].film, (Date().timeIntervalSinceReferenceDate - t1) * 50))
+    }
 
     if let dumpDir = ProcessInfo.processInfo.environment["FILMLAB_DUMP"] {
       try FileManager.default.createDirectory(atPath: dumpDir, withIntermediateDirectories: true)

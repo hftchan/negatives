@@ -31,6 +31,7 @@ final class Table { static let N = 4096; let p = UnsafeMutablePointer<Float>.all
     return result
   }
   init(_ f: (Double) -> Double) { for i in 0...(Table.N + 1) { p[i] = Float(f(min(Double(i) / Double(Table.N), 1))) } }
+  init(raw f: (UnsafeMutablePointer<Float>) -> Void) { f(p) }
   init(spline pts: [Double]) { pts.withUnsafeBufferPointer { nr_spline($0.baseAddress, Int32($0.count), p) } }
   deinit { p.deallocate() }
   func at(_ x: Double) -> Double { let x = x <= 0 ? 0 : x >= 1 ? Double(Table.N) : x * Double(Table.N), i = Int(x); return Double(p[i]) + Double(p[i + 1] - p[i]) * (x - Double(i)) } }
@@ -107,7 +108,7 @@ final class Profile { struct Tag { let type: Int, count: Int, data: Data }; var 
   func neutral2xy(_ n: [Double]) -> [Double] { var xy = [0.3457, 0.3585]; for _ in 0..<30 { let X = mv(inv3(cm(xy)), n), s = X[0] + X[1] + X[2], q = [X[0] / s, X[1] / s]; if abs(q[0] - xy[0]) + abs(q[1] - xy[1]) < 1e-7 { return q }; xy = q }; return xy } }
 /// Lightroom's point curve: O(N) natural cubic spline in C, cached by point values so slider drags never recompute unchanged curves
 private let curveCache = Locked<[[Double]: Table]>([:])
-func curve(_ pts: [Double]) -> Table {
+func pointCurve(_ pts: [Double]) -> Table {
   if let hit = curveCache.use({ $0[pts] }) { return hit }
   let t = Table(spline: pts)
   curveCache.use { if $0.count > 64 { $0.removeAll(keepingCapacity: true) }; $0[pts] = t }
@@ -123,25 +124,30 @@ func wholeImage(_ m: J) -> Bool {
   return r["Type"].number == 2 && (r["LumRange"].string ?? "").hasPrefix("0.000000 0.000000 1.000000 1.000000")
 }
 private let RGB = ["Red", "Green", "Blue"]
-private func channels(_ s: Obj) -> [[Table]] { let M = (s["MaskGroupBasedCorrections"]?.array ?? []).filter(wholeImage); return RGB.map { k in ([s["ToneCurvePV2012" + k] ?? .null] + M.map { $0[k + "Curve"] }).filter { !($0.array ?? []).isEmpty }.map { curve(flat($0)) } } }
+private func channels(_ s: Obj) -> [[Table]] { let M = (s["MaskGroupBasedCorrections"]?.array ?? []).filter(wholeImage); return RGB.map { k in ([s["ToneCurvePV2012" + k] ?? .null] + M.map { $0[k + "Curve"] }).filter { !($0.array ?? []).isEmpty }.map { pointCurve(flat($0)) } } }
 func num(_ s: Obj, _ k: String, _ d: Double = 0) -> Double { switch s[k] { case .num(let n)?: return n; case .str(let t)?: return Double(t) ?? d; default: return d } }
 func whiteXY(_ p: Profile, _ neutral: [Double], _ s: Obj) -> [Double] { s["WhiteBalance"]?.string != "As Shot" && num(s, "Temperature") > 0 ? tt2xy(num(s, "Temperature"), num(s, "Tint")) : p.neutral2xy(neutral) }
 /// how settings name their film look: by id, by table fingerprint or by name
 func lookId(_ s: Obj) -> String { guard let l = s["Look"], l.object != nil else { return "" }; for v in [l["UUID"], l["Parameters"]["RGBTable"], l["Name"]] { if let t = v.string, !t.isEmpty { return t } }; return "" }
 /// Everything the renderers need for one photo's settings
-final class Plan { let n: [Double], M: M3, e: Double, main: Table?, rgb: [Table], sat: Double, prof: Profile, look: Look?, amount: Double, to: M3, from: M3
-  init(_ p: Profile, _ neutral: [Double], _ s: Obj, _ look: Look?) { prof = p; self.look = look; amount = s["Look"]?["Amount"].number ?? 1; let xy = whiteXY(p, neutral, s), C = p.cm(xy); var n = mv(C, xyz(xy)); let mx = n.max()!; n = n.map { $0 / mx }; let m = mul(Space.toPP, mul(adapt(xyz(xy)), inv3(C))), w = mv(m, n); self.n = n; M = (0..<9).map { m[$0] / w[$0 / 3] }
+final class Plan { let n: [Double], M: M3, e: Double, main: Table?, rgb: [Table], sat: Double, prof: Profile, plain: Bool, look: Look?, amount: Double, to: M3, from: M3
+  init(_ p: Profile, _ neutral: [Double], _ s: Obj, _ look: Look?, fine: Bool = false) { prof = p
+    if let f = FilmPrint(settings: s), case let steps = fine ? 49 : 33, let b = f.bake(steps) { // Film Lab 2: camera colour -> density -> one colour table. The camera profile is not used
+      let g = b.gain, one: M3 = [1, 0, 0, 0, 1, 0, 0, 0, 1]; plain = true; n = [1e6, 1e6, 1e6]; M = [g[0], 0, 0, 0, g[1], 0, 0, 0, g[2]]; e = 1; main = nil; rgb = [FilmPrint.curve, FilmPrint.curve, FilmPrint.curve]; sat = 1; self.look = Look(table: b.lut, n: steps); amount = 1; to = one; from = one; return }
+    plain = false; self.look = look; amount = s["Look"]?["Amount"].number ?? 1; let xy = whiteXY(p, neutral, s), C = p.cm(xy); var n = mv(C, xyz(xy)); let mx = n.max()!; n = n.map { $0 / mx }; let m = mul(Space.toPP, mul(adapt(xyz(xy)), inv3(C))), w = mv(m, n); self.n = n; M = (0..<9).map { m[$0] / w[$0 / 3] }
     let tc = flat(s["ToneCurvePV2012"] ?? .null)
     let M = (s["MaskGroupBasedCorrections"]?.array ?? []).filter(wholeImage)
     var mains: [Table] = []
-    if !tc.isEmpty, tc != [0, 0, 255, 255] { mains.append(curve(tc)) }
-    for mk in M { let mc = flat(mk["MainCurve"]); if !mc.isEmpty, mc != [0, 0, 255, 255] { mains.append(curve(mc)) } }
+    if !tc.isEmpty, tc != [0, 0, 255, 255] { mains.append(pointCurve(tc)) }
+    for mk in M { let mc = flat(mk["MainCurve"]); if !mc.isEmpty, mc != [0, 0, 255, 255] { mains.append(pointCurve(mc)) } }
     main = mains.isEmpty ? nil : Table.compose(mains)
     rgb = channels(s).map(Table.compose)
     e = pow(2, p.bl + num(s, "Exposure2012")); sat = s["ConvertToGrayscale"]?.bool == true ? 0 : max(0, min(2, 1 + num(s, "Saturation") / 100))
     let prim = look.map { [Space.xyz[.sRGB]!, Space.xyz[.adobe]!, Space.toPP][min(2, $0.prim)] } ?? Space.toPP; to = mul(prim, Space.fromPP); from = inv3(to) }
+  var curve: Table? { plain ? nil : prof.curve }
+  var hsv: Cube? { plain ? nil : prof.hsv }
   func with<T>(_ f: (UnsafePointer<NRPlan>) -> T) -> T { var c = NRPlan(); func put(_ a: [Double], _ k: WritableKeyPath<NRPlan, (Float, Float, Float, Float, Float, Float, Float, Float, Float)>) { let v = a.map(Float.init); c[keyPath: k] = (v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]) }
-    c.n = (Float(n[0]), Float(n[1]), Float(n[2])); put(M, \.M); c.e = Float(e); c.curve = prof.curve.map { UnsafePointer($0.p) }; c.main = main.map { UnsafePointer($0.p) }; c.rgb = (UnsafePointer(rgb[0].p), UnsafePointer(rgb[1].p), UnsafePointer(rgb[2].p)); if let h = prof.hsv { c.H = prof.H; c.S = prof.S; c.V = prof.V; c.srgb = prof.srgb ? 1 : 0; c.hsv = UnsafePointer(h.p) }
+    c.n = (Float(n[0]), Float(n[1]), Float(n[2])); put(M, \.M); c.e = Float(e); c.curve = curve.map { UnsafePointer($0.p) }; c.main = main.map { UnsafePointer($0.p) }; c.rgb = (UnsafePointer(rgb[0].p), UnsafePointer(rgb[1].p), UnsafePointer(rgb[2].p)); if let h = hsv { c.H = prof.H; c.S = prof.S; c.V = prof.V; c.srgb = prof.srgb ? 1 : 0; c.hsv = UnsafePointer(h.p) }
     if let l = look { c.N = Int32(l.n); c.gamma = Int32(l.gamma); c.gamut = Int32(l.gamut); c.amount = Float(amount); put(to, \.to); put(from, \.from); c.lut = UnsafePointer(l.lut.p) }; c.sat = Float(sat); return withExtendedLifetime(self) { withUnsafePointer(to: &c, f) } } }
 /// a picture in camera colour, half-float RGBA
 final class Pic { let p: UnsafeMutablePointer<UInt16>, w: Int, h: Int; init(take p: UnsafeMutablePointer<UInt16>, _ w: Int, _ h: Int) { self.p = p; self.w = w; self.h = h }; var bytes: Int { w * h * 8 }; func writeCache(to url: URL) throws {
@@ -165,5 +171,5 @@ func render(_ im: Pic, _ plan: Plan, _ b: [Double], size: (Int, Int)?, space: Sp
 /// Fold the plug-in's whole-picture mask into the main channel curves, so every Lightroom version shows it
 func mergeCurves(_ s: Obj) -> Obj { let M = s["MaskGroupBasedCorrections"]?.array ?? []; if M.isEmpty || !M.allSatisfy(wholeImage) || M.contains(where: { !$0["MainCurve"].isNull }) { return s }; var r = s; r["MaskGroupBasedCorrections"] = .arr([]); let ch = channels(s)
   for (c, k) in RGB.enumerated() { let f = { (x: Double) in ch[c].reduce(x / 255) { $1.at($0) } * 255 }, q = flat(s["ToneCurvePV2012" + k] ?? .null), p0 = q.isEmpty ? [0, 0, 255, 255] : q, lo = p0[0], hi = p0[p0.count - 2], round = { (v: Double) in (v + 0.5).rounded(.down) }; var xs = [lo, hi]
-    while xs.count < 16 { let t = curve(xs.flatMap { [$0, round(f($0))] }); var e = 0.0, b = 0.0, x = lo; while x <= hi { if !xs.contains(x) { let d = abs(t.at(x / 255) * 255 - f(x)); if d > e { e = d; b = x } }; x += 1 }; if e < 0.6 { break }; xs = (xs + [b]).sorted() }
+    while xs.count < 16 { let t = pointCurve(xs.flatMap { [$0, round(f($0))] }); var e = 0.0, b = 0.0, x = lo; while x <= hi { if !xs.contains(x) { let d = abs(t.at(x / 255) * 255 - f(x)); if d > e { e = d; b = x } }; x += 1 }; if e < 0.6 { break }; xs = (xs + [b]).sorted() }
     r["ToneCurvePV2012" + k] = .arr(xs.flatMap { [.num($0), .num(round(f($0)))] }) }; return r }

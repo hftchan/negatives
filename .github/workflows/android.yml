@@ -18,6 +18,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Film Lab 2 constants (not public, see lrhost/licenses/FilmData.txt)
+        env:
+          FILM_DATA: ${{ secrets.FILM_DATA }}
+        run: |
+          [ -n "$FILM_DATA" ] || { echo "::error::The secret FILM_DATA is missing"; exit 1; }
+          printf %s "$FILM_DATA" | openssl base64 -d -A | gunzip > lrhost/native/c/film_data.h
+          grep -q ND_PAPER lrhost/native/c/film_data.h
+
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
@@ -121,9 +129,16 @@ jobs:
           echo "PASS: Public APK privacy check clean."
 
           mkdir -p dist
-          cp "$APK" dist/Negatives-3.2.apk
+          cp "$APK" dist/Negatives-3.3.apk
+
+      - name: Lock the apps, which contain those constants
+        env:
+          FILM_KEY: ${{ secrets.FILM_KEY }}
+        run: |
+          [ -n "$FILM_KEY" ] || { echo "::error::The secret FILM_KEY is missing"; exit 1; }
+          for f in dist/*.apk; do openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:FILM_KEY -in "$f" -out "$f.locked"; done
 
       - uses: actions/upload-artifact@v4
         with:
           name: android-apk
-          path: dist/Negatives-3.2.apk
+          path: dist/Negatives-3.3.apk.locked

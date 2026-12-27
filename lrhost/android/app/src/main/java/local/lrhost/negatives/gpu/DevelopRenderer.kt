@@ -183,47 +183,8 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
         }
         GLES31.glBindBufferBase(GLES31.GL_SHADER_STORAGE_BUFFER, 0, curveSsbo)
 
-        val cropW = max(1e-4f, req.cropRight - req.cropLeft)
-        val cropH = max(1e-4f, req.cropBottom - req.cropTop)
-        val srcW = if ((req.rot and 1) == 1) entry.h * cropH else entry.w * cropW
-        val srcH = if ((req.rot and 1) == 1) entry.w * cropW else entry.h * cropH
-        val imgAspect = srcW / max(1f, srcH)
-        val viewAspect = vpW.toFloat() / max(1f, vpH.toFloat())
-        var rw: Float; var rh: Float
-        if (imgAspect > viewAspect) {
-            rw = 1f; rh = viewAspect / imgAspect
-        } else {
-            rh = 1f; rw = imgAspect / viewAspect
-        }
-        val z = req.zoom.coerceIn(1f, 12f)
-        rw *= z; rh *= z
-        val rx = (1f - rw) * 0.5f + req.panX / max(1f, vpW.toFloat())
-        val ry = (1f - rh) * 0.5f + req.panY / max(1f, vpH.toFloat())
-
         java.util.Arrays.fill(uniforms, 0f)
-        uniforms[0] = 2f * rx - 1f
-        uniforms[1] = 1f - 2f * ry
-        uniforms[2] = 2f * rw
-        uniforms[3] = -2f * rh
-        uniforms[4] = req.cropLeft
-        uniforms[5] = req.cropTop
-        uniforms[6] = req.cropRight
-        uniforms[7] = req.cropBottom
-
-        val t = TURNS[req.rot and 3]
-        if (req.framing.isIdentity) {
-            for (i in 0..5) uniforms[8 + i] = t[i]
-        } else {
-            val map = req.framing.mapping(req.aspect)
-            for (row in 0..1) {
-                val x = t[row * 2]; val y = t[row * 2 + 1]
-                val a = x * map.a.toFloat() + y * map.c.toFloat()
-                val b = x * map.b.toFloat() + y * map.d.toFloat()
-                uniforms[8 + 2 * row] = a
-                uniforms[9 + 2 * row] = b
-                uniforms[12 + row] = 0.5f * (1f - a - b)
-            }
-        }
+        place(req, entry.w, entry.h, vpW, vpH, uniforms)
         uniforms[14] = plan.e.toFloat()
         uniforms[15] = -0.5f
         uniforms[16] = plan.n[0].toFloat(); uniforms[17] = plan.n[1].toFloat(); uniforms[18] = plan.n[2].toFloat()
@@ -238,11 +199,11 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
 
         val prof = plan.prof
         var hsvTex = dummyTex3d
-        if (prof.hsv != null) {
+        if (plan.hsv != null) {
             uniforms[62] = 1f
             uniforms[63] = if (prof.srgb) 1f else 0f
             uniforms[22] = prof.s.toFloat(); uniforms[23] = prof.h.toFloat(); uniforms[24] = prof.v.toFloat()
-            hsvTex = getOrUpload3D(prof.hsv!!, prof.s, prof.h, prof.v, repeatY = true)
+            hsvTex = getOrUpload3D(plan.hsv!!, prof.s, prof.h, prof.v, repeatY = true)
         }
         var lutTex = dummyTex3d
         val look = plan.look
@@ -254,7 +215,7 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
             lutTex = getOrUpload3D(look.lut, look.n, look.n, look.n, repeatY = false)
         }
         uniforms[65] = if (!req.bareNegative && plan.main != null) 1f else 0f
-        uniforms[67] = if (prof.curve != null) 1f else 0f
+        uniforms[67] = if (plan.curve != null) 1f else 0f
         uniforms[71] = if (req.bareNegative) 1f else 0f
 
         GLES32.glUniform1fv(uLoc, 72, uniforms, 0)
@@ -278,7 +239,7 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
         val fb = curveFloatBuf.asFloatBuffer()
         fb.clear()
         val zeros = FloatArray(CurveTable.LEN)
-        val curves = arrayOf(plan.prof.curve?.data ?: zeros, plan.main?.data ?: zeros, plan.rgb[0].data, plan.rgb[1].data, plan.rgb[2].data)
+        val curves = arrayOf(plan.curve?.data ?: zeros, plan.main?.data ?: zeros, plan.rgb[0].data, plan.rgb[1].data, plan.rgb[2].data)
         for (c in curves) fb.put(c, 0, CurveTable.LEN)
         curveFloatBuf.rewind()
         GLES32.glBindBuffer(GLES31.GL_SHADER_STORAGE_BUFFER, curveSsbo)
@@ -381,6 +342,66 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
             floatArrayOf(-1f, 0f, 0f, -1f, 1f, 1f),
             floatArrayOf(0f, -1f, 1f, 0f, 1f, 0f)
         )
+
+        /** Where the photo sits: u[0..3] its rectangle on screen, u[4..7] the crop, u[8..13] turning and straightening. */
+        private fun place(req: DrawRequest, picW: Int, picH: Int, vpW: Int, vpH: Int, u: FloatArray) {
+            val cropW = max(1e-4f, req.cropRight - req.cropLeft)
+            val cropH = max(1e-4f, req.cropBottom - req.cropTop)
+            val srcW = if ((req.rot and 1) == 1) picH * cropH else picW * cropW
+            val srcH = if ((req.rot and 1) == 1) picW * cropW else picH * cropH
+            val imgAspect = srcW / max(1f, srcH)
+            val viewAspect = vpW.toFloat() / max(1f, vpH.toFloat())
+            var rw: Float; var rh: Float
+            if (imgAspect > viewAspect) {
+                rw = 1f; rh = viewAspect / imgAspect
+            } else {
+                rh = 1f; rw = imgAspect / viewAspect
+            }
+            val z = req.zoom.coerceIn(1f, 12f)
+            rw *= z; rh *= z
+            val rx = (1f - rw) * 0.5f + req.panX / max(1f, vpW.toFloat())
+            val ry = (1f - rh) * 0.5f + req.panY / max(1f, vpH.toFloat())
+
+            u[0] = 2f * rx - 1f
+            u[1] = 1f - 2f * ry
+            u[2] = 2f * rw
+            u[3] = -2f * rh
+            u[4] = req.cropLeft
+            u[5] = req.cropTop
+            u[6] = req.cropRight
+            u[7] = req.cropBottom
+
+            val t = TURNS[req.rot and 3]
+            if (req.framing.isIdentity) {
+                for (i in 0..5) u[8 + i] = t[i]
+            } else {
+                val map = req.framing.mapping(req.aspect)
+                for (row in 0..1) {
+                    val x = t[row * 2]; val y = t[row * 2 + 1]
+                    val a = x * map.a.toFloat() + y * map.c.toFloat()
+                    val b = x * map.b.toFloat() + y * map.d.toFloat()
+                    u[8 + 2 * row] = a
+                    u[9 + 2 * row] = b
+                    u[12 + row] = 0.5f * (1f - a - b)
+                }
+            }
+        }
+
+        /** The spot of the uncropped photo (0..1) under a point of the screen, or null beside the photo. */
+        fun photoPoint(req: DrawRequest, picW: Int, picH: Int, vpW: Int, vpH: Int, x: Float, y: Float): Pair<Double, Double>? {
+            if (picW <= 0 || picH <= 0 || vpW <= 0 || vpH <= 0) return null
+            val u = FloatArray(14)
+            place(req, picW, picH, vpW, vpH, u)
+            val qx = (2f * x / vpW - 1f - u[0]) / u[2]
+            val qy = (1f - 2f * y / vpH - u[1]) / u[3]
+            if (qx < 0f || qx > 1f || qy < 0f || qy > 1f) return null
+            val a = u[8] * qx + u[9] * qy + u[12]
+            val b = u[10] * qx + u[11] * qy + u[13]
+            return Pair(
+                (u[4] + (u[6] - u[4]) * a).toDouble().coerceIn(0.0, 1.0),
+                (u[5] + (u[7] - u[5]) * b).toDouble().coerceIn(0.0, 1.0)
+            )
+        }
 
         private const val VERT_SHADER = """#version 320 es
 precision highp float;

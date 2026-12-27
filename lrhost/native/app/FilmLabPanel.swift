@@ -18,6 +18,11 @@ struct FilmLabPanel: View {
 
   private var recipe: FilmLab.Recipe { photo.filmLab ?? FilmLab.Recipe() }
   private var isBW: Bool { recipe.filmType == .bw }
+  /// Film Lab 2; nil while this photo uses the older conversion
+  private var print: FilmPrint? { recipe.print.flatMap(FilmPrint.init(text:)) }
+  private func change(_ f: (inout FilmPrint) -> Void) { guard var q = print else { return }; f(&q); update { $0.print = q.text } }
+  private func bind(_ s: FilmPrint.Slider, scale: Double = 100) -> Binding<Double> { Binding(get: { ((print?[s] ?? 0) * scale).rounded() }, set: { v in change { $0[s] = v / scale } }) }
+  private func slider(_ title: String, _ s: FilmPrint.Slider, _ range: ClosedRange<Double> = -100...100, scale: Double = 100, unit: String = "", left: String? = nil, right: String? = nil) -> some View { LabSlider(title: title, value: bind(s, scale: scale), range: range, defaultValue: s.normal * scale, unit: unit, left: left, right: right) }
 
   private func update(_ mutate: (inout FilmLab.Recipe) -> Void) {
     var r = recipe
@@ -33,7 +38,7 @@ struct FilmLabPanel: View {
     VStack(spacing: 0) {
       Picker("", selection: $tab) {
         ForEach(Tab.allCases) { t in
-          if !(isBW && (t == .color || t == .split)) {
+          if !(isBW && (t == .color || t == .split)) && !(print != nil && t == .split) {
             Text(t.rawValue).tag(t)
           }
         }
@@ -44,15 +49,17 @@ struct FilmLabPanel: View {
       .onChange(of: isBW) { _, bw in
         if bw && (tab == .color || tab == .split) { tab = .tone }
       }
+      .onChange(of: print != nil) { _, new in if new && tab == .split { tab = .color } }
+      .onDisappear { m.greyPick = false }
 
       Divider().opacity(0.5)
 
       ScrollView {
         VStack(alignment: .leading, spacing: 12) {
           switch tab {
-          case .film: filmTab
-          case .tone: toneTab
-          case .color: colorTab
+          case .film: if print != nil { filmTab2 } else { filmTab }
+          case .tone: if print != nil { toneTab2 } else { toneTab }
+          case .color: if print != nil { colorTab2 } else { colorTab }
           case .split: splitTab
           }
         }
@@ -77,6 +84,7 @@ struct FilmLabPanel: View {
         .buttonStyle(.borderedProminent)
         .foregroundStyle(.black)
         .accessibilityIdentifier("filmlab-apply")
+        .disabled(m.plugBusy)
       }
       .lineLimit(1)
       .padding(.horizontal, 14)
@@ -85,7 +93,66 @@ struct FilmLabPanel: View {
     .disabled(analyzing)
   }
 
+  // MARK: Film Lab 2
+  private var method: some View {
+    Picker("Conversion", selection: Binding(get: { print != nil }, set: { new in
+      if new { analyzing = true; Task { @MainActor in defer { analyzing = false; m.progress = "" }; await m.learnFilm([photo]) } } else { update { $0.print = nil } }
+    })) { Text("Film Lab 2").tag(true); Text("Classic").tag(false) }
+      .pickerStyle(.segmented)
+  }
+  private var filmType: some View {
+    Picker("Film Type", selection: Binding(get: { recipe.filmType }, set: { v in update { r in r.filmType = v; if var q = r.print.flatMap(FilmPrint.init(text:)) { q.bw = v == .bw; r.print = q.text } } })) {
+      ForEach(FilmLab.FilmType.allCases) { Text($0.rawValue).tag($0) }
+    }.pickerStyle(.segmented)
+  }
+  @ViewBuilder private var filmTab2: some View {
+    if let q = print {
+      method
+      filmType
+      if !isBW {
+        VStack(alignment: .leading, spacing: 6) {
+          Text("Look").font(.subheadline)
+          Picker("Look", selection: Binding(get: { q.look }, set: { v in change { $0.look = v } })) { ForEach(FilmPrint.Look.allCases) { Text($0.title).tag($0) } }.pickerStyle(.segmented)
+        }
+      }
+      slider("Exposure", .exposure, scale: 50)
+      slider("Contrast", .contrast)
+      if !isBW {
+        Button { m.greyPick.toggle() } label: { Label(m.greyPick ? "Tap something grey in the photo" : "Set Grey", systemImage: "eyedropper").frame(maxWidth: .infinity) }
+          .buttonStyle(.bordered).tint(m.greyPick ? .film : nil)
+        Text("Colours come from the whole roll. Film: \(q.film).").font(.caption).foregroundStyle(.secondary)
+      }
+      HStack(spacing: 10) {
+        Button { reanalyze() } label: { Text("Learn Film Again").frame(maxWidth: .infinity) }.buttonStyle(.bordered)
+        Button("Reset Look") { update { r in if var q = r.print.flatMap(FilmPrint.init(text:)) { q.reset(); r.print = q.text } }; reanalyze() }.buttonStyle(.bordered)
+      }.font(.subheadline)
+    }
+  }
+  @ViewBuilder private var toneTab2: some View {
+    slider("Exposure", .exposure, scale: 50)
+    slider("Contrast", .contrast)
+    Divider().opacity(0.4)
+    slider("Highlights", .highlights)
+    slider("Shadows", .shadows)
+    slider("Blacks", .blacks)
+  }
+  @ViewBuilder private var colorTab2: some View {
+    slider("Warmth", .warmth, left: "Blue", right: "Yellow")
+    slider("Tint", .tint, left: "Green", right: "Magenta")
+    slider("Correct Light", .light, 0...100, unit: "%", left: "Keep the mood", right: "Neutral")
+    Divider().opacity(0.4)
+    slider("Shadow Warmth", .shadowWarmth, left: "Blue", right: "Yellow")
+    slider("Highlight Warmth", .highlightWarmth, left: "Blue", right: "Yellow")
+    Divider().opacity(0.4)
+    slider("Saturation", .saturation)
+    slider("Skies", .skies, left: "Cyan", right: "Deep blue")
+    slider("Stone and Skin", .stone, left: "Pink", right: "Golden")
+    slider("Greens", .leaves, left: "Muted", right: "Rich")
+  }
+
+  // MARK: the older conversion
   @ViewBuilder private var filmTab: some View {
+    method
     if let a = recipe.analysis {
       HStack {
         Label("Built-in Film Lab", systemImage: "film.stack")

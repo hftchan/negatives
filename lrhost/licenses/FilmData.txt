@@ -1,0 +1,15 @@
+Film Lab 2: measured data behind the colours
+
+The colour engine (native/c/film.c) was written for this app. Its constants (native/c/film_data.h) were fitted to measurements published by others:
+
+- Film and photographic paper profiles: spektrafilm by Andrea Volpato
+  https://github.com/andreavolpato/spektrafilm
+  Creative Commons Attribution-ShareAlike 4.0, https://creativecommons.org/licenses/by-sa/4.0/
+  Changed: reduced to fitted constants. None of the program's code (GPLv3) is used.
+
+- Camera sensitivities: the RIT camspec database, and ssf-data by Glenn Butcher
+  Creative Commons Attribution-NonCommercial-ShareAlike 4.0, https://creativecommons.org/licenses/by-nc-sa/4.0/
+  Used for fitting only.
+
+Because of these terms film_data.h is not in the public repository, and builds that contain it are for the owner's own, non-commercial use.
+"Kodak", "Fujifilm" and the names of films and papers belong to their owners. The looks are simulations made from published measurements, not the makers' own processing.

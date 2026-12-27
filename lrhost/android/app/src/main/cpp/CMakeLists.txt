@@ -20,6 +20,7 @@ set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} ${COMMON_FLAGS} -std=c++17")
 add_library(negatives_jni SHARED
     negatives_jni.cpp
     "${NATIVE_C_DIR}/render.c"
+    "${NATIVE_C_DIR}/film.c"
     "${NATIVE_C_DIR}/xtrans.c"
     "${NATIVE_C_DIR}/lua.c"
     "${NATIVE_C_DIR}/jxl.c"

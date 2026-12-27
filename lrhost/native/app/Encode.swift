@@ -73,7 +73,7 @@ extension Model {
     // Zoom uses a one-pass full-sensor texture. Bayer has only one quality
     // setting. A high-quality X-Trans export must still use all three passes.
     let zoom = (!best || st.info.period == 2) ? GPU.shared?.fullSensor(photoID) : nil
-    let plan = Plan(st.prof, st.neutral, st.settings, st.look)
+    let plan = Plan(st.prof, st.neutral, st.settings, st.look, fine: true)
     let b = box(st.settings), c = st.info.crop.map(Double.init)
     let x0 = Int(c[0] + b[0] * c[2]), y0 = Int(c[1] + b[1] * c[3])
     let cw = max(1, min(st.info.w - x0, Int((b[2] - b[0]) * c[2])))

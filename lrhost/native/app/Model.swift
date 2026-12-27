@@ -47,7 +47,7 @@ final class FilmLabSession {
   }
 }
 @Observable final class Model { static let shared = Model(); enum Phase: Equatable { case starting, ready, address, failed(String) }
-  var phase = Phase.starting; var rolls: [Roll] = []; var path: [Route] = []; var windows: [PlugWindow] = []; var filmLabSession: FilmLabSession?; var toast: String?; var plugBusy = false; var progress = ""; var managing = false; var convertSet: [Photo] = []; var exporting: ExportJob?; var showSettings = false; var choosing: [Photo]?; var current: Photo? {
+  var phase = Phase.starting; var rolls: [Roll] = []; var path: [Route] = []; var windows: [PlugWindow] = []; var filmLabSession: FilmLabSession? { didSet { greyPick = false } }; /* the next tap on the photo names something grey */ var greyPick = false; var toast: String?; var plugBusy = false; var progress = ""; var managing = false; var convertSet: [Photo] = []; var exporting: ExportJob?; var showSettings = false; var choosing: [Photo]?; var current: Photo? {
     didSet { if current == nil, oldValue != nil { GPU.shared?.trim() } }
   }; var online = false; var pluginReady = false
   var engineMode: ConversionEngine = {
@@ -192,7 +192,7 @@ final class FilmLabSession {
     let session = FilmLabSession(photos: ready)
     filmLabSession = session
     plugBusy = true
-    progress = ready.count > 1 ? "Analyzing \(ready.count) negatives…" : "Analyzing negative…"
+    progress = ready.count > 1 ? "Reading \(ready.count) negatives…" : "Reading the negative…"
     Task { @MainActor in
       defer { plugBusy = false; progress = "" }
       for p in ready {
@@ -206,17 +206,48 @@ final class FilmLabSession {
             continue
           }
         }
-        updateFilmLab(p, recipe: recipe)
+        // an edit made before Film Lab 2 stays as it was until the user switches it
+        if p.filmLab == nil { p.filmLab = recipe } else { updateFilmLab(p, recipe: recipe) }
       }
+      await learnFilm(ready.filter { session.backups[$0.id]?.recipe == nil && $0.filmLab != nil })
       if current == nil || !ready.contains(current!) { current = active }
     }
   }
+  /// Film Lab 2: learn the film from these photos and their neighbours, and give each of these its print.
+  /// Sliders already set on a photo are kept.
+  @MainActor func learnFilm(_ l: [Photo]) async {
+    guard let session = filmLabSession, let roll = l.first?.roll else { return }
+    let all = roll.photos.filter { $0.eid != nil }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }, want = Set(l.map(\.id))
+    let at = all.indices.filter { want.contains(all[$0].id) }
+    guard let first = at.first, let last = at.last else { return }
+    // the film is learned from at least 40 photos in a row when there are that many
+    let spare = max(0, 40 - (last - first + 1)), lo = max(0, first - spare / 2), hi = min(all.count - 1, max(last, lo + 39)), use = Array(all[max(0, min(lo, hi - 39))...hi])
+    var scans: [(NFScan, Int32)] = [], from: [Photo] = []
+    for (k, p) in use.enumerated() {
+      guard filmLabSession === session, let id = p.eid else { return }
+      progress = "Learning the film, photo \(k + 1) of \(use.count)…"
+      do { scans.append(try await engine.scanFilm(id)); from.append(p) } catch { if want.contains(p.id) { say("\(p.name): \(error.localizedDescription)") } }
+    }
+    let input = scans, r = await Task.detached(priority: .userInitiated) { filmPrints(input) }.value
+    guard filmLabSession === session else { return }
+    for (p, fresh) in zip(from, r.prints) where want.contains(p.id) {
+      var q = fresh, recipe = p.filmLab ?? FilmLab.Recipe()
+      if let old = recipe.print.flatMap(FilmPrint.init(text:)) { q.copyLook(from: old) }
+      q.bw = recipe.filmType == .bw
+      recipe.print = q.text
+      updateFilmLab(p, recipe: recipe)
+    }
+  }
+  /// the user tapped something that should be grey
+  func pickGrey(_ p: Photo, _ x: Double, _ y: Double) { guard let id = p.eid, var recipe = p.filmLab, var q = recipe.print.flatMap(FilmPrint.init(text:)) else { return }
+    Task { @MainActor in do { q.grey(at: try await engine.filmColour(id, x, y)); recipe.print = q.text; updateFilmLab(p, recipe: recipe); UIImpactFeedbackGenerator(style: .medium).impactOccurred() } catch { say(error.localizedDescription) } } }
   func updateFilmLab(_ p: Photo, recipe: FilmLab.Recipe) {
     p.filmLab = recipe
     let dev = FilmLab.developSettings(for: recipe)
     guard !dev.keys.isEmpty else { return }
     var merged = p.s
     merged.merge(dev)
+    if let q = recipe.print.flatMap(FilmPrint.init(text:)) { q.write(to: &merged) } else if merged[FilmPrint.key] != nil { merged[FilmPrint.key] = "" }
     p.s = merged
     p.done = Model.converted(flat(merged["ToneCurvePV2012Red"] ?? .null))
     redraw(p)
@@ -228,6 +259,7 @@ final class FilmLabSession {
     do {
       recipe.analysis = try await engine.analyzeNegative(id, borderBuffer: recipe.borderBuffer)
       updateFilmLab(p, recipe: recipe)
+      if recipe.print != nil { plugBusy = true; defer { plugBusy = false; progress = "" }; await learnFilm([p]) }
     } catch {
       say(error.localizedDescription)
     }
@@ -325,7 +357,7 @@ final class FilmLabSession {
   func rename(_ r: Roll, _ n: String) { let t = n.trimmingCharacters(in: .whitespacesAndNewlines); if !t.isEmpty { r.name = String(t.prefix(60)); r.nameUpdatedAt = max(r.nameUpdatedAt + 1, Int64(Date().timeIntervalSince1970 * 1000)); r.updatedAt = max(r.updatedAt, r.nameUpdatedAt); writeLocalMetadata(r); pushRollToServer(r) } }
   func delete(_ r: Roll) { pauseDownloads(r); r.gone = true; if path.contains(.roll(r)) { path = [] }; if current?.roll == r { current = nil }; for p in r.photos { if let i = p.eid { engine.remove(i); byID[i] = nil }; GPU.shared?.drop(p.id) }; rolls.removeAll { $0 == r }; for d in ["s/\(r.id).json", "raw/\(r.id)", "c/\(r.id)", "out/\(r.id)", "p/\(r.id).json", "p/\(r.id)-v2.json"] { try? FileManager.default.removeItem(atPath: Model.dir("d/" + d)) } }
   /// takes a photo off this device
-  func discard(_ p: Photo) { let r = p.roll; if current == p { let k = r.photos.firstIndex(of: p) ?? 0, l = r.photos.count > 1 ? r.photos[k + 1 < r.photos.count ? k + 1 : k - 1] : nil; current = l; if l == nil, path.last == .editor(r) { path.removeLast() } }; if let i = p.eid { engine.remove(i); byID[i] = nil }; changed.remove(p); r.photos.removeAll { $0 == p }; GPU.shared?.drop(p.id); try? FileManager.default.removeItem(atPath: p.src.file); for e in ["json", "s", "t", "jpg"] { try? FileManager.default.removeItem(atPath: p.src.cache + "." + e) } }
+  func discard(_ p: Photo) { let r = p.roll; if current == p { let k = r.photos.firstIndex(of: p) ?? 0, l = r.photos.count > 1 ? r.photos[k + 1 < r.photos.count ? k + 1 : k - 1] : nil; current = l; if l == nil, path.last == .editor(r) { path.removeLast() } }; if let i = p.eid { engine.remove(i); byID[i] = nil }; changed.remove(p); r.photos.removeAll { $0 == p }; GPU.shared?.drop(p.id); try? FileManager.default.removeItem(atPath: p.src.file); for e in ["json", "s", "t", "jpg", "film1"] { try? FileManager.default.removeItem(atPath: p.src.cache + "." + e) } }
   func remove(_ p: Photo) { let r = p.roll; if r.photos.count <= 1, r.ghosts.isEmpty { return deleteEverywhere(r) }; discard(p); r.removed[p.name] = max(Model.stamp, (r.saved[p.name]?.updatedAt ?? 0) + 1); r.saved[p.name] = nil; r.updatedAt = Model.stamp; tally(r); writeLocalMetadata(r); pushRollToServer(r) }
   // MARK: what the engine says
   func say(_ t: String) { toast = t; toastTask?.cancel(); toastTask = Task { @MainActor in try? await Task.sleep(nanoseconds: UInt64(2.5e9 + Double(t.count) * 4e7)); if !Task.isCancelled { toast = nil } } }

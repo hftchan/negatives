@@ -152,4 +152,68 @@ class EngineParityTest {
         assertTrue(xmp.contains("crs:Tint=\"-13\""))
         assertTrue(xmp.contains("<crs:ToneCurvePV2012Red>"))
     }
+
+    private val sharedPrint = "1 0.412346 0.31 0.123457 0.0101452 1.18022 -0.0239215 0.0185394 0.888608 -0.00496018 -0.0312 1.234e-05 4 1 0 -0.5 0.765432 0.95 0.12 -0.3 0.25 0 0.2 -0.1 0.5 0 0.05 0.1 -0.2 0.3 0"
+
+    /** native/test/Audit.swift holds the same text: an edit made on an iPhone must read the same here, and the other way round. */
+    @Test
+    fun filmLab2EditIsTheSameTextOnEveryDevice() {
+        fun arr(vararg x: Double) = JSONArray().apply { x.forEach { put(it) } }
+        val s = JSONObject()
+            .put("ToneCurvePV2012", arr(0.0, 0.0, 255.0, 255.0))
+            .put("ToneCurvePV2012Red", arr(0.0, 255.0, 12.3, 250.1, 255.0, 0.4))
+            .put("ToneCurvePV2012Green", arr(0.0, 254.9, 255.0, 0.0))
+            .put("ToneCurvePV2012Blue", arr(0.0, 255.0, 128.0, 100.2, 255.0, 0.0))
+            .put(FilmPrint.KEY, "269793 $sharedPrint")
+        val p = FilmPrint.of(JSONObject(s.toString()))
+        assertNotNull(p)
+        assertEquals(sharedPrint, p!!.text)
+        assertEquals("Kodak film", p.film)
+        assertEquals(FilmPrint.Look.KODAK, p.look)
+        s.remove(FilmPrint.KEY)
+        p.write(s)
+        assertEquals("269793 $sharedPrint", s.getString(FilmPrint.KEY))
+        // another edit of the curves wins over the film print; "" switches it off; Lightroom never sees it
+        assertFalse(buildXmp(s, null).contains(FilmPrint.KEY))
+        assertNull(FilmPrint.of(JSONObject(s.toString()).put("ToneCurvePV2012Red", arr(0.0, 255.0, 255.0, 0.0))))
+        assertNull(FilmPrint.of(JSONObject(s.toString()).put(FilmPrint.KEY, "")))
+        assertNull(FilmPrint.parse("1 2 3"))
+    }
+
+    @Test
+    fun filmLab2SlidersCopyAndReset() {
+        val mine = FilmPrint.parse(sharedPrint)!!
+        val other = mine.with(FilmPrint.Look.FUJI).with(FilmPrint.Slider.SKIES, 0.4).with(FilmPrint.Slider.EXPOSURE, 1.0)
+        val recipe = FilmLab.Recipe(analysis = syntheticAnalysis(), print = mine.text)
+        val copied = FilmPrint.parse(recipe.withLookFrom(FilmLab.Recipe(print = other.text)).print)!!
+        assertEquals(FilmPrint.Look.FUJI, copied.look)
+        assertEquals(0.4, copied[FilmPrint.Slider.SKIES], 1e-9)
+        assertEquals(mine.value(1), copied.value(1), 1e-9)
+        assertEquals(mine.value(16), copied.value(16), 1e-9)
+        assertEquals(0.5, other.reset()[FilmPrint.Slider.LIGHT], 0.0)
+        assertEquals(0.0, other.reset()[FilmPrint.Slider.SKIES], 0.0)
+        assertEquals(mine.text, FilmLab.Recipe.fromJson(JSONObject(recipe.toJson().toString()))!!.print)
+        assertNull(FilmLab.Recipe.fromJson(FilmLab.Recipe().toJson())!!.print)
+        for ((x, t) in listOf(0.0 to "0", 1.0 to "1", -0.5 to "-0.5", 1e-5 to "1e-05", 123456.7 to "123457", 1234567.0 to "1.23457e+06", 9.9999996 to "10")) assertEquals(t, FilmPrint.number(x))
+    }
+
+    @Test
+    fun tapsLandOnTheRightSpotOfThePhoto() {
+        fun req(rot: Int, l: Float = 0f, t: Float = 0f, r: Float = 1f, b: Float = 1f, zoom: Float = 1f) = local.lrhost.negatives.gpu.DevelopRenderer.DrawRequest(
+            photoId = "x", plan = null, cropLeft = l, cropTop = t, cropRight = r, cropBottom = b, rot = rot, framing = Framing(), aspect = 1.5, zoom = zoom)
+        fun at(q: local.lrhost.negatives.gpu.DevelopRenderer.DrawRequest, x: Float, y: Float) = local.lrhost.negatives.gpu.DevelopRenderer.photoPoint(q, 3000, 2000, 1000, 2000, x, y)
+        // a 3:2 photo on a tall screen is 1000 x 667 in the middle: above it is nothing
+        assertNull(at(req(0), 500f, 100f))
+        val c = at(req(0), 500f, 1000f)!!
+        assertEquals(0.5, c.first, 1e-3); assertEquals(0.5, c.second, 1e-3)
+        val corner = at(req(0), 1f, 668f)!!
+        assertEquals(0.0, corner.first, 0.01); assertEquals(0.0, corner.second, 0.01)
+        // turned a quarter: 1000 x 1500, the top left of the screen is the bottom left of the photo
+        val turned = at(req(1), 5f, 255f)!!
+        assertEquals(0.0, turned.first, 0.01); assertEquals(1.0, turned.second, 0.01)
+        // cropped to the right half
+        assertEquals(0.75, at(req(0, l = 0.5f), 500f, 1000f)!!.first, 1e-3)
+        // zoomed in twice: the left edge shows a quarter in
+        assertEquals(0.25, at(req(0, zoom = 2f), 0.5f, 1000f)!!.first, 0.01)
+    }
 }

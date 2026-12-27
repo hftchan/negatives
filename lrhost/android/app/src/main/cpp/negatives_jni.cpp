@@ -934,4 +934,81 @@ JNIEXPORT void JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeGlU
     glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_R, GL_CLAMP_TO_EDGE);
 }
 
+// ---- Film Lab 2 (film.c) ----
+JNIEXPORT jint JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeFilmScanSize(JNIEnv *, jclass) { return sizeof(NFScan); }
+
+JNIEXPORT jbyteArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeFilmScan(JNIEnv *env, jclass, jlong ptr, jint w, jint h, jfloatArray jCrop) {
+    if (!ptr || w <= 0 || h <= 0) return nullptr;
+    float crop[4];
+    if (jCrop) env->GetFloatArrayRegion(jCrop, 0, 4, crop);
+    auto s = std::make_unique<NFScan>();
+    std::memset(s.get(), 0, sizeof(NFScan));
+    nf_scan(reinterpret_cast<const uint16_t *>(ptr), w, h, jCrop ? crop : nullptr, s.get());
+    jbyteArray out = env->NewByteArray(sizeof(NFScan));
+    if (out) env->SetByteArrayRegion(out, 0, sizeof(NFScan), reinterpret_cast<const jbyte *>(s.get()));
+    return out;
+}
+
+/* one row of NF_VALUES numbers per scan; null when a scan is not one of ours */
+JNIEXPORT jdoubleArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeFilmLearn(JNIEnv *env, jclass, jobjectArray jScans, jintArray jCameras) {
+    const jsize n = env->GetArrayLength(jScans);
+    if (n <= 0 || env->GetArrayLength(jCameras) != n) return nullptr;
+    std::vector<NFScan> scans(n);
+    std::vector<int> cameras(n);
+    for (jsize i = 0; i < n; i++) {
+        auto b = static_cast<jbyteArray>(env->GetObjectArrayElement(jScans, i));
+        if (!b || env->GetArrayLength(b) != static_cast<jsize>(sizeof(NFScan))) return nullptr;
+        env->GetByteArrayRegion(b, 0, sizeof(NFScan), reinterpret_cast<jbyte *>(&scans[i]));
+        env->DeleteLocalRef(b);
+    }
+    env->GetIntArrayRegion(jCameras, 0, n, cameras.data());
+    std::vector<NFPhoto> photos(n);
+    nf_film(scans.data(), cameras.data(), n, photos.data(), nullptr);
+    std::vector<double> v(static_cast<size_t>(n) * NF_VALUES);
+    for (jsize i = 0; i < n; i++) nf_save(&photos[i], v.data() + static_cast<size_t>(i) * NF_VALUES);
+    jdoubleArray out = env->NewDoubleArray(n * NF_VALUES);
+    if (out) env->SetDoubleArrayRegion(out, 0, n * NF_VALUES, v.data());
+    return out;
+}
+
+static bool loadFilm(JNIEnv *env, jdoubleArray jValues, NFPhoto &p) {
+    double v[NF_VALUES];
+    if (!jValues || env->GetArrayLength(jValues) != NF_VALUES) return false;
+    env->GetDoubleArrayRegion(jValues, 0, NF_VALUES, v);
+    return nf_load(v, NF_VALUES, &p) != 0;
+}
+
+JNIEXPORT jfloatArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeFilmBake(JNIEnv *env, jclass, jdoubleArray jValues, jint n, jfloatArray jGain) {
+    NFPhoto p;
+    if (n < 2 || n > 64 || !loadFilm(env, jValues, p)) return nullptr;
+    float gain[3];
+    std::vector<float> lut(3 * static_cast<size_t>(n) * n * n);
+    nf_bake(&p, n, gain, nullptr, lut.data());
+    env->SetFloatArrayRegion(jGain, 0, 3, gain);
+    jfloatArray out = env->NewFloatArray(static_cast<jsize>(lut.size()));
+    if (out) env->SetFloatArrayRegion(out, 0, static_cast<jsize>(lut.size()), lut.data());
+    return out;
+}
+
+JNIEXPORT jfloatArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeFilmCurve(JNIEnv *env, jclass) {
+    std::vector<float> c(NR_T);
+    nf_bake(nullptr, 0, nullptr, c.data(), nullptr);
+    jfloatArray out = env->NewFloatArray(NR_T);
+    if (out) env->SetFloatArrayRegion(out, 0, NR_T, c.data());
+    return out;
+}
+
+JNIEXPORT jdoubleArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeFilmGrey(JNIEnv *env, jclass, jdoubleArray jValues, jfloatArray jDensity) {
+    NFPhoto p;
+    float d[3];
+    if (!loadFilm(env, jValues, p)) return nullptr;
+    env->GetFloatArrayRegion(jDensity, 0, 3, d);
+    nf_grey(&p, d);
+    double v[NF_VALUES];
+    nf_save(&p, v);
+    jdoubleArray out = env->NewDoubleArray(NF_VALUES);
+    if (out) env->SetDoubleArrayRegion(out, 0, NF_VALUES, v);
+    return out;
+}
+
 } // extern "C"

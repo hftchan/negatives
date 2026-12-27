@@ -271,6 +271,7 @@ private fun xmpDesc(o: JSONObject): String {
 fun buildXmp(settings: JSONObject, look: FilmLook?): String {
     val t = JSONObject(settings.toString())
     t.remove("orientation")
+    t.remove(FilmPrint.KEY)
     val lookObj = t.optJSONObject("Look")
     if (lookObj == null || lookObj.optString("Name", "").isEmpty()) {
         t.remove("Look")

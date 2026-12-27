@@ -35,7 +35,11 @@ private fun unescapeXml(s: String): String {
     return out.toString()
 }
 
-class FilmLook(rawBytes: ByteArray) {
+class FilmLook private constructor(rawBytes: ByteArray?, table: FloatArray?, steps: Int) {
+    constructor(rawBytes: ByteArray) : this(rawBytes, null, 0)
+    /** A table made here (Film.kt): encoded in, encoded ProPhoto out. */
+    constructor(table: FloatArray, steps: Int) : this(null, table, steps)
+
     val name: String
     val uuid: String?
     val key: String
@@ -50,7 +54,11 @@ class FilmLook(rawBytes: ByteArray) {
     val group: String
 
     init {
-        val x = String(rawBytes, Charsets.UTF_8)
+      if (table != null) {
+        name = ""; uuid = null; key = ""; text = ""; n = steps; lut = table
+        prim = 2; gamma = 1; gamut = 0; params = JSONObject(); supports = JSONObject(); group = ""
+      } else {
+        val x = String(rawBytes!!, Charsets.UTF_8)
         val a = HashMap<String, String>()
         val re = Regex("""crs:([A-Za-z0-9_]+)="([^"]*)"""")
         for (m in re.findAll(x)) {
@@ -116,5 +124,6 @@ class FilmLook(rawBytes: ByteArray) {
                 a[k]?.let { put(k, it.lowercase()) }
             }
         }
+      }
     }
 }

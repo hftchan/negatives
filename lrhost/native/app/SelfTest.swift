@@ -515,6 +515,16 @@ import SwiftUI
       let flDelta = diff(gPix, [UInt8](cPix.a))
       let flOK = p.done && analysis.densitySpan > 0.1 && !gPix.isEmpty && flDelta.0 < 1.0
 
+      // 1b. Film Lab 2: learn the film, the same colours from the graphics chip and the processor, and back to Classic
+      let tF = ms(), (scan, cam) = try await m.engine.scanFilm(id); var print2 = filmPrints([(scan, cam)]).prints[0]; print2.look = .kodak; print2[.warmth] = 0.2
+      let learnMs = ms() - tF
+      var recipe2 = recipe; recipe2.print = print2.text; m.updateFilmLab(p, recipe: recipe2)
+      guard let q2 = m.plan(p) else { throw Fail("no Film Lab 2 plan") }
+      let film2 = diff(gpu.read(pic, q2, pic.w, pic.h), [UInt8](render(pic, q2, [0, 0, 1, 1], size: nil, space: .sRGB, stride: 4).a))
+      recipe2.print = nil; m.updateFilmLab(p, recipe: recipe2); let classicOK = m.plan(p)?.plain == false
+      recipe.print = print2.text; m.updateFilmLab(p, recipe: recipe)
+      let film2OK = q2.plain && film2.0 < 1.0 && classicOK && m.plan(p)?.plain == true
+
       // 2. Pro Framing (straighten + stretch) through BOTH CoreImage JPEG and 16-bit TIFF Bitmap paths
       p.framing = Framing(angle: 7.5, stretch: 12)
       m.engine.prepare([id], p.s)
@@ -534,15 +544,17 @@ import SwiftUI
       p.framing = Framing()
       let bwWas = p.s["ConvertToGrayscale"]?.bool == true
       try await m.restoreVersion(savedVer, to: p)
-      let restoredOK = bwWas && p.framing == Framing(angle: 7.5, stretch: 12) && p.filmLab?.filmType == .color
+      let restoredOK = bwWas && p.framing == Framing(angle: 7.5, stretch: 12) && p.filmLab?.filmType == .color && p.filmLab?.print == print2.text
       NotificationCenter.default.post(name: .tool, object: "compare")
       await pause(0.25)
       NotificationCenter.default.post(name: .tool, object: "single")
       await pause(0.15)
-      return (flOK && frameOK && restoredOK, [
+      return (flOK && film2OK && frameOK && restoredOK, [
         "analyzeMs": round1(analyzeMs),
         "stops": round1(analysis.estimatedStops),
         "filmLabMean": round2(flDelta.0),
+        "filmLab2Mean": round2(film2.0),
+        "filmLab2LearnMs": round1(learnMs),
         "frameJPEG": .str(jImg.map { "\($0.width)x\($0.height)" } ?? "fail"),
         "frameTIFF16": .str(tImg.map { "\($0.width)x\($0.height)" } ?? "fail"),
         "versionRestore": .bool(restoredOK)

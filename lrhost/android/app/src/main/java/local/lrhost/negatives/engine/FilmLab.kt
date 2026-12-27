@@ -106,9 +106,16 @@ object FilmLab {
         val highWarmth: Double = 0.0,
         val highTint: Double = 0.0,
         val saturation: Double = 8.0,
-        val analysis: Analysis? = null
+        val analysis: Analysis? = null,
+        /** Film Lab 2 (Film.kt). null: this photo uses the older conversion above. */
+        val print: String? = null
     ) {
-        fun withLookFrom(other: Recipe): Recipe = other.copy(analysis = this.analysis)
+        /** Another photo's look on this photo's own measurements. */
+        fun withLookFrom(other: Recipe): Recipe {
+            val mine = FilmPrint.parse(print)
+            val theirs = FilmPrint.parse(other.print)
+            return other.copy(analysis = this.analysis, print = if (theirs == null) null else mine?.withLookOf(theirs)?.text)
+        }
 
         fun toJson(): JSONObject = JSONObject().apply {
             put("filmType", filmType.label)
@@ -133,6 +140,7 @@ object FilmLab {
             put("highTint", highTint)
             put("saturation", saturation)
             if (analysis != null) put("analysis", analysis.toJson())
+            if (print != null) put("print", print)
         }
 
         companion object {
@@ -160,7 +168,8 @@ object FilmLab {
                     highWarmth = j.optDouble("highWarmth", 0.0),
                     highTint = j.optDouble("highTint", 0.0),
                     saturation = j.optDouble("saturation", 8.0),
-                    analysis = Analysis.fromJson(j.optJSONObject("analysis"))
+                    analysis = Analysis.fromJson(j.optJSONObject("analysis")),
+                    print = (j.opt("print") as? String)?.takeIf { it.isNotEmpty() }
                 )
             }
         }
@@ -204,9 +213,9 @@ object FilmLab {
         val flat = NativeBridge.nativeAnalyzeFilmLab(
             pic.ptr, pic.w, pic.h, x0, y0, cw, ch, outW, outH,
             basePlan.jniScalars, basePlan.jniInts,
-            basePlan.prof.curve?.data, basePlan.main?.data,
+            basePlan.curve?.data, basePlan.main?.data,
             basePlan.rgb[0].data, basePlan.rgb[1].data, basePlan.rgb[2].data,
-            basePlan.prof.hsv, null, Analysis.QUANTILES
+            basePlan.hsv, null, Analysis.QUANTILES
         ) ?: error("Negative density analysis failed")
 
         val qn = Analysis.QUANTILES.size
