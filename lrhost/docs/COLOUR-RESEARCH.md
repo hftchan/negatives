@@ -1,15 +1,17 @@
 # Film Lab colour research
 
-Status: 28 December 2026. Prototype finished; not in the apps yet.
+Status: 28 December 2026. Built into the iPhone, iPad and Android apps as "Film Lab 2" (version 3.3). The older conversion stays available as "Classic".
 Everything below was measured unless it is marked **opinion** or **open**.
 
 ## Short version
 
 - The old Film Lab (v1) and the first v2 attempt both looked wrong for the same reason: they bent three separate colour curves, one photo at a time.
-- The new method measures the clear film edge, un-mixes the dyes, and learns one colour line from the whole roll. On simulated rolls with known colours the error falls from about 15 to 6.5 (ΔE2000, lower is better).
+- Film Lab 2 measures the clear film edge, learns the film from the whole roll, and turns film density into colour with one formula fitted to real film, paper and camera measurements.
+- On simulated rolls of films and cameras it had never seen, the average colour error is 5.1 to 5.5 (ΔE2000, lower is better). The first prototype scored 7.1 to 7.6 on the same tests. On deliberately difficult rolls it went from about 10.4 to 6.2–6.7.
+- The older app and Gemini's looks scored 13 to 15 in an earlier, similar test.
 - On 25 real frames, the colour of the same spot moves by 0.8 when the photo is cropped differently. It moved by 5.2 in v1.
-- The Kodak and Fuji looks are now simulated prints on real paper, not invented numbers.
-- Against Negative Lab Pro at its default settings on simulated film: error 8.6 for the plug-in, 6.7 for ours. See the caveats below before quoting it.
+- An earlier prototype beat Negative Lab Pro at its default settings on simulated film: 6.7 against 8.6. Read the caveats before quoting it. The final version was not run against the plug-in again.
+- Not solved: real skies are still slightly cyan, and stone in evening sun slightly peach.
 
 ## Why the old versions looked wrong
 
@@ -22,23 +24,26 @@ Everything below was measured unless it is marked **opinion** or **open**.
 | v2 "calibrated" dye matrix | Hand-written, and 2 to 5 times too weak. |
 | v2 Frontier, Noritsu and Kodak looks | The same picture with three small constants changed. |
 
-## The new method
+## The method in the app
 
-1. **Density from the real film edge.** `D = -log10(raw / clear edge)`, per channel, on linear sensor values. No white balance or camera matrix first.
-2. **Dye un-mixing.** `V = U · D`, with a 3×3 matrix whose rows add to 1.
-3. **Roll grey line.** Red and blue are bent onto green: `X = a·(1 - exp(-V/0.12)) + b·V + c·V²`. The three numbers per channel are learned from every frame of the roll together, with a robust fit that ignores strong colours. Each frame may also have its own light colour, applied at 50 %.
-4. **Sky guard.** Pixels bluer than the roll's normal count less in the fit. Without it, a sunny roll teaches the fit that sky is grey.
-5. **Density to light** through an average published C-41 curve.
-6. **Exposure and dodge/burn.** One brightness shift, plus local compression when a negative holds more range than paper can show.
-7. **Look.** "Accurate" uses a gentle tone curve. "Kodak" and "Fuji" convert to paper exposure, then paper curves, then paper dyes, then sRGB. Greys are kept neutral, as a calibrated minilab does.
+One C file does the colour on every device: `native/c/film.c`. Its constants are in `film_data.h`, which is not public (see the last section).
 
-Winning settings:
+1. **Film edge.** The clear edge of the film is found on each scan, skipping the black holder. A photo without a visible edge gets the roll's.
+2. **Which film.** A folder is split where the colour of the film edge changes for good. Short runs under 12 photos join their neighbours. On the 336 test scans this found three films.
+3. **Density.** `D = -log10(raw / clear edge)`, per channel, on linear sensor values. No white balance or camera profile first.
+4. **Roll grey line.** Red and blue are bent onto green, `X = a·(1 - exp(-D/0.12)) + b·D + c·D²`. The line and each photo's own light colour are fitted together, ignoring strong colours. Every photo has the same total weight. Light is allowed to vary more along the daylight-to-lamp direction than across it.
+5. **Light.** Half of each photo's own light colour is taken out. The user can change that from 0 to 100 %.
+6. **Density to colour.** A formula with 16 terms (squares, cubes and products of the three densities), fitted on natural colours: sky, leaves, skin, stone, brick and general surfaces, in three kinds of light. There are separate versions for Kodak-type film, Japanese Fujifilm and unknown film. The app picks one from the shape of the grey line.
+7. **Look.** "Accurate" uses a gentle tone curve. "Kodak paper" and "Fuji paper" use published curves and dyes of Portra Endura and Crystal Archive. Each paper layer is calibrated so greys stay neutral, as a minilab does, while colours go through the paper's real curves.
+8. **One table.** All of it becomes one gain, one curve and one colour table (33 steps on screen, 49 in files), so the existing renderers needed no new shader code.
 
-```
-U  = [ 1.58296 -0.67100  0.08804 ]   grey line start, red  = [0.08316 1.33959 -0.05832]
-     [-0.14158  1.19724 -0.05566 ]                    blue = [0.02944 0.84102 -0.01715]
-     [ 0.02693 -0.47450  1.44756 ]   learning strengths    = (0.01, 0.1, 0.5), sky guard 1.0
-```
+**Controls:** exposure, contrast, highlights, shadows, blacks; warmth, tint, light correction; warmth in shadows and in highlights; saturation, skies, stone and skin, greens; three looks; Set Grey.
+
+**Storage:** the edit is one line of 31 numbers, the same on every device, with a check number over the ordinary tone curves. If another tool changes those curves, the film print steps aside. The older conversion stays underneath, so older app versions and Lightroom still show a picture.
+
+### First prototype, for the record
+
+It used a 3×3 dye un-mix instead of the 16-term formula, a grey line without the joint light fit, and a "sky guard" that gave blue pixels less weight. The rounds below were run with it.
 
 ## How it was tested
 
@@ -48,7 +53,7 @@ U  = [ 1.58296 -0.67100  0.08804 ]   grey line start, red  = [0.08316 1.33959 -0
 
 An early simulator bug (greys were not grey) made the first two rounds invalid. It was fixed and they were rerun; only rerun numbers appear here.
 
-## Results
+## Results of the first prototype
 
 Error is average ΔE2000. "Straight out" is with no user correction.
 
@@ -66,6 +71,36 @@ Error is average ΔE2000. "Straight out" is with no user correction.
 
 **Film fingerprint.** The test roll is 3 to 4 times closer to Kodak Gold 200 and UltraMax 400 than to Japanese Fujifilm C200 and X-TRA 400. That fits the common belief that US-made Fujifilm 200 and 400 are rebranded Kodak. It cannot separate Gold from Portra.
 
+## Second opinions: what Astra and Neon changed
+
+Two other models (called Astra and Neon here) were asked to break the prototype, propose their own method and then attack each other's. Both wrote their own tests. Films and cameras being tested were hidden from training.
+
+| Question | Outcome |
+|---|---|
+| Un-mix matrix or 16-term formula? | Formula. Neon had proposed two matrices and gave way: the formula was 1.0 to 1.4 better on rolls. |
+| Train on smooth random colours or natural ones? | Natural. Error on natural colours 3.9 → 2.9. Smooth training is slightly better on a colour chart (by 0.3). |
+| Light per photo? | Neon's joint fit. On difficult rolls 9.8 → 6.2. Astra gave way. |
+| Paper greys? | Calibrated. Neon's raw paper left greys tinted by up to 6.9 and gave way. Neon's final version is also closer to its paper reference (3.8 against 4.6 for my earlier paper model). |
+| Reduce colour noise in shadows? | No agreement. Neon measured 22–39 % less. Astra measured softened colour edges and says leave it off. **Not in the app.** |
+| Match the X-T4 sensor? | Yes, with stand-ins computed from other cameras. No measured X-T4 data was found. |
+
+Final numbers, on films and cameras hidden from training:
+
+| Method | Astra: normal / difficult | Neon: normal / difficult |
+|---|---|---|
+| First prototype | 7.59 / 10.55 | 7.10 / 10.32 |
+| **Film Lab 2** | **5.47 / 6.17** | **5.11 / 6.71** |
+
+Mistakes that were found in earlier claims: some "hidden" cameras had also been used in training, test colours leaked into one fit, and only one camera data set had been marked non-commercial when all of them are. The numbers above are from the corrected tests. Both sides still use the same kind of simulator, so neither proves how a real roll behaves.
+
+**Tried and rejected:** projecting light onto the daylight line only; rejecting one-colour photos (it caught none of the realistic ones); fixed film presets; a separate camera matrix afterwards.
+
+## Checks on the app's own code
+
+- C against the Python reference: grey line within 0.003, light fit within 0.001. The film edge was found on 76 of 77 frames of the chosen roll, and the one without a visible edge now converts properly too.
+- Colour table against the full formula: average difference 0.0014 of full scale in files, 0.0024 on screen. The worst case is 0.07 to 0.08, in very bright saturated colours that are about to clip.
+- Speed on the mini PC: 336 photos learned in 0.7 s, one slider step about 4 ms. Phone times come from the self-test.
+
 ## Against Negative Lab Pro
 
 48 raw files of known colours were made with the simulator: Gold 200, UltraMax 400 and Portra 400, two simulated X-T4 sensors, one LED backlight, a real film edge. The unmodified plug-in converted each one at its default settings, with white balance taken from the film edge. Nothing was applied, so no trial conversion was used.
@@ -75,9 +110,9 @@ Error is average ΔE2000. "Straight out" is with no user correction.
 | App v1 | 14.1 | 12.8 | 15.8 | 12.9 |
 | Gemini Noritsu | 13.4 | 12.3 | 14.7 | 12.6 |
 | Negative Lab Pro | 8.6 | 9.9 | 10.5 | 7.7 |
-| New | **6.7** | **5.9** | **8.7** | **6.6** |
+| First prototype of Film Lab 2 | **6.7** | **5.9** | **8.7** | **6.6** |
 
-The new method had the lower error on 83 % of the frames.
+The prototype had the lower error on 83 % of the frames.
 
 Caveats:
 - The film edge matters a lot. A first run without that white balance gave the plug-in 11.1, which was our mistake and is not a fair number.
@@ -88,18 +123,20 @@ Caveats:
 
 ## Still wrong
 
-1. Stone in low evening sun is too pink.
-2. The paper looks turn blue sky teal and dull the greens. **Open:** real paper behaviour, or an error in the model?
-3. The Kodak and Fuji papers come out nearly identical.
-4. Saturated reds and cyans are the worst chart colours (ΔE 10–14).
-5. The un-mix is badly pinned down for blue. Two very different matrices score almost the same.
-6. Frames with one dominant colour still confuse the per-frame light estimate.
-7. Noise: strong un-mixing makes grain in thin negatives stronger. Not measured yet.
-8. Fogged, expired or cross-processed film is untested. Black and white needs its own simple path.
+1. **Skies are slightly cyan** on real scans. Hue about 249° in general and 255° with the Kodak version, against an assumed 270–278° for clear daylight. That target is itself a guess, because the real sky was not measured.
+2. **Stone in low evening sun is slightly peach.**
+3. No shadow colour-noise reduction yet.
+4. The two paper looks differ less than people may expect. Much of the difference in raw paper is a grey tint, which a calibrated lab removes.
+5. A photo filled with one colour can still mislead the light estimate. Correct Light and Set Grey are there for that.
+6. Film family detection separates Kodak consumer film from Japanese Fujifilm. It also calls Ektar and most Pro 400H "Kodak".
+7. Fogged, expired and cross-processed film is untested. Black and white is a manual switch.
+8. No real colour chart on film was ever tested. One photo of a chart on the same film, light and camera would settle more than any further simulation.
 
 ## Limits on what we may claim or ship
 
 - Frontier and Noritsu processing is not public. A look may be "inspired by" them, never "the same as".
-- Film and paper data: [spektrafilm](https://github.com/andreavolpato/spektrafilm) by A. Volpato. The code is GPLv3; do not copy it into the app. The profiles are CC BY-SA 4.0: numbers derived from them need credit, and derived tables must be shared under the same licence.
-- Camera data: camspec and ssf-data. The Nikon Z6 set is CC BY-NC-SA, so leave it out of anything shipped.
+- Film and paper data: [spektrafilm](https://github.com/andreavolpato/spektrafilm) by A. Volpato. The code is GPLv3 and is not used. The profiles are CC BY-SA 4.0.
+- Camera data: camspec and ssf-data. **All of these sets are CC BY-NC-SA 4.0**, not only the Nikon Z6 as an earlier version of this page said.
+- Those two licences cannot be combined in something handed to others, and one forbids commercial use. So the fitted constants stay out of the public repository and public downloads. Builds with them are for the owner's own devices. To publish or sell the app, the constants must be refitted from data with other terms, for example our own measurements.
+- Lightroom cannot show the new colours: a DNG carries only the older curves. Use JPEG, HEIC or TIFF for the exact result.
 - Negative Lab Pro is run unmodified. We may read its public documentation and compare results on our own scans. We do not decompile it, copy its code or fit our settings to its output.

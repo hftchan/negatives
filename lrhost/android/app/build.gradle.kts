@@ -13,8 +13,8 @@ val minipcAddress = providers.gradleProperty("NEGATIVES_MINIPC")
 
 val appVersionCode = providers.gradleProperty("NEGATIVES_VERSION_CODE")
     .orElse(providers.environmentVariable("NEGATIVES_VERSION_CODE"))
-    .map { it.toIntOrNull() ?: 3200 }
-    .orElse(3200)
+    .map { it.toIntOrNull() ?: 3300 }
+    .orElse(3300)
 
 android {
     namespace = "local.lrhost.negatives"
