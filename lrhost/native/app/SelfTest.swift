@@ -561,9 +561,10 @@ import SwiftUI
       ])
     }),
     ("Film Lab 2 from its button to Cancel", { [self] in
-      let p = try need(), before = p.s, recipe = p.filmLab, two = p.roll.photos.filter { $0.shot != nil }.prefix(2)
+      let p = try need(), recipe = p.filmLab, two = p.roll.photos.filter { $0.shot != nil }.prefix(2)
       p.filmLab = nil; defer { m.cancelFilmLab(); p.filmLab = recipe; m.path = [.roll(p.roll)] }
       m.path = [.roll(p.roll)]; await pause(0.8); m.edit(p); await until(20) { (GPU.shared?.size(p.id) ?? 0) > 0 }
+      await pause(1); let before = p.s /* the step before this one still had settings on their way */, wasDone = p.done
       let t = ms(); m.startFilmLab(Array(two), active: p); await until(60) { !m.plugBusy && p.filmLab?.print != nil }; let e = ms() - t
       guard let q = p.filmLab?.print.flatMap(FilmPrint.init(text:)) else { throw Fail("no film print; " + m.lastError) }
       await shot("11-film")
@@ -573,8 +574,9 @@ import SwiftUI
       m.pickGrey(p, 0.4, 0.2); await until(10) { p.filmLab?.print != q.text }
       let moved = p.filmLab?.print != q.text, used = m.plan(p)?.plain == true
       m.cancelFilmLab(); await pause(0.3)
-      let back = J.obj(p.s).text == J.obj(before).text && m.filmLabSession == nil
-      return (moved && used && back, ["ms": J(Int(e)), "grey": .bool(moved), "used": .bool(used), "cancelRestores": .bool(back), "film": .str(q.film)])
+      let now = p.s, changed = Set(now.keys + before.keys).filter { (now[$0] ?? .null).text != (before[$0] ?? .null).text }.sorted()
+      let back = changed.isEmpty && p.done == wasDone && p.filmLab == nil && m.filmLabSession == nil
+      return (moved && used && back, ["ms": J(Int(e)), "grey": .bool(moved), "used": .bool(used), "cancelRestores": .bool(back), "changed": .str(changed.joined(separator: " ")), "film": .str(q.film)])
     }),
     ("Settings and other screens", { [self] in m.showSettings = true; await shot("9-settings"); await pause(0.5); m.showSettings = false; await pause(0.8); return (true, [:]) }),
     ("Work goes on behind other apps", { [self] in m.say("Go to the Home Screen for half a minute, then come back"); Keeper.shared.work("test", true); defer { Keeper.shared.work("test", false) }; let box = Locked((last: ms(), gap: 0.0, stop: false)); Thread.detachNewThread { while true { let s = box.use { b -> Bool in let n = ms(); b.gap = max(b.gap, n - b.last); b.last = n; return b.stop }; if s { return }; usleep(200_000) } }; var left = 0.0, back = 0.0; let N = NotificationCenter.default, a = N.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { _ in left = ms() }, c = N.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: nil) { _ in back = ms() }; defer { N.removeObserver(a); N.removeObserver(c) }; state["wait"] = "background"; save(); defer { box.use { $0.stop = true }; state["wait"] = nil }; guard await until(75, { left > 0 }) else { return (nil, ["note": "the app was not left"]) }; await until(180) { back > left }; let away = (back - left) / 1000, gap = box.use { $0.gap } / 1000; return (gap >= 5 ? false : away > 15 ? true : nil, ["secondsAway": round1(away), "longestPause": round1(gap)]) }),
