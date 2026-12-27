@@ -51,6 +51,7 @@ struct FilmLabPanel: View {
       }
       .onChange(of: print != nil) { _, new in if new && tab == .split { tab = .color } }
       .onDisappear { m.greyPick = false }
+      .onReceive(NotificationCenter.default.publisher(for: .tool)) { if let t = ($0.object as? String).flatMap(Tab.init(rawValue:)) { tab = t } }
 
       Divider().opacity(0.5)
 

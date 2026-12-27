@@ -45,6 +45,7 @@ struct EditorView: View {
       case "border": port.reset(); tool = .border
       case "compare": pin(p)
       case "single": reference = nil
+      case "Film", "Tone", "Color": break
       default: leave()
       }
     }
