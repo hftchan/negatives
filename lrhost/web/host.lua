@@ -124,9 +124,11 @@ function H.event(id,what,v)
     shown[id]=nil end)
 end
 function H.close(r) if win then win.result=r end end
+-- a lens without contacts records no aperture. Lightroom then answers nil, never 0; Roll Analysis stops on a 0
+local function known(x) x=tonumber(x); return x and x>0 and x or nil end
 function H.add(t)
   local w,h=t.width,t.height
-  local p=H.addPhoto{raw={path='/raw/'..t.name,fileFormat='RAW',width=w,height=h,dimensions={width=w,height=h},croppedWidth=w,croppedHeight=h,croppedDimensions={width=w,height=h},isVirtualCopy=false,isVideo=false,uuid=js('uuid'),rating=0,aspectRatio=w/h,orientation='AB',editCount=0,isoSpeedRating=t.iso,aperture=t.aperture,shutterSpeed=t.shutter,focalLength=t.focal},
+  local p=H.addPhoto{raw={path='/raw/'..t.name,fileFormat='RAW',width=w,height=h,dimensions={width=w,height=h},croppedWidth=w,croppedHeight=h,croppedDimensions={width=w,height=h},isVirtualCopy=false,isVideo=false,uuid=js('uuid'),rating=0,aspectRatio=w/h,orientation='AB',editCount=0,isoSpeedRating=known(t.iso),aperture=known(t.aperture),shutterSpeed=known(t.shutter),focalLength=known(t.focal)},
     fmt={fileName=t.name,cameraMake=t.make,cameraModel=t.model,fileType='Raw',dimensions=w..' x '..h,croppedDimensions=w..' x '..h,folderName='iPhone',copyName='',lens=t.lens},
     settings={ProcessVersion='11.0',CameraProfile='Adobe Standard',WhiteBalance='As Shot',Temperature=t.temperature,Tint=t.tint,Exposure2012=0,Contrast2012=0,Highlights2012=0,Shadows2012=0,Whites2012=0,Blacks2012=0,Clarity2012=0,Vibrance=0,Saturation=0,ConvertToGrayscale=false,ToneCurvePV2012={0,0,255,255},ToneCurvePV2012Red={0,0,255,255},ToneCurvePV2012Green={0,0,255,255},ToneCurvePV2012Blue={0,0,255,255},CropLeft=0,CropRight=1,CropTop=0,CropBottom=1,CropAngle=0,orientation='AB',Sharpness=40,ColorNoiseReduction=25,LuminanceSmoothing=0}}
   return p.localIdentifier

@@ -45,17 +45,29 @@ export const lookSpace=l=>{const m=mul(PRIM[l.prim]||XYZ2PP,PP2XYZ);return{to:m,
 /** how develop settings name their film look: by id, by table fingerprint or by name */
 export const lookId=s=>s.Look?.UUID||s.Look?.Parameters?.RGBTable||s.Look?.Name||''
 export const outMatrix=p3=>mul(p3?P3:XYZ2.sRGB,PP2XYZ)
+// Camera Calibration, measured on Camera Raw 18.7 by the RAWmakase project (MIT, licenses/RAWmakase.txt).
+// Per slider (red hue, red saturation, green, blue) at -100, -50, 50, 100: what each output channel gains from red (a) and blue (b); green balances them, so grey stays grey.
+const CAL=[[.0257,-.1685,.2119,.0985,-.0398,-.2825,.004,-.0857,.1019,.0506,-.0145,-.1443,-.0446,.0866,-.1087,-.0354,.0326,.1309,-.0738,.1752,-.2156,-.0786,.0518,.2664],
+  [-.196,.2131,.2123,.0576,.0569,-.3492,-.1063,.1054,.1039,.0329,.0339,-.1763,.0643,-.1029,-.1085,-.0169,-.0148,.1614,.1455,-.206,-.2114,-.0375,-.0406,.3279],
+  [-.2924,.0345,-.0296,-.1393,.0177,.3133,-.155,.016,-.0179,-.0669,.015,.1557,.1194,-.0144,.0137,.081,.003,-.1671,.2611,-.0265,.0288,.1568,-.005,-.3291],
+  [-.3696,.0381,.0365,.0095,.0117,-.3949,-.192,.0186,.0163,.0087,.0112,-.1985,.1531,-.0175,-.0208,.0067,.0082,.1843,.3272,-.0335,-.0377,.0124,.0064,.3774],
+  [.3445,-.0652,.0068,-.6632,.3938,-.0512,.1616,-.0324,.0038,-.3225,.1996,-.0282,-.2003,.0306,-.0067,.3409,-.1808,.0048,-.3802,.0665,-.0078,.6706,-.3789,.0161],
+  [-.403,.0028,.0029,.3526,.3545,-.0531,-.2086,.0006,0,.1795,.1817,-.0305,.1706,.0007,-.0031,-.1633,-.1654,.0116,.3629,-.0002,-.0044,-.3399,-.3308,.0325]],CALKEYS=['RedHue','RedSaturation','GreenHue','GreenSaturation','BlueHue','BlueSaturation']
+/** the plug-in's colour models (Basic, Frontier, Noritsu) are made of these: a matrix for linear sRGB primaries, or null */
+export function calibration(s){const m=[1,0,0,0,1,0,0,0,1];let any=false;CALKEYS.forEach((k,i)=>{const v=Math.max(-1,Math.min(1,(+s[k]||0)/100));if(!v)return;any=true;const x=Math.abs(v)*2,far=v<0?0:3,near=v<0?1:2,A=q=>x<=1?CAL[i][6*near+q]*x:CAL[i][6*near+q]*(2-x)+CAL[i][6*far+q]*(x-1);for(let r=0;r<3;r++){const a=A(r),b=A(3+r);m[3*r]+=a;m[3*r+1]-=a+b;m[3*r+2]+=b}});return any?m:null}
 /** Everything the renderer needs for one photo's settings: numbers and 1D tables. */
-export function plan(p,neutral,s){const xy=whiteXY(p,neutral,s),C=cmAt(p,xy);let n=mv(C,xyz(xy));const mx=Math.max(...n);n=n.map(v=>v/mx);let M=mul(XYZ2PP,mul(adapt(xyz(xy)),inv3(C)));const w=mv(M,n);M=M.map((v,i)=>v/w[i/3|0])
-  const main=s.ToneCurvePV2012&&String(s.ToneCurvePV2012)!=='0,0,255,255'?curve(flat(s.ToneCurvePV2012)):null,ch=channels(s),rgb=ch.map(c=>table(x=>c.reduce((v,t)=>at(t,v),x)));return{n,M,e:2**(p.bl+(+s.Exposure2012||0)),main,rgb,sat:1+(+s.Saturation||0)/100,gray:!!s.ConvertToGrayscale}}
+export function plan(p,neutral,s){const xy=whiteXY(p,neutral,s),C=cmAt(p,xy);let n=mv(C,xyz(xy));const mx=Math.max(...n);n=n.map(v=>v/mx);let M=mul(XYZ2PP,mul(adapt(xyz(xy)),inv3(C)));const w=mv(M,n);M=M.map((v,i)=>v/w[i/3|0]);const cal=calibration(s);if(cal){const P=mul(XYZ2PP,inv3(XYZ2.sRGB));M=mul(mul(P,mul(cal,inv3(P))),M)}
+  const main=s.ToneCurvePV2012&&String(s.ToneCurvePV2012)!=='0,0,255,255'?curve(flat(s.ToneCurvePV2012)):null,ch=channels(s),rgb=ch.map(c=>table(x=>c.reduce((v,t)=>at(t,v),x)));return{n,M,e:2**(p.bl+(+s.Exposure2012||0)),main,rgb,sat:s.ConvertToGrayscale?-1:Math.max(0,Math.min(2,1+(+s.Saturation||0)/100))/* -1: black and white */}}
 /** camera RGB -> encoded ProPhoto-primaries image after white balance, exposure, profile and curves */
-export function render(im,p,neutral,s,look){const{n,M,e,main,rgb}=plan(p,neutral,s),a=new Float32Array(im.a.length),L=p.look,cl=x=>x<0?0:x>1?1:x,K=look&&lookFn(look,+(s.Look?.Amount??1))
+export function render(im,p,neutral,s,look){const{n,M,e,main,rgb,sat}=plan(p,neutral,s),a=new Float32Array(im.a.length),L=p.look,cl=x=>x<0?0:x>1?1:x,K=look&&lookFn(look,+(s.Look?.Amount??1))
   for(let o=0;o<a.length;o+=3){const R=Math.min(im.a[o],n[0]),G=Math.min(im.a[o+1],n[1]),B=Math.min(im.a[o+2],n[2]);let r=cl((M[0]*R+M[1]*G+M[2]*B)*e),g=cl((M[3]*R+M[4]*G+M[5]*B)*e),b=cl((M[6]*R+M[7]*G+M[8]*B)*e)
+    // Saturation belongs here, before any curve (measured by RAWmakase): on a negative it is part of the conversion
+    if(sat>=0&&sat!==1){const y=.28804*r+.711874*g+.000086*b,S=(v,l)=>Math.max(0,y+Math.max(l-1,Math.min(1-l,sat*(v-y))));r=S(r,.28804);g=S(g,.711874);b=S(b,.000086)}
     if(L){const X=Math.max(r,g,b),d=X-Math.min(r,g,b);let h=d>0?(X===r?(g-b)/d:X===g?2+(b-r)/d:4+(r-g)/d):0;if(h<0)h+=6;const sa=X>0?d/X:0,v=L.srgb?encf(X):X
       let hp=h*L.H/6,h0=hp|0;const hf=hp-h0;h0%=L.H;const h1=(h0+1)%L.H,sp=sa*(L.S-1),s0=Math.min(sp|0,L.S-2),sf=sp-s0,vp=v*(L.V-1),v0=Math.min(vp|0,L.V-2),vf=vp-v0;let dh=0,ds=0,dv=0
       for(let k=0;k<8;k++){const W=(k&1?vf:1-vf)*(k&2?hf:1-hf)*(k&4?sf:1-sf),q=3*(((v0+(k&1))*L.H+(k&2?h1:h0))*L.S+s0+(k>>2));dh+=W*L.t[q];ds+=W*L.t[q+1];dv+=W*L.t[q+2]}
       h=(h+dh/60)%6;if(h<0)h+=6;const S=cl(sa*ds);let V=cl(v*dv);if(L.srgb)V=dec(V);const i=h|0,f=h-i,P=V*(1-S),Q=V*(1-S*f),T=V*(1-S*(1-f));[r,g,b]=[[V,T,P],[Q,V,P],[P,V,T],[P,Q,V],[T,P,V],[V,P,Q]][i%6]}
-    a[o]=r;a[o+1]=g;a[o+2]=b;if(p.curve)tone3(o,x=>at(p.curve,x),a);for(let c=0;c<3;c++)a[o+c]=encf(a[o+c]);if(main)tone3(o,x=>at(main,x),a);for(let c=0;c<3;c++)a[o+c]=at(rgb[c],a[o+c]);
+    a[o]=r;a[o+1]=g;a[o+2]=b;if(p.curve)tone3(o,x=>at(p.curve,x),a);for(let c=0;c<3;c++)a[o+c]=encf(a[o+c]);if(main)tone3(o,x=>at(main,x),a);for(let c=0;c<3;c++)a[o+c]=at(rgb[c],a[o+c]);if(sat<0)a[o]=a[o+1]=a[o+2]=encf(.28804*dec(a[o])+.711874*dec(a[o+1])+.000086*dec(a[o+2]));
     // measured against Camera Raw by the RAWmakase project: the look's 3D table comes after all curves
     if(K){for(let c=0;c<3;c++)a[o+c]=dec(a[o+c]);K(o,a);for(let c=0;c<3;c++)a[o+c]=encf(a[o+c])}}
   return{w:im.w,h:im.h,a}}

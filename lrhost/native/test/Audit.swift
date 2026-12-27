@@ -124,6 +124,19 @@ import Foundation
     } catch is Profile.FourChannel {}
     print("PASS single and reversed calibration, explicit four-channel rejection")
 
+    // The plug-in's colour models are Camera Calibration sliders: the same numbers as web/camraw.js, and greys stay grey.
+    func colours(_ sliders: [(String, Int)], _ want: [Double]) {
+      var o: Obj = [:]
+      for (k, v) in sliders { o[k] = J(v) }
+      let m: [Double] = calibration(o)!
+      for i in 0..<9 { precondition(abs(m[i] - want[i]) < 1e-5) }
+      for r in 0..<3 { let sum: Double = m[3 * r] + m[3 * r + 1] + m[3 * r + 2]; precondition(abs(sum - 1) < 1e-12) }
+    }
+    colours([("RedHue", 15), ("RedSaturation", -10), ("BlueHue", -15)], [1.01384, 0.08695, -0.10079, 0.03734, 0.88622, 0.07644, -0.01069, 0.01514, 0.99555])
+    colours([("GreenHue", -70), ("GreenSaturation", 60), ("BlueSaturation", 100)], [1.34086, 0.08706, -0.42792, 0.0025, 1.30438, -0.30688, -0.05116, -0.423, 1.47416])
+    precondition(calibration([:]) == nil && calibration(["RedHue": J(0)]) == nil)
+    print("PASS colour models")
+
     let handles = Locked(Set<OpaquePointer>())
     DispatchQueue.concurrentPerform(iterations: 6) { _ in
       try! engine.withRaw(args[1]) { raw, _ in

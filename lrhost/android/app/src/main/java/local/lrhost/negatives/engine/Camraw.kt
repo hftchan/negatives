@@ -515,6 +515,32 @@ fun isConvertedSnap(snap: String): Boolean {
     return isConvertedCurve(vals.toDoubleArray())
 }
 
+// Camera Calibration, measured on Camera Raw 18.7 by the RAWmakase project (MIT, licenses/RAWmakase.txt).
+// Per slider (red hue, red saturation, green, blue) at -100, -50, 50, 100: what each output channel gains from red (a) and blue (b); green balances them, so grey stays grey.
+private val calRows = arrayOf(doubleArrayOf(0.0257, -0.1685, 0.2119, 0.0985, -0.0398, -0.2825, 0.004, -0.0857, 0.1019, 0.0506, -0.0145, -0.1443, -0.0446, 0.0866, -0.1087, -0.0354, 0.0326, 0.1309, -0.0738, 0.1752, -0.2156, -0.0786, 0.0518, 0.2664),
+    doubleArrayOf(-0.196, 0.2131, 0.2123, 0.0576, 0.0569, -0.3492, -0.1063, 0.1054, 0.1039, 0.0329, 0.0339, -0.1763, 0.0643, -0.1029, -0.1085, -0.0169, -0.0148, 0.1614, 0.1455, -0.206, -0.2114, -0.0375, -0.0406, 0.3279),
+    doubleArrayOf(-0.2924, 0.0345, -0.0296, -0.1393, 0.0177, 0.3133, -0.155, 0.016, -0.0179, -0.0669, 0.015, 0.1557, 0.1194, -0.0144, 0.0137, 0.081, 0.003, -0.1671, 0.2611, -0.0265, 0.0288, 0.1568, -0.005, -0.3291),
+    doubleArrayOf(-0.3696, 0.0381, 0.0365, 0.0095, 0.0117, -0.3949, -0.192, 0.0186, 0.0163, 0.0087, 0.0112, -0.1985, 0.1531, -0.0175, -0.0208, 0.0067, 0.0082, 0.1843, 0.3272, -0.0335, -0.0377, 0.0124, 0.0064, 0.3774),
+    doubleArrayOf(0.3445, -0.0652, 0.0068, -0.6632, 0.3938, -0.0512, 0.1616, -0.0324, 0.0038, -0.3225, 0.1996, -0.0282, -0.2003, 0.0306, -0.0067, 0.3409, -0.1808, 0.0048, -0.3802, 0.0665, -0.0078, 0.6706, -0.3789, 0.0161),
+    doubleArrayOf(-0.403, 0.0028, 0.0029, 0.3526, 0.3545, -0.0531, -0.2086, 0.0006, 0.0, 0.1795, 0.1817, -0.0305, 0.1706, 0.0007, -0.0031, -0.1633, -0.1654, 0.0116, 0.3629, -0.0002, -0.0044, -0.3399, -0.3308, 0.0325))
+
+/** The plug-in's colour models (Basic, Frontier, Noritsu) are made of these: a matrix for linear sRGB primaries. */
+fun calibration(s: JSONObject): DoubleArray? {
+    val m = doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
+    var any = false
+    listOf("RedHue", "RedSaturation", "GreenHue", "GreenSaturation", "BlueHue", "BlueSaturation").forEachIndexed { i, k ->
+        val v = (settingNum(s, k, 0.0) / 100.0).coerceIn(-1.0, 1.0)
+        if (v == 0.0 || v.isNaN()) return@forEachIndexed
+        any = true
+        val x = kotlin.math.abs(v) * 2
+        val far = if (v < 0) 0 else 3
+        val near = if (v < 0) 1 else 2
+        fun at(q: Int): Double { val n = calRows[i][6 * near + q]; return if (x <= 1) n * x else n * (2 - x) + calRows[i][6 * far + q] * (x - 1) }
+        for (r in 0..2) { val a = at(r); val b = at(3 + r); m[3 * r] += a; m[3 * r + 1] -= a + b; m[3 * r + 2] += b }
+    }
+    return if (any) m else null
+}
+
 class DevelopPlan(val prof: CameraProfile, neutral: DoubleArray, settings: JSONObject, chosen: FilmLook?, fine: Boolean = false) {
     val look: FilmLook?
     /** Film Lab 2: camera colour -> density -> one colour table; the camera profile is not used. */
@@ -560,7 +586,12 @@ class DevelopPlan(val prof: CameraProfile, neutral: DoubleArray, settings: JSONO
             n = DoubleArray(3) { rawN[it] / mx }
             val m = mul3(ColorSpaceMode.TO_PP, mul3(adaptD50(xyToXyz(xy)), inv3(cMat)))
             val w = mv3(m, n)
-            M = DoubleArray(9) { m[it] / w[it / 3] }
+            val bal = DoubleArray(9) { m[it] / w[it / 3] }
+            val cal = calibration(settings)
+            M = if (cal == null) bal else {
+                val p = mul3(ColorSpaceMode.TO_PP, inv3(ColorSpaceMode.SRGB.xyzMatrix))
+                mul3(mul3(p, mul3(cal, inv3(p))), bal)
+            }
 
             val tc = flatCurve(settings.optJSONArray("ToneCurvePV2012"))
             val mains = ArrayList<CurveTable>()
@@ -583,7 +614,7 @@ class DevelopPlan(val prof: CameraProfile, neutral: DoubleArray, settings: JSONO
             val chs = channelTables(settings)
             rgb = Array(3) { CurveTable.compose(chs[it]) }
             e = 2.0.pow(prof.baselineExposure + settingNum(settings, "Exposure2012", 0.0))
-            sat = if (settings.optBoolean("ConvertToGrayscale", false)) 0.0
+            sat = if (settings.optBoolean("ConvertToGrayscale", false)) -1.0 // black and white
             else (1.0 + settingNum(settings, "Saturation", 0.0) / 100.0).coerceIn(0.0, 2.0)
 
             val prim = if (look != null) {

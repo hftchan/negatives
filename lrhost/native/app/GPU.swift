@@ -20,11 +20,11 @@ fragment float4 fs(V in [[stage_in]], constant float *u [[buffer(0)]], constant 
   constexpr sampler s(filter::linear, mip_filter::linear, address::clamp_to_edge), hs(filter::linear, s_address::clamp_to_edge, t_address::repeat, r_address::clamp_to_edge), ls(filter::linear, address::clamp_to_edge);
   float3 sampled = raw.sample(s, in.uv, bias(u[15])).rgb * float3(u[68], u[69], u[70]);
   float3 c = clamp(m3(u + 26, min(sampled, float3(u[16], u[17], u[18]))) * u[14], 0., 1.);
+  if (u[25] >= 0 && u[25] != 1) { float3 y3 = float3(.28804, .711874, .000086); float y = dot(c, y3); c = max(y + clamp(u[25] * (c - y), y3 - 1., 1. - y3), 0.); }
   if (u[62] > 0) { float X = max3(c.r, c.g, c.b), d = X - min3(c.r, c.g, c.b), h = d > 0 ? (X == c.r ? (c.g - c.b) / d : X == c.g ? 2 + (c.b - c.r) / d : 4 + (c.r - c.g) / d) : 0; if (h < 0) h += 6; float S = X > 0 ? d / X : 0, v = u[63] > 0 ? E(float3(X)).r : X; float3 D = float3(u[22], u[23], u[24]);
     float3 q = hsv.sample(hs, float3((S * (D.x - 1) + .5) / D.x, h / 6 + .5 / D.y, (v * (D.z - 1) + .5) / D.z)).rgb; h = fmod(h + q.r / 60 + 6, 6); S = clamp(S * q.g, 0., 1.); v = clamp(v * q.b, 0., 1.); if (u[63] > 0) v = L(float3(v)).r; float3 k = clamp(abs(fmod(h + float3(0, 4, 2), 6) - 3) - 1, 0., 1.); c = v * mix(float3(1), k, S); }
-  if (u[67] > 0) c = tone(t, 0, c); c = E(c); if (u[65] > 0) c = tone(t, 1, c); c = float3(T(t, 2, c.r), T(t, 3, c.g), T(t, 4, c.b));
+  if (u[67] > 0) c = tone(t, 0, c); c = E(c); if (u[65] > 0) c = tone(t, 1, c); c = float3(T(t, 2, c.r), T(t, 3, c.g), T(t, 4, c.b)); if (u[25] < 0) c = E(float3(dot(L(c), float3(.28804, .711874, .000086))));
   if (u[64] > 0) { int g = int(u[66]); float N = u[21]; float3 v = m3(u + 44, L(c)), q = clamp(v, 0., 1.), i = ge(q, g), r = lut.sample(ls, (i.bgr * (N - 1) + .5) / N).rgb, y = gd(clamp(i + u[19] * (r - i), 0., 1.), g); c = E(clamp(m3(u + 53, y + u[20] * (v - q)), 0., 1.)); }
-  if (u[25] != 1) { float y = dot(c, float3(.2880, .7119, .0001)); c = clamp(y + u[25] * (c - y), 0., 1.); }
   return float4(E(clamp(m3(u + 35, L(c)), 0., 1.)), 1); }
 """
 final class GPU { static let shared = GPU(); let dev: MTLDevice, queue: MTLCommandQueue, format: MTLPixelFormat

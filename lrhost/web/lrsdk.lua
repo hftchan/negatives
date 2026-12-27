@@ -60,6 +60,8 @@ function LrFunctionContext.callWithEmptyEnvironment(f,...) return f(...) end
 
 ---- observable tables ---------------------------------------------------------------
 local LrBinding={kUnsupportedDirection={}}
+-- An observer runs at once. One that fails does not stop the others, and one that waits (it asks something, or lets other work go first) goes on as a task: Lua cannot pause inside an assignment
+function H.observe(f,...) local co=coroutine.create(f); local ok,w=coroutine.resume(co,...); if not ok then note('OBSERVER',tostring(w)) elseif coroutine.status(co)~='dead' then H.tasks[#H.tasks+1]={co=co,wake=H.now+(tonumber(w) or 0),name='observer'} end end
 local function observable(init,onset)
   local v,obs={},{}; for k,x in pairs(init or {}) do v[k]=x end
   local m={}
@@ -68,7 +70,7 @@ local function observable(init,onset)
   function m.pairs() return pairs(v) end
   return setmetatable({},{__index=function(_,k) local x=v[k]; if x==nil then return m[k] end return x end,
     __newindex=function(t,k,x) if v[k]==x then return end v[k]=x; if onset then onset(v) end
-      for _,o in ipairs({unpack(obs[k] or {})}) do if o.who then o.f(o.who,t,k,x) else o.f(t,k,x) end end end,
+      for _,o in ipairs({unpack(obs[k] or {})}) do if o.who then H.observe(o.f,o.who,t,k,x) else H.observe(o.f,t,k,x) end end end,
     __raw=v,__obs=obs})
 end
 H.observable=observable

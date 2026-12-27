@@ -569,6 +569,11 @@ kernel void dev_color_k(
   float3 c = clamp(dm3(p.M, min(rawc, float3(p.n0, p.n1, p.n2))) * p.e, 0.f, 1.f);
   constexpr sampler hs(filter::linear, s_address::clamp_to_edge, t_address::repeat, r_address::clamp_to_edge);
   constexpr sampler ls(filter::linear, address::clamp_to_edge);
+  if (p.sat >= 0.f && p.sat != 1.f) { // before any curve, as in render.c
+    float3 y3 = float3(0.28804f, 0.711874f, 0.000086f);
+    float yv = dot(c, y3);
+    c = max(yv + clamp(p.sat * (c - yv), y3 - 1.f, 1.f - y3), 0.f);
+  }
   if (p.hasHSV) {
     float X = max3(c.r, c.g, c.b), d = X - min3(c.r, c.g, c.b);
     float h = d > 0.f ? (X == c.r ? (c.g - c.b) / d : (X == c.g ? 2.f + (c.b - c.r) / d : 4.f + (c.r - c.g) / d)) : 0.f;
@@ -588,6 +593,7 @@ kernel void dev_color_k(
   c = dE(c);
   if (p.hasMain) c = dtone(t, 1, c);
   c = float3(dT(t, 2, c.r), dT(t, 3, c.g), dT(t, 4, c.b));
+  if (p.sat < 0.f) c = dE(float3(dot(dL(c), float3(0.28804f, 0.711874f, 0.000086f)))); // black and white
   if (p.hasLUT) {
     float N = float(p.lutN);
     float3 v = dm3(p.to, dL(c)), q = clamp(v, 0.f, 1.f);
@@ -595,10 +601,6 @@ kernel void dev_color_k(
     float3 r = lut.sample(ls, (i.bgr * (N - 1.f) + 0.5f) / N).rgb;
     float3 yv = dgd(clamp(i + p.amount * (r - i), 0.f, 1.f), p.lutGamma);
     c = dE(clamp(dm3(p.from, yv + float(p.lutGamut) * (v - q)), 0.f, 1.f));
-  }
-  if (p.sat != 1.f) {
-    float yv = dot(c, float3(0.2880f, 0.7119f, 0.0001f));
-    c = clamp(yv + p.sat * (c - yv), 0.f, 1.f);
   }
   float3 lin = dL(c);
   float3 sp = p.hasSpM ? dm3(p.spM, lin) : lin;

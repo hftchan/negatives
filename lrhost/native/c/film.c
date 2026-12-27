@@ -52,15 +52,20 @@ int nf_edge(const uint16_t *im, int w, int h, NFEdge *out) {
 static void tone2(const float *v, float *r) { r[0] = log10f(v[0] / v[1]); r[1] = log10f(v[2] / v[1]); }
 /* Bare light has no orange in it, so of the bright strips the film is the one with the least blue against red.
    The film's own colour hardly changes within a roll: the middle of those is the roll's, and strips near it are the real ones. */
+#define EDGE_NEAR 15
 int nf_roll_edge(NFEdge *e, int n) {
   float *a = malloc(sizeof(float) * (n * 4 + 4) * 3), *b, *r; if (!a) return 0; b = a + n * 4 + 4; r = b + n * 4 + 4; int m = 0, own = 0;
   for (int i = 0; i < n; i++) { float best = 9, q[2]; int k = -1; for (int s = 0; s < 4; s++) if (e[i].has[s]) { tone2(e[i].side[s], q); if (q[1] - q[0] < best) { best = q[1] - q[0]; k = s; } } if (k >= 0) { tone2(e[i].side[k], q); a[m] = q[0]; b[m++] = q[1]; } }
   if (!m) { free(a); return 0; }
   float ca, cb; { float *u = malloc(sizeof(float) * m); if (!u) { free(a); return 0; } memcpy(u, a, sizeof(float) * m); ca = pct(u, m, .5f); memcpy(u, b, sizeof(float) * m); cb = pct(u, m, .5f); free(u); }
-  float *lv = r; int nl = 0; char *ok = calloc((size_t)n, 1); if (!ok) { free(a); return 0; }
-  for (int i = 0; i < n; i++) { float v[3][4], q[2]; int k = 0; for (int s = 0; s < 4; s++) if (e[i].has[s]) { tone2(e[i].side[s], q); if (fabsf(q[0] - ca) < .03f && fabsf(q[1] - cb) < .05f) { for (int c = 0; c < 3; c++) v[c][k] = e[i].side[s][c]; k++; } }
-    if (k) { for (int c = 0; c < 3; c++) e[i].rim[c] = pct(v[c], k, .5f); e[i].sides = k; ok[i] = 1; own++; lv[nl++] = e[i].rim[1]; } }
-  float g = nl ? pct(lv, nl, .5f) : 0; if (g > 0) for (int i = 0; i < n; i++) if (!ok[i]) { float t = e[i].top > 0 && e[i].top < g ? fmaxf(e[i].top * 1.05f, .25f * g) : g; if (t > g) t = g; e[i].sides = 0; e[i].rim[1] = t; e[i].rim[0] = t * powf(10, ca); e[i].rim[2] = t * powf(10, cb); } // scanned darker than the rest: its own brightest part is the best guess
+  /* A strip in the shade of the holder reads too dark and in the wrong colour, so each photo's brightest strip counts. The orange of
+     the film is the same along the whole film: it is the middle reading of the photos around, never one photo's own. */
+  float *lv = r; int nl = 0; char *ok = calloc((size_t)n, 1); if (!ok) { free(a); return 0; } m = 0;
+  for (int i = 0; i < n; i++) { float q[2], top = 0; int k = -1, c = 0; for (int s = 0; s < 4; s++) if (e[i].has[s]) { tone2(e[i].side[s], q); if (fabsf(q[0] - ca) < .03f && fabsf(q[1] - cb) < .05f) { c++; if (e[i].side[s][1] > top) { top = e[i].side[s][1]; k = s; } } }
+    if (k >= 0) { tone2(e[i].side[k], q); a[i] = q[0]; b[i] = q[1]; e[i].rim[1] = top; e[i].sides = c; ok[i] = 1; own++; lv[nl++] = top; } }
+  float g = nl ? pct(lv, nl, .5f) : 0; if (g > 0) for (int i = 0; i < n; i++) { float v[2][EDGE_NEAR]; int k = 0; for (int d = 0; d < n && k < EDGE_NEAR; d++) for (int z = d ? -1 : 1; z < 2 && k < EDGE_NEAR; z += 2) { int j = i + z * d; if (j < 0 || j >= n || !ok[j]) continue; v[0][k] = a[j]; v[1][k++] = b[j]; }
+    float x = pct(v[0], k, .5f), y = pct(v[1], k, .5f), t = e[i].rim[1]; if (!ok[i]) { t = e[i].top > 0 && e[i].top < g ? fmaxf(e[i].top * 1.05f, .25f * g) : g; if (t > g) t = g; e[i].sides = 0; } // scanned darker than the rest: its own brightest part is the best guess
+    e[i].rim[0] = t * powf(10, x); e[i].rim[1] = t; e[i].rim[2] = t * powf(10, y); }
   free(ok); free(a); return own;
 }
 

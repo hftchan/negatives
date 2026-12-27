@@ -129,12 +129,27 @@ func num(_ s: Obj, _ k: String, _ d: Double = 0) -> Double { switch s[k] { case 
 func whiteXY(_ p: Profile, _ neutral: [Double], _ s: Obj) -> [Double] { s["WhiteBalance"]?.string != "As Shot" && num(s, "Temperature") > 0 ? tt2xy(num(s, "Temperature"), num(s, "Tint")) : p.neutral2xy(neutral) }
 /// how settings name their film look: by id, by table fingerprint or by name
 func lookId(_ s: Obj) -> String { guard let l = s["Look"], l.object != nil else { return "" }; for v in [l["UUID"], l["Parameters"]["RGBTable"], l["Name"]] { if let t = v.string, !t.isEmpty { return t } }; return "" }
+// Camera Calibration, measured on Camera Raw 18.7 by the RAWmakase project (MIT, licenses/RAWmakase.txt).
+// Per slider (red hue, red saturation, green, blue) at -100, -50, 50, 100: what each output channel gains from red (a) and blue (b); green balances them, so grey stays grey.
+private let calRows: [[Double]] = [[0.0257, -0.1685, 0.2119, 0.0985, -0.0398, -0.2825, 0.004, -0.0857, 0.1019, 0.0506, -0.0145, -0.1443, -0.0446, 0.0866, -0.1087, -0.0354, 0.0326, 0.1309, -0.0738, 0.1752, -0.2156, -0.0786, 0.0518, 0.2664],
+  [-0.196, 0.2131, 0.2123, 0.0576, 0.0569, -0.3492, -0.1063, 0.1054, 0.1039, 0.0329, 0.0339, -0.1763, 0.0643, -0.1029, -0.1085, -0.0169, -0.0148, 0.1614, 0.1455, -0.206, -0.2114, -0.0375, -0.0406, 0.3279],
+  [-0.2924, 0.0345, -0.0296, -0.1393, 0.0177, 0.3133, -0.155, 0.016, -0.0179, -0.0669, 0.015, 0.1557, 0.1194, -0.0144, 0.0137, 0.081, 0.003, -0.1671, 0.2611, -0.0265, 0.0288, 0.1568, -0.005, -0.3291],
+  [-0.3696, 0.0381, 0.0365, 0.0095, 0.0117, -0.3949, -0.192, 0.0186, 0.0163, 0.0087, 0.0112, -0.1985, 0.1531, -0.0175, -0.0208, 0.0067, 0.0082, 0.1843, 0.3272, -0.0335, -0.0377, 0.0124, 0.0064, 0.3774],
+  [0.3445, -0.0652, 0.0068, -0.6632, 0.3938, -0.0512, 0.1616, -0.0324, 0.0038, -0.3225, 0.1996, -0.0282, -0.2003, 0.0306, -0.0067, 0.3409, -0.1808, 0.0048, -0.3802, 0.0665, -0.0078, 0.6706, -0.3789, 0.0161],
+  [-0.403, 0.0028, 0.0029, 0.3526, 0.3545, -0.0531, -0.2086, 0.0006, 0.0, 0.1795, 0.1817, -0.0305, 0.1706, 0.0007, -0.0031, -0.1633, -0.1654, 0.0116, 0.3629, -0.0002, -0.0044, -0.3399, -0.3308, 0.0325]]
+/// the plug-in's colour models (Basic, Frontier, Noritsu) are made of these: a matrix for linear sRGB primaries
+func calibration(_ s: Obj) -> M3? { var m: M3 = [1, 0, 0, 0, 1, 0, 0, 0, 1], any = false
+  for (i, k) in ["RedHue", "RedSaturation", "GreenHue", "GreenSaturation", "BlueHue", "BlueSaturation"].enumerated() { let v = max(-1, min(1, num(s, k) / 100)); guard v != 0, v.isFinite else { continue }; any = true
+    let x = abs(v) * 2, far = v < 0 ? 0 : 3, near = v < 0 ? 1 : 2, c = calRows[i]
+    func at(_ q: Int) -> Double { let n = c[6 * near + q]; return x <= 1 ? n * x : n * (2 - x) + c[6 * far + q] * (x - 1) }
+    for r in 0..<3 { let a = at(r), b = at(3 + r); m[3 * r] += a; m[3 * r + 1] -= a + b; m[3 * r + 2] += b } }
+  return any ? m : nil }
 /// Everything the renderers need for one photo's settings
 final class Plan { let n: [Double], M: M3, e: Double, main: Table?, rgb: [Table], sat: Double, prof: Profile, plain: Bool, look: Look?, amount: Double, to: M3, from: M3
   init(_ p: Profile, _ neutral: [Double], _ s: Obj, _ look: Look?, fine: Bool = false) { prof = p
     if let f = FilmPrint(settings: s), case let steps = fine ? 49 : 33, let b = f.bake(steps) { // Film Lab 2: camera colour -> density -> one colour table. The camera profile is not used
       let g = b.gain, one: M3 = [1, 0, 0, 0, 1, 0, 0, 0, 1]; plain = true; n = [1e6, 1e6, 1e6]; M = [g[0], 0, 0, 0, g[1], 0, 0, 0, g[2]]; e = 1; main = nil; rgb = [FilmPrint.curve, FilmPrint.curve, FilmPrint.curve]; sat = 1; self.look = Look(table: b.lut, n: steps); amount = 1; to = one; from = one; return }
-    plain = false; self.look = look; amount = s["Look"]?["Amount"].number ?? 1; let xy = whiteXY(p, neutral, s), C = p.cm(xy); var n = mv(C, xyz(xy)); let mx = n.max()!; n = n.map { $0 / mx }; let m = mul(Space.toPP, mul(adapt(xyz(xy)), inv3(C))), w = mv(m, n); self.n = n; M = (0..<9).map { m[$0] / w[$0 / 3] }
+    plain = false; self.look = look; amount = s["Look"]?["Amount"].number ?? 1; let xy = whiteXY(p, neutral, s), C = p.cm(xy); var n = mv(C, xyz(xy)); let mx = n.max()!; n = n.map { $0 / mx }; let m = mul(Space.toPP, mul(adapt(xyz(xy)), inv3(C))), w = mv(m, n); self.n = n; let bal: M3 = (0..<9).map { m[$0] / w[$0 / 3] }; if let k = calibration(s) { let P = mul(Space.toPP, inv3(Space.xyz[.sRGB]!)); M = mul(mul(P, mul(k, inv3(P))), bal) } else { M = bal }
     let tc = flat(s["ToneCurvePV2012"] ?? .null)
     let M = (s["MaskGroupBasedCorrections"]?.array ?? []).filter(wholeImage)
     var mains: [Table] = []
@@ -142,7 +157,7 @@ final class Plan { let n: [Double], M: M3, e: Double, main: Table?, rgb: [Table]
     for mk in M { let mc = flat(mk["MainCurve"]); if !mc.isEmpty, mc != [0, 0, 255, 255] { mains.append(pointCurve(mc)) } }
     main = mains.isEmpty ? nil : Table.compose(mains)
     rgb = channels(s).map(Table.compose)
-    e = pow(2, p.bl + num(s, "Exposure2012")); sat = s["ConvertToGrayscale"]?.bool == true ? 0 : max(0, min(2, 1 + num(s, "Saturation") / 100))
+    e = pow(2, p.bl + num(s, "Exposure2012")); sat = s["ConvertToGrayscale"]?.bool == true ? -1 /* black and white */ : max(0, min(2, 1 + num(s, "Saturation") / 100))
     let prim = look.map { [Space.xyz[.sRGB]!, Space.xyz[.adobe]!, Space.toPP][min(2, $0.prim)] } ?? Space.toPP; to = mul(prim, Space.fromPP); from = inv3(to) }
   var curve: Table? { plain ? nil : prof.curve }
   var hsv: Cube? { plain ? nil : prof.hsv }

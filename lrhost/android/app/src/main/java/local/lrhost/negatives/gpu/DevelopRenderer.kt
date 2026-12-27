@@ -484,6 +484,11 @@ vec3 m3(int o, vec3 v) {
 void main() {
     vec3 sampled = texture(uRaw, vUv, u[15]).rgb * vec3(u[68], u[69], u[70]);
     vec3 c = clamp(m3(26, min(sampled, vec3(u[16], u[17], u[18]))) * u[14], 0.0, 1.0);
+    if (u[25] >= 0.0 && u[25] != 1.0) { // before any curve, as in render.c
+        vec3 y3 = vec3(0.28804, 0.711874, 0.000086);
+        float y = dot(c, y3);
+        c = max(y + clamp(u[25] * (c - y), y3 - 1.0, 1.0 - y3), 0.0);
+    }
     if (u[62] > 0.5) {
         float X = max(c.r, max(c.g, c.b));
         float d = X - min(c.r, min(c.g, c.b));
@@ -505,6 +510,7 @@ void main() {
     if (u[71] < 0.5) {
         if (u[65] > 0.5) c = tone(1, c);
         c = vec3(T(2, c.r), T(3, c.g), T(4, c.b));
+        if (u[25] < 0.0) c = E(vec3(dot(L(c), vec3(0.28804, 0.711874, 0.000086)))); // black and white
         if (u[64] > 0.5) {
             int g = int(u[66] + 0.5);
             float N = u[21];
@@ -514,10 +520,6 @@ void main() {
             vec3 r = texture(uLut, (i.bgr * (N - 1.0) + 0.5) / N).rgb;
             vec3 y = gd(clamp(i + u[19] * (r - i), 0.0, 1.0), g);
             c = E(clamp(m3(53, y + u[20] * (v - q)), 0.0, 1.0));
-        }
-        if (u[25] != 1.0) {
-            float y = dot(c, vec3(0.2880, 0.7119, 0.0001));
-            c = clamp(y + u[25] * (c - y), 0.0, 1.0);
         }
     }
     fragColor = vec4(E(clamp(m3(35, L(c)), 0.0, 1.0)), 1.0);

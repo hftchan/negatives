@@ -216,4 +216,18 @@ class EngineParityTest {
         // zoomed in twice: the left edge shows a quarter in
         assertEquals(0.25, at(req(0, zoom = 2f), 0.5f, 1000f)!!.first, 0.01)
     }
+
+    /** The plug-in's colour models are Camera Calibration sliders: the same numbers as web/camraw.js, and greys stay grey. */
+    @Test
+    fun colourModelsMatchTheOtherApps() {
+        fun check(settings: String, vararg want: Double) {
+            val m = calibration(JSONObject(settings))!!
+            for (i in 0..8) assertEquals(want[i], m[i], 1e-5)
+            for (r in 0..2) assertEquals(1.0, m[3 * r] + m[3 * r + 1] + m[3 * r + 2], 1e-12)
+        }
+        check("""{"RedHue":15,"RedSaturation":-10,"BlueHue":-15}""", 1.01384, 0.08695, -0.10079, 0.03734, 0.88622, 0.07644, -0.01069, 0.01514, 0.99555)
+        check("""{"GreenHue":-70,"GreenSaturation":60,"BlueSaturation":100}""", 1.34086, 0.08706, -0.42792, 0.0025, 1.30438, -0.30688, -0.05116, -0.423, 1.47416)
+        assertNull(calibration(JSONObject()))
+        assertNull(calibration(JSONObject("""{"RedHue":0}""")))
+    }
 }

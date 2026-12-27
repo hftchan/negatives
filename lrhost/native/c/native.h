@@ -35,7 +35,7 @@ int nr_bayer(const uint16_t *raw, int pitch, int w, int h, const unsigned char c
 void nr_raw_close(NRRaw *);
 /* ---- picture maths ---- */
 #define NR_T 4098                                           // length of every 1D table (4096 steps, plus two)
-typedef struct { float n[3], M[9], e; const float *curve, *main, *rgb[3]; int H, S, V, srgb; const float *hsv; int N, gamma, gamut; float amount, to[9], from[9]; const float *lut; float sat; } NRPlan;
+typedef struct { float n[3], M[9], e; const float *curve, *main, *rgb[3]; int H, S, V, srgb; const float *hsv; int N, gamma, gamut; float amount, to[9], from[9]; const float *lut; float sat; /* 1: as is, below 0: black and white */ } NRPlan;
 void nr_half(const uint16_t *in, float *out, size_t n);
 void nr_spline(const double *pts, int count, float *out);   // O(N) natural cubic spline from [x0,y0,...] in 0..255 -> NR_T floats
 void nr_cut(const uint16_t *im, int w, int h, int x0, int y0, int cw, int ch, int W, int H, float *out);

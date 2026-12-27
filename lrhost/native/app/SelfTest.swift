@@ -487,6 +487,13 @@ import SwiftUI
           let tinyDiff = stats(gTiny.data, cTiny.data).mean
           let noSharpDiff = stats(gNoSh.data, cpuDev(crTiny, nil, 0, .sRGB, 0, edgePlan).data).mean
           let edgesOK = gTiny.w == 64 && gTiny.h == 64 && gNoSh.w == 64 && gNoSh.h == 64 && tinyDiff < 1.0 && noSharpDiff < 1.0
+          // 4. The plug-in's Frontier colour model and Pre-Saturation, on the chip and on the processor
+          var frontierS = st.settings; for (k, v) in [("RedHue", 15), ("RedSaturation", -10), ("BlueHue", -15), ("Saturation", -20)] { frontierS[k] = J(v) }
+          let frontier = Plan(st.prof, st.neutral, frontierS, st.look)
+          guard frontier.M != Plan(st.prof, st.neutral, st.settings, st.look).M || q.plain else { throw Fail("the colour model changed nothing") }
+          guard let gF = gp.developBitmap(tex: dm1.tex, texScale: dm1.scale, plan: frontier, crop: cr, long: 800, rot: 0, space: .p3, bits: 8, channels: 4, sharpen: 0) else { throw Fail("colour model failed") }
+          let modelDiff = stats(gF.data, cpuDev(cr, 800, 0, .p3, 0, frontier).data).mean
+          guard modelDiff < 0.8 else { throw Fail("colour model differs by \(modelDiff)") }
           return (maxSpMean, maxRotMean, psnr1200, mean1200, edgesOK, "tinyDiff=\(String(format: "%.2f", tinyDiff))")
         }
       }
