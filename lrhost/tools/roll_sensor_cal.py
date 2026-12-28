@@ -139,6 +139,7 @@ def spots(own, others):
             if d > .25 or np.percentile(np.abs(ring), 90) > .45 * d: continue
             if any(abs(y - q['y']) < 5 and abs(x - q['x']) < 5 for q in found): continue
             votes = sum(agrees(g, y, x) for g in pool)
+            if np.median([g['err'][y, x] for g in (own or pool)]) > .03: continue   # dust looks the same on every frame, the edge of the film holder does not
             if votes < (2 if len(pool) > 1 else 1): continue
             mine = [g for g in own if g['n'] >= MIN]
             clear = [g for g in mine if float(g['err'][y, x]) < .3 * d]   # groups that could see it if it were there
@@ -147,7 +148,7 @@ def spots(own, others):
             if not clear and votes < 3: continue
             src = join(here)[0] if here else m
             t = shape(src, p, y0, x0, y1, x1)
-            if t is None: continue
+            if t is None or t['drop'] < 1: continue
             found.append({'y': y, 'x': x, 'votes': votes, 'always': bool(clear) and all(core(g['med'], y, x) < -.3 * d for g in mine), **t})
     # several in one line are the edge of the film's own picture, which sits nearly the same on every frame
     line = lambda q, a: sum(abs(q[a] - o[a]) <= 3 for o in found) >= 4
