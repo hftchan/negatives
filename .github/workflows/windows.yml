@@ -1,0 +1,83 @@
+# Windows 11 x64 (AVX2/FMA 16-thread) native Film Lab 2.2 + Optics CLI build & self-test.
+name: Windows app
+on:
+  push:
+    branches: [native, main, film-lab-2]
+    paths: ['lrhost/native/c/**', 'lrhost/native/win/**', '.github/workflows/windows.yml']
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: UCRT64
+          update: true
+          install: >-
+            mingw-w64-ucrt-x86_64-clang
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-winpthreads
+            mingw-w64-ucrt-x86_64-libraw
+            mingw-w64-ucrt-x86_64-libtiff
+            mingw-w64-ucrt-x86_64-openssl
+
+      - name: Film Lab 2 constants (not public, see lrhost/licenses/FilmData.txt)
+        env:
+          FILM_DATA: ${{ secrets.FILM_DATA }}
+        run: |
+          [ -n "$FILM_DATA" ] || { echo "::error::The secret FILM_DATA is missing"; exit 1; }
+          printf %s "$FILM_DATA" | openssl base64 -d -A | gunzip > lrhost/native/c/film_data.h
+          grep -q ND_PAPER lrhost/native/c/film_data.h
+
+      - name: Build AVX2/FMA 16-thread NegativesCLI.exe
+        run: |
+          mkdir -p dist
+          C=lrhost/native/c
+          CFLAGS="-O3 -mavx2 -mfma -DNDEBUG -I$C -I/ucrt64/include -I/ucrt64/include/libraw -DHAVE_TIFF -DLIBRAW_NODLL -Wno-unused-function -Wno-deprecated-declarations"
+          clang $CFLAGS -std=gnu11 -ffp-contract=fast -c "$C/film.c" -o dist/film.o
+          clang $CFLAGS -std=c99 -Wall -Wextra -Werror -c "$C/optics.c" -o dist/optics.o
+          clang $CFLAGS -std=gnu11 -ffp-contract=fast -c "$C/xfilm.c" -o dist/xfilm.o
+          clang $CFLAGS -std=gnu11 -ffp-contract=fast -c "$C/render.c" -o dist/render.o
+          clang $CFLAGS -std=gnu11 -ffp-contract=fast -c "$C/xtrans.c" -o dist/xtrans.o
+          clang $CFLAGS -std=gnu11 -ffp-contract=fast -c "$C/ljpeg.c" -o dist/ljpeg.o
+          clang++ $CFLAGS -std=c++17 -c "$C/raw.cpp" -o dist/raw.o
+          clang $CFLAGS -std=gnu11 -c lrhost/native/win/negatives_cli.c -o dist/cli.o
+          clang++ -O3 -o dist/NegativesCLI-win64.exe dist/*.o -L/ucrt64/lib -lraw_r -ltiff -lz -lm -lpthread -lws2_32
+          # Bundle required MSYS2 UCRT64 runtime DLLs so NegativesCLI runs standalone on Windows 11
+          mkdir -p dist/NegativesCLI-win64
+          cp dist/NegativesCLI-win64.exe dist/NegativesCLI-win64/
+          for dll in $(ldd dist/NegativesCLI-win64.exe | awk '/\/ucrt64\/bin\//{print $3}'); do
+            cp "$dll" dist/NegativesCLI-win64/
+          done
+          ls -lh dist/NegativesCLI-win64/
+
+      - name: Run Windows 11 Native Engine Self-Test
+        run: |
+          export PATH="/usr/bin:/c/Windows/System32:/c/Windows"
+          ./dist/NegativesCLI-win64/NegativesCLI-win64.exe --self-test
+          if ./dist/NegativesCLI-win64/NegativesCLI-win64.exe develop nonexistent.raf test.tif --detail nan; then exit 1; else test "$?" = 2; fi
+
+      - name: Package & lock Windows bundle
+        env:
+          FILM_KEY: ${{ secrets.FILM_KEY }}
+        run: |
+          [ -n "$FILM_KEY" ] || { echo "::error::The secret FILM_KEY is missing"; exit 1; }
+          (cd dist && powershell -NoProfile -Command "Compress-Archive -Path NegativesCLI-win64 -DestinationPath NegativesCLI-win64.zip -Force")
+          openssl enc -aes-256-cbc -pbkdf2 -iter 200000 -salt -pass env:FILM_KEY -in dist/NegativesCLI-win64.zip -out dist/NegativesCLI-win64.zip.locked
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-cli
+          path: dist/NegativesCLI-win64.zip.locked

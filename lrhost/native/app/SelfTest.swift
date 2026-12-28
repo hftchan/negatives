@@ -533,7 +533,7 @@ import SwiftUI
       let film2OK = q2.plain && film2.0 < 1.0 && classicOK && m.plan(p)?.plain == true
 
       // 1c. Scan Detail: the same full-size colours from the graphics chip and the processor
-      let sharpDiff: Double = try await m.engine.raw.run { [engine = m.engine!, file = p.src.file] in guard let gp = GPUPipeline.shared else { return 0 }
+      let sharpDiff: Double = try await m.engine.raw.run { [engine = self.m.engine!, file = p.src.file] in guard let gp = GPUPipeline.shared else { return 0 }
         guard let dm = try engine.withRawSensor(file, { s, _ in gp.demosaicTexture(s, quality: NR_FILM + 70, mipmapped: false) }) else { throw Fail("Scan Detail failed on the graphics chip") }
         return try engine.withRaw(file) { h, _ in var w: Int32 = 0, k: Int32 = 0, sc: [Float] = [0, 0, 0]; guard let px = nr_raw_full(h.h, NR_FILM + 70, &w, &k, &sc), let up = gp.uploadDemosaiced(px, w: Int(w), h: Int(k), scale: sc) else { throw Fail("Scan Detail failed on the processor") }
           let at = [Int(w) / 3, Int(k) / 3, 640, 640], pics = [dm, up].map { gp.developBitmap(tex: $0.tex, texScale: $0.scale, plan: q2, crop: at, long: nil, rot: 0, space: .p3, bits: 8, channels: 4, sharpen: 0) }

@@ -6,7 +6,12 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
 #include <unistd.h>
+#endif
 #ifdef __APPLE__
 #include <dispatch/dispatch.h>
 #endif
@@ -19,7 +24,13 @@ static void gcd_run(void *x, size_t idx) { (void)idx; run(x); }
 #endif
 void nr_parallel_n(int n, int max_workers, void (*f)(void *ctx, int i, int worker), void *ctx) {
   if (n <= 0) return;
-  if (!nr_cores) nr_cores = (int)sysconf(_SC_NPROCESSORS_ONLN);
+  if (!nr_cores) {
+#ifdef _WIN32
+    SYSTEM_INFO si; GetSystemInfo(&si); nr_cores = (int)si.dwNumberOfProcessors;
+#else
+    nr_cores = (int)sysconf(_SC_NPROCESSORS_ONLN);
+#endif
+  }
   int lim = max_workers > 0 ? max_workers : nr_cores;
   int k = n < lim ? n : lim;
   if (k > 16) k = 16;

@@ -181,7 +181,7 @@ class NativeEngine(
     private val logs = ArrayList<String>()
 
     init {
-        if (NativeBridge.loaded) NativeBridge.nativeSetCores(hw.cpuCores)
+        if (NativeBridge.loaded) NativeBridge.nativeSetCores(hw.nativeThreads)
     }
 
     fun note(s: String) = synchronized(logs) {

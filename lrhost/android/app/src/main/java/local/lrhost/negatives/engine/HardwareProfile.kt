@@ -37,6 +37,8 @@ class HardwareProfile(private val context: Context) {
     val rawWorkers: Int
     val magickLanes: Int
     val maxFullExportLanes: Int
+    /** Threads per native C job (nr_cores): avoids 32-thread contention across 4xA55 efficiency cores on Tensor GS101. */
+    val nativeThreads: Int
 
     @Volatile var gpuRenderer: String = "OpenGL ES 3.2"
     @Volatile var displayRefreshHz: Float = 60f
@@ -63,7 +65,8 @@ class HardwareProfile(private val context: Context) {
 
         when (tier) {
             Tier.PIXEL_PRO_HIGH_RAM -> {
-                // Pixel 6 Pro (12 GB LPDDR5): huge native off-heap texture & RAW cache, 0 ms neighbor swipe!
+                // Pixel 6 Pro (12 GB LPDDR5, Tensor GS101 2xX1 + 2xA76 + 4xA55): huge native off-heap cache,
+                // 4 native threads/job x 2 full-res export lanes = 8 active threads without 32-thread A55 contention!
                 workingPhotos = 64
                 decodedRaws = 6
                 previewCacheBytes = 768L shl 20 // 768 MiB GPU+native preview pool
@@ -71,6 +74,7 @@ class HardwareProfile(private val context: Context) {
                 rawWorkers = min(max(cpuCores - 2, 4), 6)
                 magickLanes = min(max(cpuCores - 2, 4), 6)
                 maxFullExportLanes = 4
+                nativeThreads = min(max(cpuCores / 2, 4), 6)
             }
             Tier.STANDARD -> {
                 workingPhotos = 36
@@ -80,6 +84,7 @@ class HardwareProfile(private val context: Context) {
                 rawWorkers = min(max(cpuCores - 2, 3), 5)
                 magickLanes = min(max(cpuCores - 2, 3), 5)
                 maxFullExportLanes = 2
+                nativeThreads = min(max(cpuCores / 2, 4), 6)
             }
             Tier.COMPACT -> {
                 workingPhotos = 16
@@ -89,6 +94,7 @@ class HardwareProfile(private val context: Context) {
                 rawWorkers = min(max(cpuCores / 2, 2), 4)
                 magickLanes = 3
                 maxFullExportLanes = 1
+                nativeThreads = min(cpuCores, 4)
             }
         }
     }
@@ -117,11 +123,13 @@ class HardwareProfile(private val context: Context) {
         if (isPowerSave()) return 1
         val thermal = thermalStatus()
         if (thermal >= PowerManager.THERMAL_STATUS_SEVERE) return 1
-        val thermalCap = if (thermal >= PowerManager.THERMAL_STATUS_MODERATE) 2 else maxFullExportLanes
+        // Full-res large exports spawn nativeThreads per lane; cap at 2 lanes to avoid oversubscribing big cores & thermal throttling
+        val laneCeiling = if (large) min(maxFullExportLanes, 2) else maxFullExportLanes
+        val thermalCap = if (thermal >= PowerManager.THERMAL_STATUS_MODERATE) min(laneCeiling, 2) else laneCeiling
         val avail = availableRamBytes()
         val perLaneEst = if (large) max(pixels.toLong() * 16L, 250L shl 20) else 120L shl 20
         val memCap = ((avail - (1L shl 30)).coerceAtLeast(perLaneEst) / perLaneEst).toInt().coerceAtLeast(1)
-        return min(thermalCap, min(memCap, maxFullExportLanes)).coerceAtLeast(1)
+        return min(thermalCap, min(memCap, laneCeiling)).coerceAtLeast(1)
     }
 
     /** Android Dynamic Performance Framework (ADPF): hints Tensor GS101 scheduler for smooth 120 Hz frames. */

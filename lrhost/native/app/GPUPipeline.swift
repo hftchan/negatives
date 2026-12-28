@@ -134,35 +134,93 @@ static inline int xt_hex(constant XTP &p, int r3, int c3, int k) {
   return p.hex_dx[idx] + p.hex_dy[idx] * p.sw;
 }
 
-/* Camera-scanned film: one weighted sum of 7 x 7 sensor pixels per place (c/xfilm.c, the same numbers) */
+/* Camera-scanned film: 24x24 threadgroup-SRAM tiled 7x7 joint filter + 18x18 HaloGuard + radial corner adaptation
+ * Uses the same gain, filter and clamp as nr_xfilm_adaptive in c/optics.c. */
 struct XFP { int pitch, w, h; float mix, green; float black[36]; float gain[144]; };
 kernel void xfilm_k(
   device const ushort *raw [[buffer(0)]],
   constant XFP &p [[buffer(1)]],
-  device const packed_float3 *W [[buffer(2)]],
+  constant packed_float3 *W [[buffer(2)]],
   texture2d<float, access::write> dst [[texture(0)]],
-  uint2 gid [[thread_position_in_grid]])
+  uint2 tgp [[threadgroup_position_in_grid]],
+  uint2 tid [[thread_position_in_threadgroup]])
 {
-  int x = int(gid.x), y = int(gid.y);
+  threadgroup float rawTile[24][24];
+  threadgroup float3 aTile[18][18];
+  int gx0 = int(tgp.x) * 16, gy0 = int(tgp.y) * 16;
+  uint flat = tid.y * 16u + tid.x;
+
+  // Phase 1: 256 threads cooperatively load 24x24 = 576 calibrated sensor values into on-chip SRAM
+  for (uint idx = flat; idx < 576u; idx += 256u) {
+    int ty = int(idx / 24u), tx = int(idx % 24u);
+    int sy = xt_within(gy0 + ty - 4, p.h);
+    int sx = xt_within(gx0 + tx - 4, p.w);
+    int r6 = (sy % 6) * 6, r12 = (sy % 12) * 12;
+    rawTile[ty][tx] = (float(raw[uint(sy) * uint(p.pitch) + uint(sx)]) - p.black[r6 + sx % 6]) * p.gain[r12 + sx % 12];
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Phase 2: compute 18x18 = 324 unsharpened `a` values for 3x3 HaloGuard overshoot clamping
+  for (uint idx = flat; idx < 324u; idx += 256u) {
+    int ly = int(idx / 18u), lx = int(idx % 18u);
+    int py = gy0 + ly - 1, px = gx0 + lx - 1;
+    int y = clamp(py, 0, p.h - 1), x = clamp(px, 0, p.w - 1);
+    int rx0 = (px < 0) ? (1 - gx0) : (px >= p.w ? (p.w - gx0) : lx);
+    int ry0 = (py < 0) ? (1 - gy0) : (py >= p.h ? (p.h - gy0) : ly);
+    constant packed_float3 *A = W + ((y % 6) * 6 + (x % 6)) * 49;
+    float3 a = 0;
+    for (int e = 0; e < 7; e++) {
+      for (int d = 0; d < 7; d++) {
+        a += rawTile[ry0 + e][rx0 + d] * float3(A[e * 7 + d]);
+      }
+    }
+    aTile[ly][lx] = max(a, 0.f);
+  }
+  threadgroup_barrier(mem_flags::mem_threadgroup);
+
+  // Phase 3: 16x16 threads compute radially-adaptive sharpened output + 3x3 HaloGuard
+  int x = gx0 + int(tid.x), y = gy0 + int(tid.y);
   if (x >= p.w || y >= p.h) return;
-  int sx[7], c6[7], c12[7];
-  for (int d = 0; d < 7; d++) { sx[d] = xt_within(x + d - 3, p.w); c6[d] = sx[d] % 6; c12[d] = sx[d] % 12; }
-  device const packed_float3 *A = W + (y % 6 * 6 + x % 6) * 49, *B = A + 36 * 49;
+  int lx = int(tid.x), ly = int(tid.y);
+  constant packed_float3 *A = W + ((y % 6) * 6 + (x % 6)) * 49;
+  constant packed_float3 *B = A + 36 * 49;
   float3 a = 0, b = 0;
   for (int e = 0; e < 7; e++) {
-    int sy = xt_within(y + e - 3, p.h), r6 = sy % 6 * 6, r12 = sy % 12 * 12;
-    device const ushort *R = raw + uint(sy) * uint(p.pitch);
     for (int d = 0; d < 7; d++) {
-      float v = (float(R[sx[d]]) - p.black[r6 + c6[d]]) * p.gain[r12 + c12[d]];
-      a += v * float3(A[e * 7 + d]); b += v * float3(B[e * 7 + d]);
+      float v = rawTile[ly + 1 + e][lx + 1 + d];
+      a += v * float3(A[e * 7 + d]);
+      b += v * float3(B[e * 7 + d]);
     }
   }
-  // less where the difference is no bigger than noise and grain
-  float d = b.g - a.g, low = p.mix * (.2f + .5f * min(max(a.g, 0.f) / (1100.f * p.green), 1.f)), top = p.mix <= .7f ? p.mix * 1.42f : .994f + .02f * (p.mix - .7f);
-  float much = low + (top - low) * d * d / (d * d + 4.f * p.green * max(a.g, 0.f) + 300.f * p.green * p.green);
-  a = max(a, 0.f);
-  float3 f = clamp(a + much * (b - a), .4f * a, 2.5f * a);
-  dst.write(float4(min(f / 65535.f, 1.f), 0), gid);
+  float mix = p.mix;
+  if (mix > 0.f) {
+    float cx = 0.5f * float(p.w), cy = 0.5f * float(p.h);
+    float invCx = 1.f / cx, invCy = 1.f / cy;
+    float dx = (float(x) - cx) * invCx, dy = (float(y) - cy) * invCy;
+    float r2 = min(0.5f * (dx * dx + dy * dy), 1.f);
+    mix = min(1.f, mix * (1.00f + 0.35f * r2));
+  }
+  float d = b.g - a.g;
+  float ag = max(a.g, 0.f);
+  float invBright = 1.f / (1100.f * p.green);
+  float l = ag * invBright;
+  float low = mix * (0.2f + 0.5f * min(l, 1.f));
+  float top = mix <= 0.7f ? mix * 1.42f : 0.994f + 0.02f * (mix - 0.7f);
+  float much = low + (top - low) * (d * d) / (d * d + 4.f * p.green * ag + 300.f * p.green * p.green);
+  float3 u = max(a, 0.f);
+  float3 lo3 = float3(1e9f), hi3 = float3(0.f);
+  for (int j = 0; j <= 2; j++) {
+    for (int k = 0; k <= 2; k++) {
+      float3 nv = aTile[ly + j][lx + k];
+      lo3 = min(lo3, nv);
+      hi3 = max(hi3, nv);
+    }
+  }
+  float3 margin = 0.18f * (hi3 - lo3) + 120.f * p.green;
+  float3 lo = max(0.4f * u, lo3 - margin);
+  float3 hi = min(2.5f * u, hi3 + margin);
+  float3 f = clamp(u + much * (b - u), lo, hi);
+  dst.write(float4(min(f / 65535.f, 1.f), 0.f), uint2(x, y));
 }
 
 kernel void xt_load_k(
@@ -834,7 +892,7 @@ final class GPUPipeline {
       pDevOutBuf = try mk("dev_out_buf_k"); pDevOutTex = try mk("dev_out_tex_k")
       pBenchFP16 = try mk("bench_fp16_k"); pBenchFP32 = try mk("bench_fp32_k"); pBenchBW = try mk("bench_bw_k")
       // These use groups of 16 x 16. A graphics chip that allows fewer leaves the work to the processor.
-      for p in [pXtLabSlope, pXtHomo, pXtFin] where p.maxTotalThreadsPerThreadgroup < 256 || p.staticThreadgroupMemoryLength > d.maxThreadgroupMemoryLength { throw Fail("threadgroups too small") }
+      for p in [pXFilm, pXtLabSlope, pXtHomo, pXtFin] where p.maxTotalThreadsPerThreadgroup < 256 || p.staticThreadgroupMemoryLength > d.maxThreadgroupMemoryLength { throw Fail("threadgroups too small") }
     } catch { GPUPipeline.initError = "\(error)"; NSLog("Negatives GPUPipeline: \(error)"); return nil }
   }
 
@@ -973,13 +1031,14 @@ final class GPUPipeline {
         }
         let head = XFParams(pitch: s.pitch, w: s.w, h: s.h, mix: Float(quality - NR_FILM) / 100, green: s.mul.1)
         var bytes = withUnsafeBytes(of: head) { Data($0) }
-        for x in copyCFA(s).1.map(Float.init) + gain { withUnsafeBytes(of: x) { bytes.append(contentsOf: $0) } }
+        // Explicit Float($0): [UInt32].map(Float.init) resolves to Float.init(bitPattern: UInt32)!
+        for x in copyCFA(s).1.map({ Float($0) }) + gain { withUnsafeBytes(of: x) { bytes.append(contentsOf: $0) } }
         guard let wBuf = dev.makeBuffer(bytes: weights, length: weights.count * 4, options: .storageModeShared), let cmd = queue.makeCommandBuffer(), let enc = cmd.makeComputeCommandEncoder() else { return nil }
         enc.setBuffer(rawBuf, offset: rawOff, index: 0)
         bytes.withUnsafeBytes { enc.setBytes($0.baseAddress!, length: $0.count, index: 1) }
         enc.setBuffer(wBuf, offset: 0, index: 2)
         enc.setTexture(outTex, index: 0)
-        dispatch2D(enc, pXFilm, w, h)
+        dispatchTG16(enc, pXFilm, w, h)
         enc.endEncoding()
         if mipmapped, outTex.mipmapLevelCount > 1 { guard let blit = cmd.makeBlitCommandEncoder() else { return nil }; blit.generateMipmaps(for: outTex); blit.endEncoding() }
         cmd.commit(); cmd.waitUntilCompleted()
