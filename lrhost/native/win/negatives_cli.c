@@ -38,19 +38,17 @@ static int write_ppm(const char *path, const uint8_t *rgb, int w, int h, int bit
     }
     size_t wr = fwrite(be, 1, n * 2, f);
     free(be);
-    fclose(f);
-    return wr == n * 2;
+    return fclose(f) == 0 && wr == n * 2;
   } else {
     size_t n = (size_t)w * h * 3;
     size_t wr = fwrite(rgb, 1, n, f);
-    fclose(f);
-    return wr == n;
+    return fclose(f) == 0 && wr == n;
   }
 }
 
 #ifdef HAVE_TIFF
 static int write_tiff(const char *path, const void *rgb, int w, int h, int bits) {
-  TIFF *tif = TIFFOpen(path, "wb");
+  TIFF *tif = TIFFOpen(path, "w");
   if (!tif) return 0;
   TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, (uint32_t)w);
   TIFFSetField(tif, TIFFTAG_IMAGELENGTH, (uint32_t)h);
@@ -69,10 +67,38 @@ static int write_tiff(const char *path, const void *rgb, int w, int h, int bits)
       ok = 0; break;
     }
   }
+  if (!TIFFFlush(tif)) ok = 0;
   TIFFClose(tif);
   return ok;
 }
 #endif
+
+/* Dust and a hair on a plain sky must go; short bright ledges on a wall full of them must stay */
+static int dust_test(void) {
+  enum { N = 720 };
+  uint16_t *a = (uint16_t *)malloc(sizeof(uint16_t) * N * N * 4), *b = (uint16_t *)malloc(sizeof(uint16_t) * N * N * 4);
+  uint32_t rng = 7;
+  int left = 0, harm = 0, ok = a && b;
+  for (int y = 0; ok && y < N; y++) for (int x = 0; x < N; x++) {
+    int hair = abs(x - 200 - (y - 300) / 4) <= 1 && y >= 270 && y < 330, speck = hypotf((float)(x - 120), (float)(y - 480)) < 3.5f;
+    int ledge = x >= 420 && x < 600 && (x / 45) % 2 && y >= 200 && y < 520 && y % 36 < 5;
+    rng = rng * 1664525u + 1013904223u;
+    float grain = 1.f + .06f * ((float)(rng >> 16) / 65536.f - .5f), dark = hair || speck || ledge ? .45f : 1.f;
+    const float base[3] = {9000.f, 6000.f, 3000.f};
+    for (int c = 0; c < 3; c++) a[(y * N + x) * 4 + c] = (uint16_t)(base[c] * dark * grain);
+    a[(y * N + x) * 4 + 3] = (uint16_t)(ledge ? 2 : hair || speck);
+  }
+  NRDustStats st;
+  ok = ok && nr_dust_repair(a, b, N, N, .7f, 0, NULL, &st);
+  for (int i = 0; ok && i < N * N; i++) {
+    if (a[4 * i + 3] == 1 && b[4 * i + 1] < 5000) left++;
+    if (a[4 * i + 3] == 2 && b[4 * i + 1] != a[4 * i + 1]) harm++;
+  }
+  free(a); free(b);
+  if (!ok || left > 8 || harm) { fprintf(stderr, "FAIL: dust repair left %d dust pixels, changed %d wall pixels\n", left, harm); return 0; }
+  printf("PASS dust and hair repaired on sky, wall untouched\n");
+  return 1;
+}
 
 static int run_self_test(void) {
   printf("=== Negatives Film Lab 2.2 Native Engine Self-Test ===\n");
@@ -183,6 +209,7 @@ static int run_self_test(void) {
     fprintf(stderr, "FAIL: nr_dust_repair flat-field false positive (%d)\n", ds.mask_pixels);
     return 1;
   }
+  if (!dust_test()) return 1;
   NRHotRoll *hr = nr_hot_roll_begin(W, H);
   for (int k = 0; k < 4; k++) nr_hot_roll_add(hr, &S);
   int hat[16]; int8_t hsign[16];
@@ -253,18 +280,16 @@ static int develop_one(const char *in_path, const char *out_path, int look, int 
 
   if (do_flat) {
     NRFlat fl;
-    if (nr_flat_rebate(full, w, h, &fl)) {
-      nr_flat_apply(full, w, h, &fl);
+    if (nr_flat_rebate(full, w, h, &fl) && nr_flat_apply(full, w, h, &fl)) {
       printf("  Rebate flat-field: %d patches, RMSE %.4f -> %.4f\n", fl.patches, fl.rmse_before, fl.rmse_after);
-    }
+    } else fprintf(stderr, "Warning: Flat field unavailable for this frame.\n");
   }
   if (do_ca) {
     NRCA ca;
-    if (nr_ca_fit(full, w, h, &ca)) {
-      nr_ca_apply(full, full, w, h, &ca);
+    if (nr_ca_fit(full, w, h, &ca) && nr_ca_apply(full, full, w, h, &ca)) {
       printf("  Lateral CA (%d tiles): corners R-B [%.2f, %.2f, %.2f, %.2f] px corrected\n",
              ca.tiles_used, ca.corner_rb[0], ca.corner_rb[1], ca.corner_rb[2], ca.corner_rb[3]);
-    }
+    } else fprintf(stderr, "Warning: Chromatic aberration correction unavailable for this frame.\n");
   }
 
   /* Measure film on a downsampled half-float copy of the (optionally flat-fielded) image */
@@ -304,7 +329,7 @@ static int develop_one(const char *in_path, const char *out_path, int look, int 
     if (nr_dust_repair(full, full, w, h, dust_str, photo.bw, NULL, &ds)) {
       printf("  Dust/Hair repair: %d specks, %d hairs (%d px), %d edges protected\n",
              ds.speck_count, ds.hair_count, ds.mask_pixels, ds.rejected_edges);
-    }
+    } else fprintf(stderr, "Warning: Dust repair unavailable for this frame.\n");
   }
 
   /* Bake 97^3 high-precision export LUT & develop */

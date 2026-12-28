@@ -918,7 +918,7 @@ class NativeEngine(
         out.toByteArray()
     }.getOrNull()
 
-    suspend fun develop(id: Int, longEdge: Int?, space: ColorSpaceMode, bits: Int, channels: Int, sharpen: Double, best: Boolean = true): Pair<RawBitmap, RawInfo> {
+    suspend fun develop(id: Int, longEdge: Int?, space: ColorSpaceMode, bits: Int, channels: Int, sharpen: Double, best: Boolean = true, clean: Boolean = false): Pair<RawBitmap, RawInfo> {
         val st = photoState(id)
         val d = CompletableDeferred<Pair<RawBitmap, RawInfo>>()
         rawExec.execute {
@@ -935,7 +935,7 @@ class NativeEngine(
                 val plan = DevelopPlan(st.prof, st.neutral, st.settings, st.look, fine = true)
                 val bytes = withRaw(st.src.file) { h, _, _ ->
                     NativeBridge.nativeDevelop(
-                        h, FilmPrint.rawQuality(st.settings, best), intArrayOf(x0, y0, cw, ch), st.rot, outW, outH,
+                        h, FilmPrint.fileQuality(st.settings, best, clean), intArrayOf(x0, y0, cw, ch), st.rot, outW, outH,
                         sharpen.toFloat(), space.matrixFloat, space.curve, bits, channels,
                         plan.jniScalars, plan.jniInts,
                         plan.curve?.data, plan.main?.data, plan.rgb[0].data, plan.rgb[1].data, plan.rgb[2].data,
@@ -950,7 +950,7 @@ class NativeEngine(
 
     data class UltraHdrResult(val sdrRgba: ByteArray, val gainMapAlpha8: ByteArray, val w: Int, val h: Int, val gmW: Int, val gmH: Int, val info: RawInfo)
 
-    suspend fun developUltraHdr(id: Int, longEdge: Int?, space: ColorSpaceMode, sharpen: Double, best: Boolean = true): UltraHdrResult {
+    suspend fun developUltraHdr(id: Int, longEdge: Int?, space: ColorSpaceMode, sharpen: Double, best: Boolean = true, clean: Boolean = false): UltraHdrResult {
         val st = photoState(id)
         val d = CompletableDeferred<UltraHdrResult>()
         rawExec.execute {
@@ -967,7 +967,7 @@ class NativeEngine(
                 val plan = DevelopPlan(st.prof, st.neutral, st.settings, st.look, fine = true)
                 val res = withRaw(st.src.file) { h, _, _ ->
                     NativeBridge.nativeDevelopUltraHdr(
-                        h, FilmPrint.rawQuality(st.settings, best), intArrayOf(x0, y0, cw, ch), st.rot, outW, outH,
+                        h, FilmPrint.fileQuality(st.settings, best, clean), intArrayOf(x0, y0, cw, ch), st.rot, outW, outH,
                         sharpen.toFloat(), space.matrixFloat, space.curve,
                         plan.jniScalars, plan.jniInts,
                         plan.curve?.data, plan.main?.data, plan.rgb[0].data, plan.rgb[1].data, plan.rgb[2].data,

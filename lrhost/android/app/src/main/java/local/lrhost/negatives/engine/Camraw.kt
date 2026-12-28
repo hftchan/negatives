@@ -563,8 +563,9 @@ class DevelopPlan(val prof: CameraProfile, neutral: DoubleArray, settings: JSONO
     val jniInts: IntArray
 
     init {
-        val steps = if (fine) 97 else 33
-        val print = FilmPrint.of(settings)?.bake(steps)
+        val recipe = FilmPrint.of(settings)
+        val steps = if (fine) 97 else if (recipe != null && recipe.look == FilmPrint.Look.ACCURATE && !recipe.bw) 49 else 33
+        val print = recipe?.bake(steps)
         plain = print != null
         if (print != null) {
             val g = print.first

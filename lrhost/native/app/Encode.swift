@@ -13,6 +13,8 @@ enum Format: String, CaseIterable, Codable, Identifiable { case jpeg = "JPEG", h
   var depths: [Int] { self == .heic ? [8, 10] : [.png, .tiff, .jxl].contains(self) ? [8, 16] : [8] }; var lossy: Bool { [.jpeg, .heic, .jxl, .avif].contains(self) }
   static let available: [Format] = { let t = CGImageDestinationCopyTypeIdentifiers() as? [String] ?? []; return allCases.filter { $0 != .avif || t.contains("public.avif") } }() }
 struct ExportOptions: Codable, Equatable { var format = Format.jpeg, quality = 0.92, lossless = false, depth: [String: Int] = [:], space = Space.p3, long = 0, sharpen = 0.5, facts = true, compress = false, mask = false, naming = 0
+  var asScanned: Bool? // absent in options saved by older versions
+  var clean: Bool { get { asScanned != true } set { asScanned = !newValue } }
   var bits: Int { depth[format.rawValue] ?? format.depths.last! }
   static func load() -> ExportOptions { UserDefaults.standard.data(forKey: "export").flatMap { try? JSONDecoder().decode(ExportOptions.self, from: $0) } ?? ExportOptions() }; func store() { UserDefaults.standard.set(try? JSONEncoder().encode(self), forKey: "export") }
   func size(_ p: Photo) -> (Int, Int) { let (w, h) = p.pixels, m = max(w, h); if format == .dng || long == 0 || m <= long || m == 0 { return (w, h) }; let f = Double(long) / Double(m); return (Int((Double(w) * f).rounded()), Int((Double(h) * f).rounded())) } }
@@ -72,8 +74,8 @@ extension Model {
     let long: Int? = o.long == 0 ? nil : o.long
     // Zoom uses a one-pass full-sensor texture. Bayer has only one quality
     // setting. A high-quality X-Trans export must still use all three passes.
-    let quality = rawQuality(st.settings, best: best)
-    let zoom = (quality != 1 || st.info.period == 2) ? GPU.shared?.fullSensor(photoID, quality) : nil
+    let quality = fileQuality(st.settings, best: best, clean: o.clean), cleaned = quality >= NR_CLEAN && st.info.period == 6 // the lens and dust repairs run on the processor
+    let zoom = !cleaned && (quality != 1 || st.info.period == 2) ? GPU.shared?.fullSensor(photoID, quality) : nil
     let plan = Plan(st.prof, st.neutral, st.settings, st.look, fine: true)
     let b = box(st.settings), c = st.info.crop.map(Double.init)
     let x0 = Int(c[0] + b[0] * c[2]), y0 = Int(c[1] + b[1] * c[3])
@@ -87,7 +89,16 @@ extension Model {
       let t0 = ms()
       var srcTex: MTLTexture?, srcScale = SIMD3<Float>(1, 1, 1), mode = "gpu"
       // Heterogeneous scheduler: try GPU demosaic without blocking; if GPU is busy and CPU demosaic slot is free, run 6-core CPU in parallel!
-      if let zoom, zoom.tex.width == st.info.w, zoom.tex.height == st.info.h {
+      if cleaned {
+        // one at a time: this holds two full-size pictures
+        Model.cpuDemosaicLock.lock(); defer { Model.cpuDemosaicLock.unlock() }
+        if let done = (try? self.engine.withRaw(st.src.file, { h, _ -> (tex: MTLTexture, scale: SIMD3<Float>)? in
+          var w: Int32 = 0, k: Int32 = 0, sc: [Float] = [0, 0, 0]
+          guard let px = nr_raw_full(h.h, quality, &w, &k, &sc) else { return nil }
+          return gp.uploadDemosaiced(px, w: Int(w), h: Int(k), scale: sc)
+        })) ?? nil { srcTex = done.tex; srcScale = done.scale; mode = "clean" }
+        guard srcTex != nil else { return nil }
+      } else if let zoom, zoom.tex.width == st.info.w, zoom.tex.height == st.info.h {
         srcTex = zoom.tex; srcScale = zoom.scale; mode = "zoom"
       } else if let dm = (try? self.engine.withRawSensor(st.src.file, { s, _ in gp.tryDemosaicTexture(s, quality: quality, mipmapped: false) })) ?? nil {
         srcTex = dm.tex; srcScale = dm.scale; mode = "gpu"
@@ -168,7 +179,7 @@ extension Model {
         d = gpuData
       } else {
         let ch = o.format == .jxl && framing == Framing() ? 3 : 4
-        let (b, info) = try await engine.develop(i, long: o.long == 0 ? nil : o.long, space: o.space, bits: o.bits > 8 ? 16 : 8, channels: ch, sharpen: o.sharpen, best: best)
+        let (b, info) = try await engine.develop(i, long: o.long == 0 ? nil : o.long, space: o.space, bits: o.bits > 8 ? 16 : 8, channels: ch, sharpen: o.sharpen, best: best, clean: o.clean)
         d = try await engine.raw.run { try Encoder.encode(framing.apply(to: b, space: o.space), o, o.facts ? info : nil) }
       }
     }

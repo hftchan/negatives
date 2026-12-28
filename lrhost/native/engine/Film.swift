@@ -14,7 +14,7 @@ struct FilmPrint: Equatable {
   private(set) var v: [Double]
   init(_ p: NFPhoto) { var p = p; v = [Double](repeating: 0, count: Int(NF_VALUES)); nf_save(&p, &v) }
   init?(text: String) { v = text.split(separator: " ").map { Double($0) ?? .nan }; if v.count == Int(NF_FIRST) { v += [Double](repeating: 0, count: Int(NF_VALUES - NF_FIRST)) }; guard v.count == Int(NF_VALUES), photo != nil else { return nil } }
-  /// the newest sliders are left out while they are not used, so that older versions of the app can still read it
+  /// Omit unused trailing sliders in both recipe versions.
   var text: String { let n = v[Int(NF_FIRST)...].allSatisfy { $0 == 0 } ? Int(NF_FIRST) : v.count; return v[..<n].map { String(format: "%.6g", $0) }.joined(separator: " ") }
   var photo: NFPhoto? { var p = NFPhoto(); return nf_load(v, Int32(v.count), &p) != 0 ? p : nil }
   /// One print of every film that was learned from a whole roll (eight photos or more), out of all the prints in the library
@@ -56,9 +56,11 @@ struct FilmPrint: Equatable {
   // MARK: tables for the renderers
   /// camera colour -> density: the same for every photo
   static let curve = Table(raw: { nf_bake(nil, 0, nil, $0, nil) })
-  /// n: steps of the colour table. 33 while editing, 97 for files
+  /// n: steps of the colour table. 49 for colour Accurate, 33 for other previews, 97 for files
   func bake(_ n: Int) -> (gain: [Double], lut: [Float])? { guard var p = photo else { return nil }; var g = [Float](repeating: 0, count: 3), l = [Float](repeating: 0, count: 3 * n * n * n); nf_bake(&p, Int32(n), &g, nil, &l); return (g.map(Double.init), l) }
 }
+/// what a finished file gets on top (NR_CLEAN): fringes of the lens, dust and hairs. Prints made before version 2 stay as they were
+func fileQuality(_ s: Obj, best: Bool, clean: Bool) -> Int32 { let q = rawQuality(s, best: best); guard clean, let f = FilmPrint(settings: s), f.v[0] >= 2 else { return q }; return q + NR_CLEAN + (f.bw ? NR_GREY : 0) }
 /// which way full-size colour is made (nr_raw_full): the scanned-film way for Film Lab 2, else the usual one
 func rawQuality(_ s: Obj, best: Bool) -> Int32 { FilmPrint(settings: s).map { NR_FILM + Int32($0.detail.rounded()) } ?? (best ? 1 : 0) }
 extension Info { /// cameras with the sensor the colours were tuned on

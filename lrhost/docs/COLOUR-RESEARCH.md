@@ -1,6 +1,6 @@
 # Film Lab colour research
 
-Status: 28 December 2026. Built into the iPhone, iPad and Android apps as "Film Lab 2" (version 3.3). The older conversion stays available as "Classic".
+Status: 28 December 2026. Built into the iPhone, iPad and Android apps as "Film Lab 2" (version 3.4, engine 2.2). The older conversion stays available as "Classic".
 Everything below was measured unless it is marked **opinion** or **open**.
 
 ## Short version
@@ -159,6 +159,28 @@ Caveats:
 6. Film family detection separates Kodak consumer film from Japanese Fujifilm. It also calls Ektar and most Pro 400H "Kodak".
 7. Fogged, expired and cross-processed film is untested. Black and white is a manual switch.
 8. No real colour chart on film was ever tested. One photo of a chart on the same film, light and camera would settle more than any further simulation.
+
+## Film Lab 2.2, Macro Optics & Sensor Forensics
+
+After testing Film Lab 2 on real scans across masked C-41, unmasked experimental color stock (Harman Phoenix 200), and B&W silver negatives, several physical and platform issues were identified and resolved:
+
+1. **True-EV H&D Inversion (`native/c/film.c`):** Evaluating the inverse H&D lookup table at actual film density `I` (`ev = log2(table(M, I)) - log2(table(M, pivot))` with C1 toe extension) instead of shifting density before lookup cut grey-ramp sRGB error by 4.3x–51x across simulated stocks and eliminated milky shadows (`P1 = 36–50` dropped to `4–13` on dark/night scenes) while holding `0.0%` highlight clipping across all three looks via smooth hue-preserving shoulder roll-off.
+2. **ISO 18619 Paper Black-Point Compensation:** Precomputed paper Dmax/Dmin bounds neutralize Kodak Portra Endura and Fuji Crystal Archive dark-veil blue casts strictly in deep shadows without crushing bright saturated highlights, cutting Kodak/Fuji `FixPrint` and `FixGrey` error by `0.54–0.83 ΔE₀₀` while keeping `N = 33` LUT baking fast (~6–9 ms).
+3. **Recalibrated Sliders & Universal Stock Classification:** Exposure is calibrated to true `1.0 EV/stop`, Contrast/Highlights/Shadows/Blacks/Whites have smooth `C∞` curves (`blacks < 0` uses a logistic toe to avoid 33³ LUT overshoot), and rolls auto-classify across:
+   - **B&W silver negatives** (`chroma < 0.014`, 5.0 EV/D silver-halide curve; 0/77 false positives on color rolls, 4/4 B&W rolls detected),
+   - **Unmasked color negatives** (e.g. Harman Phoenix 200, detected via filter-invariant empirical density slope `axis[1] < 0.98`, working both with rebates and borderless, and immune to an 80B cyan backlight filter on masked C-41),
+   - **Masked C-41 / ECN-2 / Japanese Fujifilm** (full 16-term dye crosstalk unmixing).
+4. **Lens, dust and Scan Detail (`native/c/optics.c`):**
+   - **In every app, for finished files** ("Clean up film scans" in the export options, on by default; `nr_clean`): lens colour fringes and dust. The same C code runs on iPhone, iPad, Android and in the Windows converter (`--ca --dust 0.7`). It applies to Film Lab 2 prints from X-Trans cameras. The preview on screen does not show it.
+   - **Lens colour fringes:** measured on each photo from its own edges. Worst corner on ten London scans: 0.4 to 2.4 px before, 0.1 to 0.5 px after. Two darker scans had too few edges and one corner came out worse, so photos with under 3,000 usable places (26 MP) are left alone.
+   - **Dust and hairs:** only marks on a plain background (sky, wall, water) are repaired. An earlier version was tested on an empty test picture only and claimed no false repairs. On real scans it erased window ledges, clock hands and roof beams. Now the surroundings must be plain and a mark that is part of a pattern is left alone. On eight real scans every repaired mark that was looked at was dust or a hair. Dust on top of busy detail stays, on purpose.
+   - **Faulty pixels** are found on each photo on its own (`nr_hot`). A list for the whole roll (`nr_hot_roll`) and evening out the light source from the film edge (`nr_flat_rebate`, `--flat`) exist in the code, but no app uses the first and only the Windows converter offers the second.
+   - **Scan Detail** (`nr_xfilm_adaptive`, and Metal on Apple devices) works a little harder in the corners and limits halos beside edges.
+5. **Cross-Platform Fixes:**
+   - **iOS/iPadOS (`GPUPipeline.swift`, `GPU.swift`):** Fixed Swift `[UInt32].map(Float.init)` resolving to `Float.init(bitPattern: UInt32)` (which zeroed Metal `xfilm_k` black subtraction); fixed `DeviceBudget` so 6 GB Apple6 tablets (iPad Pro A12Z) are not forced into low-RAM conservative mode.
+   - **Android 17 (`negatives_jni.cpp`, `HardwareProfile.kt`):** Upgraded 3D LUT uploads to 16-bit unorm (`GL_RGBA16_EXT`) when supported and balanced native threads × export lanes for asymmetric big.LITTLE SoCs while keeping 16 KB ELF page alignment.
+   - **Windows 11 / Web (`lrhost/web/`, `lrhost/native/win/negatives_cli.c`):** Added WebGL2 `RGB32F` 3D LUTs, scaled desktop VRAM/RAM caches and reusable WASM worker lanes, plus a native AVX2/FMA multi-threaded CLI (`NegativesCLI-win64.exe`).
+6. **Pale yellows close to white:** blue dropped sharply (0.85 to 0.73 and back) along the one line where red equals green. The colour limit now also counts the channels below the brightness. Worst table error for files on 39 London scans: 2.9 before, 0.8 after; on the scan that failed the full check, 99 colours in 100 went from 3.7 to 0.7. Colour scores did not change (5.44 and 5.46).
 
 ## Limits on what we may claim or ship
 

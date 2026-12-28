@@ -179,7 +179,7 @@ object Exporter {
         }
 
         if (options.format == ExportFormat.ULTRA_HDR && Build.VERSION.SDK_INT >= 34) {
-            val uhdr = engine.developUltraHdr(photoEid, options.longEdge.takeIf { it > 0 }, options.space, options.sharpen, best)
+            val uhdr = engine.developUltraHdr(photoEid, options.longEdge.takeIf { it > 0 }, options.space, options.sharpen, best, options.clean)
             val cs = androidColorSpace(options.space)
             var sdrBmp = Bitmap.createBitmap(uhdr.w, uhdr.h, Bitmap.Config.ARGB_8888, true, cs)
             sdrBmp.copyPixelsFromBuffer(ByteBuffer.wrap(uhdr.sdrRgba))
@@ -216,7 +216,7 @@ object Exporter {
 
         val bits = options.bits
         val channels = if (options.format == ExportFormat.JXL || options.format == ExportFormat.TIFF) 3 else 4
-        val (rawBmp, info) = engine.develop(photoEid, options.longEdge.takeIf { it > 0 }, options.space, bits, channels, options.sharpen, best)
+        val (rawBmp, info) = engine.develop(photoEid, options.longEdge.takeIf { it > 0 }, options.space, bits, channels, options.sharpen, best, options.clean)
         val bmp = if (options.format == ExportFormat.JXL || options.format == ExportFormat.TIFF) applyFramingRaw(rawBmp, framing) else rawBmp
 
         when (options.format) {

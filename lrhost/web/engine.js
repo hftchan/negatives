@@ -33,7 +33,7 @@ export async function start(deps){
   const lua=s=>{const r=L.ccall('lr_eval','string',['string'],[s]);if(r[0]==='-')throw Error(r.slice(1));return r.slice(1)}
   lua('return assert(loadfile("/host/host.lua"))()')
   let steps=0,busyMs=0;const pump=()=>{timer=null;const t=performance.now(),w=+lua('return tostring(LR.step())');steps++;busyMs+=performance.now()-t;if(w>=0)timer=setTimeout(pump,w)},kick=()=>{clearTimeout(timer);timer=setTimeout(pump,0)}
-  const BIG=2200,SMALL=1100,FULL={CropLeft:0,CropRight:1,CropTop:0,CropBottom:1},KEEP=16,used=[],loading=new Map()
+  const BIG=2200,SMALL=1100,FULL={CropLeft:0,CropRight:1,CropTop:0,CropBottom:1},KEEP=(typeof navigator!=='undefined'&&(navigator.deviceMemory||4)>=8)?48:16,used=[],loading=new Map()
   /** The working picture (6 MB each) is kept for the photos used last and fetched again when needed, so a roll of 36 costs no more than 16. */
   const small=id=>{const p=photos[id-1],k=used.indexOf(id);if(k>=0)used.splice(k,1);used.push(id);while(used.length>KEEP){const o=photos[used.shift()-1];if(o)o.small=null}if(p.small)return null
     if(!loading.has(id))loading.set(id,Promise.resolve(deps.small?deps.small(p.file):deps.raw('pixels',p.file,SMALL)).then(m=>{p.small=m}).finally(()=>loading.delete(id)));return loading.get(id)},ready=async id=>{while(small(id))await loading.get(id)}

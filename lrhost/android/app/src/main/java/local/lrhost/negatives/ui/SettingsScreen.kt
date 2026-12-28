@@ -194,7 +194,7 @@ fun SettingsScreen(
                 }
                 InfoRow("Photos & Cache Used", if (usedBytes >= 0) formatBytes(usedBytes) else "Calculating…")
                 Text(
-                    "Negatives Android v3.3 · Target Android 17 (API 37) · OpenGL ES 3.2 + LibRaw + ImageMagick Q16 + libjxl + Ultra HDR",
+                    "Negatives Android v3.4 · Target Android 17 (API 37) · OpenGL ES 3.2 + LibRaw + ImageMagick Q16 + libjxl + Ultra HDR",
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

@@ -1,5 +1,6 @@
 // LibRaw: describe a raw file, average it down for the screen, compress its sensor data, or give every pixel its colour.
 #include "native.h"
+#include "optics.h"
 #include "libraw/libraw.h"
 #include <algorithm>
 #include <atomic>
@@ -223,22 +224,23 @@ int nr_bayer(const uint16_t *raw, int pitch, int w, int h, const unsigned char c
   nr_parallel(h, [](void *f, int y, int) { (*(decltype(row_job) *)f)(y); }, &row_job);
   return 1; }
 
-const uint16_t *nr_raw_full(NRRaw *H, int best, int *w, int *h, float scale[3]) {
-  NRSensor S;
+const uint16_t *nr_raw_full(NRRaw *H, int asked, int *w, int *h, float scale[3]) {
+  NRSensor S; const int best = asked & (NR_CLEAN - 1);
   if (nr_raw_sensor(H, &S)) {
-    if (H->full && H->full_best == best) {
+    if (H->full && H->full_best == asked) {
       *w = S.w; *h = S.h; memcpy(scale, S.scale, 12); return H->full;
     }
     if (!H->full) H->full = (uint16_t *)malloc((size_t)S.w * S.h * 8);
     if (H->full) {
       int ok = 0;
-      if (S.period == 6) ok = (best >= NR_FILM && nr_xfilm_adaptive(&S, (best - NR_FILM) / 100.f, 1, H->full)) || nr_xtrans(S.raw, S.pitch, S.w, S.h, S.cfa, S.black, S.mul, S.cam, best ? 3 : 1, H->full);
+      if (S.period == 6 && best >= NR_FILM && nr_xfilm_adaptive(&S, (best - NR_FILM) / 100.f, 1, H->full)) { ok = 1; if (asked & NR_CLEAN) nr_clean(H->full, S.w, S.h, (asked & NR_GREY) != 0, 0, 0); }
+      else if (S.period == 6) ok = nr_xtrans(S.raw, S.pitch, S.w, S.h, S.cfa, S.black, S.mul, S.cam, best ? 3 : 1, H->full);
       else if (S.period == 2) {
         unsigned char b2[2][2] = {{S.cfa[0][0], S.cfa[0][1]}, {S.cfa[1][0], S.cfa[1][1]}};
         unsigned k2[2][2] = {{S.black[0][0], S.black[0][1]}, {S.black[1][0], S.black[1][1]}};
         ok = nr_bayer(S.raw, S.pitch, S.w, S.h, b2, k2, S.mul, best, H->full);
       }
-      if (ok) { H->full_best = best; *w = S.w; *h = S.h; memcpy(scale, S.scale, 12); return H->full; }
+      if (ok) { H->full_best = asked; *w = S.w; *h = S.h; memcpy(scale, S.scale, 12); return H->full; }
       free(H->full); H->full = 0; H->full_best = -1;
     }
   }

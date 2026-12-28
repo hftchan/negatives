@@ -1,5 +1,4 @@
-// Film Lab 2.2 Final (Agent A — Colour & Darkroom Scientist, Round 2).
-// Prototype workspace only; do not edit tracked repo files yet.
+// Film Lab 2.2 negative conversion and print controls.
 #pragma GCC diagnostic ignored "-Wmissing-braces"
 #include <stddef.h>
 #include "film.h"
@@ -8,7 +7,7 @@
 #include <stdatomic.h>
 #include <stdlib.h>
 #include <string.h>
-_Static_assert(sizeof(NFPhoto) == (NF_VALUES - 1) * 4, "nf_load and nf_save walk the sliders as one row");
+_Static_assert(offsetof(NFPhoto, legacy) == (NF_VALUES - 1) * 4, "nf_load and nf_save walk the sliders as one row");
 
 #define TAU .12f
 #define HEAD 1.25f                                            // room above the film edge, so bare light does not clip into the picture
@@ -86,12 +85,8 @@ static inline float sat1(float x) { return 1 - expf(-(x > 0 ? x : 0) / TAU); }
 static inline float bend(const float *t, float x, float light) { float s = sat1(x); return (t[0] + light) * s + t[1] * x + t[2] * x * x; }
 static int varied(const float *g, float *tmp) { float m[3]; for (int c = 0; c < 3; c++) { for (int i = 0; i < NF_GRID; i++) tmp[i] = g[3 * i + c]; m[c] = pct(tmp, NF_GRID, .5f); } int n = 0; for (int i = 0; i < NF_GRID; i++) n += fabsf(g[3 * i] - m[0]) < .035f && fabsf(g[3 * i + 1] - m[1]) < .035f && fabsf(g[3 * i + 2] - m[2]) < .035f; return n < .7f * NF_GRID; }
 
-/* Film Lab 2.2 Final: Universal Stock/Emulsion Classification Helper.
-   Measures 90th-percentile chromatic residual (R/B against G), green density span, and raw G-vs-R slope (bR).
-   - B&W negatives (all 4 real rolls, 48/48 frames): residual in [0.0010, 0.0112].
-   - Color negatives (77 London + 12 Phoenix + 6 Fuji-test + 48 Bench): residual >= 0.0172.
-   - Unmasked color (Phoenix 200, bordered OR borderless crop): R/B in [0.85, 0.87] AND bR < 0.98.
-   - Masked C-41 (even borderless crops): R/B >= 2.79. */
+/* Estimate chroma from the 90th percentile residual of red and blue
+   against green, the green density span and the green versus red slope. */
 static float frame_chroma(const float *g, float *span_out, float *bR_out) {
   double sx = 0, sy[2] = {0}, sxx = 0, sxy[2] = {0}, srr = 0; int n = 0;
   float vg[NF_GRID], res[NF_GRID];
@@ -178,7 +173,7 @@ static float apart(const float *a, const float *b) { float s = 0; for (int k = 1
 #define FEW 6
 static void few(const float *G, const int *idx, int n, const NDFew *F, const float *known, float *axis, float *light) {
   enum { M = 6 + 2 * FEW }; float p[6]; double Pi[6][6] = {{0}}, th[M], sig = .2, med = 0; const double K = 50000. / NF_GRID;
-  for (int i = 0; i < 6; i++) { p[i] = known ? known[i] : (float)F->mean[i]; for (int j = 0; j < 6; j++) Pi[i][j] = known ? (i == j) / (.03 * .03) : F->sure[6 * i + j]; }
+  for (int i = 0; i < 6; i++) { p[i] = known ? known[i] : (float)F->mean[i]; for (int j = 0; j < 6; j++) Pi[i][j] = known ? (i == j) / (.01 * .01) : F->sure[6 * i + j]; }
   float (*blue)[NF_GRID] = malloc(sizeof(float) * NF_GRID * n); memcpy(axis, p, sizeof p); memset(light, 0, sizeof(float) * 2 * n); if (!blue) return;
   for (int k = 0; k < n; k++) { const float *g = G + (size_t)idx[k] * 3 * NF_GRID; for (int i = 0; i < NF_GRID; i++) { blue[k][i] = bend(p + 3, g[3 * i + 2], 0) - bend(p, g[3 * i], 0); med += blue[k][i] / NF_GRID / n; } }
   for (int i = 0; i < M; i++) th[i] = i < 6 ? p[i] : 0;
@@ -202,7 +197,7 @@ void nf_roll_known(const float *G, const unsigned char *use, int n, const NFPhot
   R->model = cam * 3 + fam; free(idx); free(lt);
 }
 
-/* ---- one photo (Film Lab 2.2 Final: True H&D inversion, ISO 18619 BPC, calibrated sliders) ---- */
+/* ---- one photo (Film Lab 2.2 Final: True H&D inversion, black point compensation, calibrated sliders) ---- */
 static inline float table(const NDModel *m, float x) {
   const float *X = m->x, *Y = m->y;
   if (x <= X[1]) return Y[1] * expf(fmaxf((x - X[1]) * 28.f, -20.f));
@@ -254,13 +249,16 @@ void nf_expose(const float *g, NFPhoto *p) {
   float ev_piv = .5f * (lo_c + hi);
   // Highlight headroom guard for small intense light sources / skylights
   if (hi995 - ev_piv > 3.20f / f) ev_piv = fmaxf(ev_piv, hi995 - 3.35f / f);
+  // Opaque film holders can dominate the densest percentiles. Limit their
+  // influence before the separate low-key adjustment.
+  ev_piv = fminf(ev_piv, md + 1.5f);
   // Low-key / night preservation (keeps night skies & moody interiors dark while gently lifting normal daylight midtones)
   float skew = (md - lo_c) / span;
   float lk = cl((.38f - skew) / .16f, 0.f, 1.f);
   float near_base = cl((ev_base + 1.5f - lo_c) / 1.2f, 0.f, 1.f);
   float dark_scene = lk * near_base;
   ev_piv += 1.05f * dark_scene;
-  // Subtle +0.08 EV daylight midtone pop on well-exposed non-low-key frames (keeps 9184/9240/9200 lively without blowing highlights)
+  // Subtle +0.08 EV daylight midtone pop on well-exposed non-low-key frames
   if (!p->bw) ev_piv -= .08f * (1.f - dark_scene);
 
   p->range = f;
@@ -272,19 +270,27 @@ static inline float bpc_toe(float y, float alpha, float s_knee) {
   return y > 0 ? y * (1.f - alpha * expf(-y / s_knee)) : 0.f;
 }
 static void gamut(float *o) { float Y = fmaxf(o[0] * LUMA[0] + o[1] * LUMA[1] + o[2] * LUMA[2], 1e-6f), m = fminf(o[0], fminf(o[1], o[2])); if (m < 0) { float f = Y / fmaxf(Y - m, 1e-6f); for (int c = 0; c < 3; c++) o[c] = Y + (o[c] - Y) * f; } }
+/* How far a colour reaches towards the edge of what a screen can show: its brightest channel, without the corner a plain maximum has
+   where red and green change places. At that corner red and green are nearly the brightness itself, so the channels BELOW it count a
+   little too; otherwise blue drops sharply along one line of pale yellows, which no table can follow and an eye can see. Never less than
+   the plain maximum */
+#ifndef REACH
+#define REACH .3f
+#endif
+static float brightest(const float *o, float Y) { float s = 0; for (int c = 0; c < 3; c++) { float d = o[c] - Y; if (d < 0) d *= -REACH; d *= d; s += d * d; } return Y + sqrtf(sqrtf(s)); }
 /* Smooth hue-preserving highlight shoulder above hi_roll: prevents harsh single-channel 255 clipping on bright yellow petals & skylights while leaving o <= hi_roll untouched */
 static void highlight_roll(float *o, float hi_roll) {
-  float mx = fmaxf(o[0], fmaxf(o[1], o[2]));
+  float mx = brightest(o, o[0] * LUMA[0] + o[1] * LUMA[1] + o[2] * LUMA[2]);
   if (mx <= hi_roll) return;
-  float Y = cl(o[0] * LUMA[0] + o[1] * LUMA[1] + o[2] * LUMA[2], 0.f, .995f);
-  float m_new = hi_roll + (.995f - hi_roll) * tanhf((mx - hi_roll) / (1.f - hi_roll));
-  if (Y > m_new) {
-    float s = m_new / fmaxf(mx, 1e-6f);
-    for (int c = 0; c < 3; c++) o[c] *= s;
-  } else {
-    float t = cl((m_new - Y) / fmaxf(mx - Y, 1e-6f), 0.f, 1.f);
-    for (int c = 0; c < 3; c++) o[c] = Y + (o[c] - Y) * t;
-  }
+  // Map luminance and peak through the same smooth shoulder. Switching
+  // from desaturation to RGB scaling at a threshold creates a discontinuity
+  // that shows up as false colour even in a dense export LUT.
+  float Y = cl(o[0] * LUMA[0] + o[1] * LUMA[1] + o[2] * LUMA[2], 0.f, mx);
+  float span = .995f - hi_roll;
+  float peak = hi_roll + span * tanhf((mx - hi_roll) / span);
+  float grey = Y <= hi_roll ? Y : hi_roll + span * tanhf((Y - hi_roll) / span);
+  float t = cl((peak - grey) / fmaxf(mx - Y, 1e-6f), 0.f, 1.f);
+  for (int c = 0; c < 3; c++) o[c] = grey + (o[c] - Y) * t;
 }
 static float bump(float h, float c, float w) { float d = fabsf(h - c); if (d > (float)M_PI) d = 2 * (float)M_PI - d; d /= w; return d >= 1 ? 0 : (1 - d * d) * (1 - d * d); }
 
@@ -348,7 +354,14 @@ static void natural(const NFPhoto *p, float *o) {
 }
 static float exp10_(float x) { return expf(2.302585093f * cl(x, -6.f, 6.f)); }
 
+#include "film_v1.h"
+
 void nf_colour(const NFPhoto *p, const float d[3], float o[3]) {
+  if (p->legacy) {
+    v1_nf_colour(p, d, o);
+    for (int c = 0; c < 3; c++) if (!isfinite(o[c])) o[c] = 0.f;
+    return;
+  }
   const NDModel *M = model(p); float X[3];
   if (p->bw) { float g = .3f * d[0] + .6f * d[1] + .1f * d[2]; X[0] = X[1] = X[2] = g; } else straight(p, d, X);
   float I = (X[0] + X[1] + X[2]) / 3.f;
@@ -419,16 +432,21 @@ void nf_colour(const NFPhoto *p, const float d[3], float o[3]) {
     float n = 1.45f, Y = fmaxf(o[0] * LUMA[0] + o[1] * LUMA[1] + o[2] * LUMA[2], 1e-6f);
     float y_raw = soft(Y, n);
     float y = bpc_toe(y_raw, .85f, .032f);
-    float hp[3], mx = 0;
-    for (int c = 0; c < 3; c++) { hp[c] = o[c] * y / Y; mx = fmaxf(mx, hp[c]); }
-    if (mx > 1) { float t = cl((1 - y) / fmaxf(mx - y, 1e-6f), 0, 1); for (int c = 0; c < 3; c++) hp[c] = y + (hp[c] - y) * t; }
+    float hp[3];
+    for (int c = 0; c < 3; c++) hp[c] = o[c] * y / Y;
+    float mx = brightest(hp, y);
+    // A soft chroma limit avoids a sharp kink when a single channel
+    // crosses white between neighbouring LUT entries.
+    float a = fmaxf(mx - y, 0.f) / fmaxf(1.f - y, 1e-6f);
+    float t = 1.f / cbrtf(1.f + a * a * a);
+    for (int c = 0; c < 3; c++) hp[c] = y + (hp[c] - y) * t;
     float toe_scale = y / fmaxf(y_raw, 1e-7f);
     for (int c = 0; c < 3; c++) o[c] = .65f * hp[c] + .35f * soft(o[c], n) * toe_scale;
     highlight_roll(o, .935f);
     for (int c = 0; c < 3; c++) o[c] = plain[c] = cl(o[c], 0.f, 1.f);
   }
 
-  // --- Paper Print Looks (ISO 18619 Luminance-Preserving BPC + Paper-White Normalization + Smooth Highlight Shoulder) ---
+  // --- Paper Print Looks (Luminance-based black point compensation + Paper-White Normalization + Smooth Highlight Shoulder) ---
   if (mix < 1.f) {
     paper_init_bounds();
     int is_fuji = p->look == NF_LOOK_FUJI;
@@ -506,20 +524,21 @@ static const Style STYLE[2][NF_STYLES] = {{
   {"Selenium", 0, .15f, 0, 0, -.15f, 0, .18f, -.12f, 0, 0, 0, 0, .35f},
   {"Cold", 0, .10f, 0, .10f, 0, -.60f, -.20f, -.50f, -.25f}}};
 const char *nf_style_name(int bw, int i) { return i < 0 || i >= NF_STYLES ? NULL : STYLE[!!bw][i].name; }
-void nf_style(NFPhoto *p, int i) { if (i < 0 || i >= NF_STYLES) return; const Style *s = &STYLE[!!p->bw][i]; float light = p->lightAmount, detail = p->detail; NFPhoto q = *p; q.contrast = q.highlights = q.shadows = q.blacks = q.warmth = q.tint = 0; memset(&q.shadowWarmth, 0, sizeof q - offsetof(NFPhoto, shadowWarmth)); q.lightAmount = light; q.detail = detail;
+void nf_style(NFPhoto *p, int i) { if (i < 0 || i >= NF_STYLES) return; const Style *s = &STYLE[!!p->bw][i]; float light = p->lightAmount, detail = p->detail; NFPhoto q = *p; q.contrast = q.highlights = q.shadows = q.blacks = q.warmth = q.tint = 0; memset(&q.shadowWarmth, 0, offsetof(NFPhoto, legacy) - offsetof(NFPhoto, shadowWarmth)); q.lightAmount = light; q.detail = detail;
   q.look = s->look; q.contrast = s->contrast; q.highlights = s->highlights; q.shadows = s->shadows; q.blacks = s->blacks; q.warmth = s->warmth; q.tint = s->tint; q.shadowWarmth = s->shadowWarmth; q.highlightWarmth = s->highlightWarmth; q.saturation = s->saturation; q.lookLess = s->lookLess; q.whites = s->whites; q.shadowTint = s->shadowTint; q.highlightTint = s->highlightTint; *p = q; }
-int nf_match(NFPhoto *p, const NFPhoto *from) { int same = p->model == from->model && !memcmp(p->axis, from->axis, sizeof p->axis); NFPhoto q = *from; memcpy(q.rim, p->rim, sizeof q.rim); memcpy(q.axis, p->axis, sizeof q.axis); q.model = p->model;
-  if (!same) { q.light[0] = p->light[0]; q.light[1] = p->light[1]; q.pivot = p->pivot; q.range = p->range; } *p = q; return same; }
+int nf_match(NFPhoto *p, const NFPhoto *from) { int same = p->legacy == from->legacy && p->model == from->model && !memcmp(p->axis, from->axis, sizeof p->axis); NFPhoto q = *from; memcpy(q.rim, p->rim, sizeof q.rim); memcpy(q.axis, p->axis, sizeof q.axis); q.model = p->model;
+  if (!same) { q.legacy = p->legacy; q.light[0] = p->light[0]; q.light[1] = p->light[1]; q.pivot = p->pivot; q.range = p->range; } *p = q; return same; }
 int nf_load(const double *v, int n, NFPhoto *p) {
-  memset(p, 0, sizeof *p); if (!v || (n != NF_FIRST && n != NF_VALUES) || v[0] != 1) return 0; for (int i = 0; i < n; i++) if (!(fabs(v[i]) < 1e6)) return 0;
+  memset(p, 0, sizeof *p); if (!v || (n != NF_FIRST && n != NF_VALUES) || (v[0] != 1 && v[0] != NF_VERSION)) return 0; for (int i = 0; i < n; i++) if (!(fabs(v[i]) < 1e6)) return 0;
   if (v[12] < 0 || v[12] > 5 || v[12] != (int)v[12] ||
       v[13] < 0 || v[13] >= NF_LOOKS || v[13] != (int)v[13] ||
       (v[14] != 0 && v[14] != 1) || fabs(v[15]) >= 20 || v[17] <= .1 || v[17] >= 10) return 0;
   for (int i = 0; i < 3; i++) p->rim[i] = (float)v[1 + i]; for (int i = 0; i < 6; i++) p->axis[i] = (float)v[4 + i]; p->light[0] = (float)v[10]; p->light[1] = (float)v[11];
+  p->legacy = v[0] == 1;
   p->model = (int)v[12]; p->look = (int)v[13]; p->bw = (int)v[14]; float *f = &p->exposure; for (int i = 15; i < n; i++) f[i - 15] = (float)v[i]; return p->rim[0] > 0 && p->rim[1] > 0 && p->rim[2] > 0;
 }
 void nf_save(const NFPhoto *p, double *v) {
-  v[0] = 1; for (int i = 0; i < 3; i++) v[1 + i] = p->rim[i]; for (int i = 0; i < 6; i++) v[4 + i] = p->axis[i]; v[10] = p->light[0]; v[11] = p->light[1];
+  v[0] = p->legacy ? 1 : NF_VERSION; for (int i = 0; i < 3; i++) v[1 + i] = p->rim[i]; for (int i = 0; i < 6; i++) v[4 + i] = p->axis[i]; v[10] = p->light[0]; v[11] = p->light[1];
   v[12] = p->model; v[13] = p->look; v[14] = p->bw; const float *f = &p->exposure; for (int i = 15; i < NF_VALUES; i++) v[i] = f[i - 15];
 }
 
@@ -590,7 +609,7 @@ static void one_film(const NFScan *s, int cam, int n, const NFPhoto *known, int 
     memcpy(p->rim, e[i].rim, sizeof p->rim);
     memcpy(p->axis, R.axis, sizeof p->axis);
     p->light[0] = l[2 * i]; p->light[1] = l[2 * i + 1];
-    p->model = R.model; p->bw = is_bw; p->lightAmount = is_bw ? 0.f : .5f;
+    p->model = R.model; p->bw = is_bw; p->lightAmount = .5f;
     nf_expose(g + (size_t)i * NF_GRID * 3, p);
   }
   free(e); free(g); free(l);

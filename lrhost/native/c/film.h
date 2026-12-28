@@ -29,6 +29,7 @@ typedef struct {
   float lookLess;                                           // 0..1: how much of the paper's own character is left out
   float whites, shadowTint, highlightTint;                  // -1..1: faded or glowing whites; green to magenta in only the dark or bright part
   float detail;                                             // -1..: how much lens blur is taken out of a full-size picture, 0.7 * (1 + detail). Not colour: used by raw.cpp
+  int legacy;                                              // v1 recipes retain the density-based renderer
 } NFPhoto;
 /* im: half-float RGBA camera colour, uncropped */
 int nf_edge(const uint16_t *im, int w, int h, NFEdge *out);
@@ -52,7 +53,8 @@ int nf_scan(const uint16_t *im, int w, int h, const float *crop, NFScan *out);
 int nf_film(const NFScan *s, const int *camera, int n, NFPhoto *out, int *film);
 /* the same, remembering: known holds one photo of every film learned before from eight photos or more */
 int nf_film_known(const NFScan *s, const int *camera, int n, const NFPhoto *known, int nk, NFPhoto *out, int *film);
-/* The same thing as a row of numbers, which is how it is stored and synced: [0] = 1 (version), then the fields of NFPhoto in order */
+/* The same thing as a row of numbers, which is how it is stored and synced: [0] is the renderer version, then the fields through detail */
+#define NF_VERSION 2
 #define NF_VALUES 36
 #define NF_FIRST 31                                          // the first version had no more than this; the rest is 0 then
 int nf_load(const double *v, int n, NFPhoto *p);                 // 0 = not one of ours

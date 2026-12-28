@@ -195,13 +195,14 @@ func precondition(_ ok: @autoclosure () throws -> Bool, _ what: String = "", lin
       var wire: Obj = ["ToneCurvePV2012": .arr([0, 0, 255, 255]), "ToneCurvePV2012Red": .arr([0, 255, 12.3, 250.1, 255, 0.4]), "ToneCurvePV2012Green": .arr([0, 254.9, 255, 0]), "ToneCurvePV2012Blue": .arr([0, 255, 128, 100.2, 255, 0]), "NegativesFilm": .str("269793 " + shared)]
       precondition(FilmPrint(settings: wire)?.text == shared && FilmPrint(text: shared)!.film == "Kodak film", "the shared edit"); FilmPrint(text: shared)!.write(to: &wire); precondition(wire["NegativesFilm"]?.string == "269793 " + shared)
       let newer = shared + " 0.4 -0.5 0.1 -0.2 0.25"; precondition(FilmPrint(text: newer)?.text == newer && FilmPrint(text: newer)![.highlightTint] == -0.2 && FilmPrint(text: shared + " 0 0 0 0 0")?.text == shared && FilmPrint(text: shared + " 0") == nil, "the newest sliders")
-      for (index, bad) in [(1, "0"), (12, "-1"), (12, "6"), (13, "0.5"), (14, "2"), (15, "20"), (17, "0"), (18, "NaN")] {
+      for (index, bad) in [(0, "3"), (1, "0"), (12, "-1"), (12, "6"), (13, "0.5"), (14, "2"), (15, "20"), (17, "0"), (18, "NaN")] {
         var fields = shared.components(separatedBy: " ")
         fields[index] = bad
         precondition(FilmPrint(text: fields.joined(separator: " ")) == nil, "invalid print field \(index)")
       }
       let (prints, films) = filmPrints([(scan, 1), (scan, 1), (scan, 0)])
       precondition(prints.count == 3 && films == [0, 0, 1], "another camera is another film")
+      precondition(prints[0].v[0] == 2 && FilmPrint(text: shared)!.v[0] == 1, "recipe versions")
       var q = prints[0]; q.look = .kodak; q[.warmth] = 0.25; q[.exposure] = -0.5
       let again = FilmPrint(text: q.text)!; precondition(again.text == q.text && again.look == .kodak && abs(again[.warmth] - 0.25) < 1e-6)
       var other = prints[1]; other.copyLook(from: q); precondition(other[.exposure] == -0.5 && other.look == .kodak && other.v[1...3] == prints[1].v[1...3] && other.v[16] == prints[1].v[16])
@@ -213,7 +214,7 @@ func precondition(_ ok: @autoclosure () throws -> Bool, _ what: String = "", lin
       let own = try JSONDecoder().decode(SliderPreset.self, from: JSONEncoder().encode(styled.preset(named: "Mine"))); var worn = prints[1]; worn.apply(own); precondition(own.isFilmStyle && !preset.isFilmStyle && worn.look == .kodak && worn[.lookLess] == styled[.lookLess] && worn[.exposure] == 0 && worn[.light] == 0.5 && worn.v[16] == prints[1].v[16], "the user's own style")
       styled.style(0); styled[.exposure] = 0; styled.detail = FilmPrint.usualDetail; precondition(styled.text.split(separator: " ").count == 31)
       var near = prints[1]; near[.warmth] = 0.125; var like = near; like[.exposure] = 0.75; precondition(near.match(like) && near[.exposure] == like[.exposure] && near.v[1...3] == prints[1].v[1...3]); var far = prints[2]; precondition(!far.match(like) && far.v[4...12] == prints[2].v[4...12] && far.v[16] == prints[2].v[16] && far[.warmth] == like[.warmth], "match")
-      var toned = prints[1]; toned[.warmth] = 0.5; toned.bw = true; precondition(toned[.warmth] == 0); toned.style(4); let sepia = toned.bake(9)!.lut, plainBW = { var p = toned; p.style(0); return p.bake(9)!.lut }(); let at = 3 * (4 * 81 + 4 * 9 + 4); precondition(abs(plainBW[at] - plainBW[at + 2]) < 1e-3 && sepia[at] > sepia[at + 2] + 0.02, "toning")
+      var toned = prints[1]; toned.bw = false; toned[.warmth] = 0.5; toned.bw = true; precondition(toned[.warmth] == 0); toned.style(4); let sepia = toned.bake(9)!.lut, plainBW = { var p = toned; p.style(0); return p.bake(9)!.lut }(); let at = 3 * (4 * 81 + 4 * 9 + 4); precondition(abs(plainBW[at] - plainBW[at + 2]) < 1e-3 && sepia[at] > sepia[at + 2] + 0.02, "toning")
       print("PASS Film Lab 2 styles, own styles, match, toning")
       // Scan Detail: which way full-size colour is made, flat colour exact whatever the pattern's place, uneven pixels evened, and the whole file goes through
       var asked = FULL; prints[0].write(to: &asked); precondition(rawQuality(asked, best: true) == NR_FILM + 70 && rawQuality(FULL, best: true) == 1 && rawQuality(FULL, best: false) == 0)
@@ -221,12 +222,16 @@ func precondition(_ ok: @autoclosure () throws -> Bool, _ what: String = "", lin
       try filmDetail(args[1])
       // a film learned from a whole roll is remembered for a single photo of it; another camera, or too few photos, is not
       let whole = filmPrints([(NFScan, Int32)](repeating: (scan, 1), count: 9)).prints, library = whole.map(\.text), known = FilmPrint.films(library + [q.text])
+      if whole[0].bw {
+        precondition(known.isEmpty && whole.allSatisfy { $0.bw }, "monochrome excluded from colour calibration")
+      } else {
       precondition(known.count == 1 && known[0].v[4...9] == FilmPrint(text: library[0])!.v[4...9] && FilmPrint.films(Array(library.prefix(7))).isEmpty)
       let alone = filmPrints([(scan, 1)]).prints[0], helped = filmPrints([(scan, 1)], known: known).prints[0]
       func off(_ a: FilmPrint) -> Double { zip(a.v[4...9], whole[0].v[4...9]).map { abs($0 - $1) }.max()! }
       if !(off(helped) < off(alone)) { print("film memory: edges \(edges), whole \(whole[0].text), alone \(alone.text), helped \(helped.text)"); fflush(stdout) }
       precondition(edges == 0 || off(helped) < off(alone), "film memory"); precondition(filmPrints([(scan, 0)], known: known).prints[0] == filmPrints([(scan, 0)]).prints[0])
       print(String(format: "PASS film memory: %.3f from the whole roll instead of %.3f", off(helped), off(alone)))
+      }
       var s = FULL; s.merge(FilmLab.developSettings(for: FilmLab.Recipe(analysis: analysis))); let older = Plan(prof, neutral, s, nil); prints[0].write(to: &s)
       precondition(!older.plain && Plan(prof, neutral, s, nil).plain)
       let stored = try J(parse: J.obj(s).text).object!; precondition(FilmPrint(settings: stored) == FilmPrint(text: prints[0].text), "settings survive storage")
@@ -243,7 +248,7 @@ func precondition(_ ok: @autoclosure () throws -> Bool, _ what: String = "", lin
           if e > all.max() ?? 0 { spot = "density \(d), wanted \(want)" }; all.append(e) } } }
         all.sort(); let mean = all.reduce(0, +) / Float(all.count), most = all[all.count * 99 / 100], worst = all.last!
         print(String(format: "  look %d, %@: average colour error %.2f, 99 in 100 below %.2f, worst %.2f at ", look.rawValue, fine ? "files" : "screen", mean, most, worst) + spot)
-        precondition(mean < (fine ? 0.5 : 1) && most < (fine ? 3 : 6), "the largest errors sit where a colour leaves the screen's range") } }
+        precondition(mean < (fine ? 0.5 : 1) && most < (fine ? 3 : 6), "the largest errors sit where a colour leaves the screen's range: \(p.text)") } }
       let t1 = Date().timeIntervalSinceReferenceDate; for _ in 0..<20 { _ = Plan(prof, neutral, s, nil) }; print(String(format: "PASS Film Lab 2: %d film edges, %@, storage, fallback, tables (%.1f ms per change)", edges, prints[0].film, (Date().timeIntervalSinceReferenceDate - t1) * 50))
     }
 
@@ -321,9 +326,14 @@ func filmDetail(_ path: String) throws {
   let both = raw.withUnsafeBufferPointer { p -> Int32 in s.raw = p.baseAddress; return nr_hot(&s, &at, &good, 16) }
   precondition(both == 2 && Int(at[1]) == 500 * w + 500 && good[1] > 0, "dead pixel correction")
   var json = [CChar](repeating: 0, count: 4096); guard let r = nr_raw_open(path, &json, 4096) else { throw Fail("open") }; defer { nr_raw_close(r) }
-  var a: Int32 = 0, b: Int32 = 0, sc: [Float] = [0, 0, 0]; let t0 = Date(); guard let film = nr_raw_full(r, NR_FILM + 70, &a, &b, &sc) else { throw Fail("film") }; let t1 = Date(), n = Int(a) * Int(b); var mean = [0.0, 0, 0]; for i in stride(from: 0, to: n, by: 7) { for k in 0..<3 { mean[k] += Double(film[4 * i + k]) } }
+  var a: Int32 = 0, b: Int32 = 0, sc: [Float] = [0, 0, 0]; let t0 = Date(); guard let film = nr_raw_full(r, NR_FILM + 70, &a, &b, &sc) else { throw Fail("film") }; let t1 = Date(), n = Int(a) * Int(b); var mean = [0.0, 0, 0]; for i in 0..<n { for k in 0..<3 { mean[k] += Double(film[4 * i + k]) } }
   var q = NRSensor(); precondition(nr_raw_sensor(r, &q) == 1); var plain = [0.0, 0, 0], count = [0.0, 0, 0]; let cfa = withUnsafeBytes(of: q.cfa) { Array($0) }, black = withUnsafeBytes(of: q.black) { Array($0.bindMemory(to: UInt32.self)) }, mul = [q.mul.0, q.mul.1, q.mul.2].map(Double.init)
-  for y in 0..<Int(b) { let row = q.raw + y * Int(q.pitch); for x in stride(from: y % 7, to: Int(a), by: 7) { let k = y % 6 * 6 + x % 6, c = Int(cfa[k]); plain[c] += (Double(row[x]) - Double(black[k])) * mul[c]; count[c] += 1 } }
-  for k in 0..<3 { let off = mean[k] / Double((n + 6) / 7) / (plain[k] / count[k]) - 1; precondition(abs(off) < 0.001, "the average must be the sensor's own: colour \(k) off by \(off)") }
+  for y in 0..<Int(b) { let row = q.raw + y * Int(q.pitch); for x in 0..<Int(a) { let k = y % 6 * 6 + x % 6, c = Int(cfa[k]); plain[c] += (Double(row[x]) - Double(black[k])) * mul[c]; count[c] += 1 } }
+  for k in 0..<3 { let off = mean[k] / Double(n) / (plain[k] / count[k]) - 1; precondition(abs(off) < 0.001, "the average must be the sensor's own: colour \(k) off by \(off)") }
   print(String(format: "PASS Scan Detail: %d pattern places, evening %.3f to %.3f, average exactly the sensor's, %.1f s", made, lo, hi, t1.timeIntervalSince(t0)))
+  // the clean-up for finished files: small changes only, and the plain picture comes back when it is asked for
+  let t2 = Date(); guard let tidy = nr_raw_full(r, NR_FILM + 70 + NR_CLEAN, &a, &b, &sc) else { throw Fail("clean") }; var after = [0.0, 0, 0]; for i in 0..<n { for k in 0..<3 { after[k] += Double(tidy[4 * i + k]) } }; let t3 = Date()
+  for k in 0..<3 { precondition(abs(after[k] / mean[k] - 1) < 0.002, "clean-up changed colour \(k): \(after[k] / mean[k])") }
+  guard let again = nr_raw_full(r, NR_FILM + 70, &a, &b, &sc) else { throw Fail("film") }; var back = 0.0; for i in 0..<n { back += Double(again[4 * i + 1]) }; precondition(back == mean[1], "plain picture after a clean one")
+  print(String(format: "PASS clean-up of finished files: average within 0.2%%, %.1f s with colour", t3.timeIntervalSince(t2)))
 }

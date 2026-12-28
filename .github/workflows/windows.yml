@@ -58,6 +58,7 @@ jobs:
           # Bundle required MSYS2 UCRT64 runtime DLLs so NegativesCLI runs standalone on Windows 11
           mkdir -p dist/NegativesCLI-win64
           cp dist/NegativesCLI-win64.exe dist/NegativesCLI-win64/
+          cp "lrhost/native/win/Develop photos.bat" dist/NegativesCLI-win64/
           for dll in $(ldd dist/NegativesCLI-win64.exe | awk '/\/ucrt64\/bin\//{print $3}'); do
             cp "$dll" dist/NegativesCLI-win64/
           done

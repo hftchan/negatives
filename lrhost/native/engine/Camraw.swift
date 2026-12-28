@@ -147,7 +147,7 @@ func calibration(_ s: Obj) -> M3? { var m: M3 = [1, 0, 0, 0, 1, 0, 0, 0, 1], any
 /// Everything the renderers need for one photo's settings
 final class Plan { let n: [Double], M: M3, e: Double, main: Table?, rgb: [Table], sat: Double, prof: Profile, plain: Bool, look: Look?, amount: Double, to: M3, from: M3
   init(_ p: Profile, _ neutral: [Double], _ s: Obj, _ look: Look?, fine: Bool = false) { prof = p
-    if let f = FilmPrint(settings: s), case let steps = fine ? 97 : 33, let b = f.bake(steps) { // Film Lab 2: camera colour -> density -> one colour table. The camera profile is not used
+    if let f = FilmPrint(settings: s), case let steps = fine ? 97 : (f.look == .accurate && !f.bw ? 49 : 33), let b = f.bake(steps) { // Film Lab 2: camera colour -> density -> one colour table. The camera profile is not used
       let g = b.gain, one: M3 = [1, 0, 0, 0, 1, 0, 0, 0, 1]; plain = true; n = [1e6, 1e6, 1e6]; M = [g[0], 0, 0, 0, g[1], 0, 0, 0, g[2]]; e = 1; main = nil; rgb = [FilmPrint.curve, FilmPrint.curve, FilmPrint.curve]; sat = 1; self.look = Look(table: b.lut, n: steps); amount = 1; to = one; from = one; return }
     plain = false; self.look = look; amount = s["Look"]?["Amount"].number ?? 1; let xy = whiteXY(p, neutral, s), C = p.cm(xy); var n = mv(C, xyz(xy)); let mx = n.max()!; n = n.map { $0 / mx }; let m = mul(Space.toPP, mul(adapt(xyz(xy)), inv3(C))), w = mv(m, n); self.n = n; let bal: M3 = (0..<9).map { m[$0] / w[$0 / 3] }; if let k = calibration(s) { let P = mul(Space.toPP, inv3(Space.xyz[.sRGB]!)); M = mul(mul(P, mul(k, inv3(P))), bal) } else { M = bal }
     let tc = flat(s["ToneCurvePV2012"] ?? .null)

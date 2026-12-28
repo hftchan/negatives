@@ -5,6 +5,7 @@
 #include <stdatomic.h>
 #include <limits.h>
 #include <math.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -395,7 +396,8 @@ int nr_ca_fit(const uint16_t *rgba, int w, int h, NRCA *out) {
   }
   out->tiles_used = used;
   free(J.obs[0]); free(J.obs[1]); free(J.valid[0]); free(J.valid[1]);
-  return used >= 8;
+  /* Night scenes and bare skies have too few edges: two of twelve test scans came out worse, both with under 2,200 of the usual 4,000 places */
+  return used >= 8 && (double)used * 26e6 >= 3000. * (double)w * (double)h;
 }
 
 typedef struct {
@@ -797,11 +799,68 @@ static void dust_detect_row(void *ctx, int y, int worker) {
   }
 }
 
+#define DUST_PLAIN .032f
 typedef struct { int y, x; } Pt;
 typedef struct {
   int start, count, cy, cx, minY, maxY, minX, maxX;
   float pk;
 } DustComp;
+
+#define DUST_NEAR 100
+static inline int dust_gap(int a0, int a1, int b0, int b1) { return a1 < b0 ? b0 - a1 : b1 < a0 ? a0 - b1 : 0; }
+static int dust_beside(const DustComp *a, const DustComp *b) { return dust_gap(a->minX, a->maxX, b->minX, b->maxX) <= DUST_NEAR && dust_gap(a->minY, a->maxY, b->minY, b->maxY) <= DUST_NEAR; }
+/* Pieces of one hair lie close together and count as one (group). Several separate marks side by side are a pattern (ledges, windows,
+   railings, rows of lamps), not dust: a long mark may have one other near it, a speck three. pattern: 1 where there are more */
+static void dust_patterns(const DustComp *comps, const int *group, uint8_t *pattern, int n) {
+  for (int i = 0; i < n; i++) {
+    int seen[4], others = 0, longest = 0;
+    for (int j = 0; j < n; j++) if (group[j] == group[i]) {
+      int d = (int)hypotf((float)(dust_gap(comps[i].minX, comps[i].maxX, comps[j].minX, comps[j].maxX) + comps[j].maxX - comps[j].minX), (float)(dust_gap(comps[i].minY, comps[i].maxY, comps[j].minY, comps[j].maxY) + comps[j].maxY - comps[j].minY));
+      if (d > longest) longest = d;
+    }
+    int most = longest < 16 ? 3 : 1;
+    for (int j = 0; j < n && others <= most; j++) {
+      if (group[j] == group[i] || !dust_beside(&comps[i], &comps[j])) continue;
+      int known = 0;
+      for (int k = 0; k < others; k++) if (seen[k] == group[j]) known = 1;
+      if (!known) seen[others++] = group[j];
+    }
+    pattern[i] = others > most;
+  }
+}
+/* also the marks at the ends of a pattern, which have fewer beside them */
+static int part_of_pattern(const DustComp *comps, const int *group, const uint8_t *pattern, int n, int i) {
+  if (!pattern) return 0;
+  for (int j = 0; j < n; j++) if (pattern[j] && (group[j] == group[i] || dust_beside(&comps[i], &comps[j]))) return 1;
+  return 0;
+}
+/* Is the place around a suspected speck or hair plain (sky, wall, water)? Dust lies on the film, so it can fall anywhere, but window ledges,
+   rails and clock hands are also thin, light and two-sided: among such detail nothing in the picture can tell the two apart, and a wrong
+   repair erases something real. So only marks on a plain background are repaired. A smooth slope of light is allowed for.
+   Returns how far the surroundings leave a smooth slope at 9 places in 10 (density), so that the faint ends of a hair do not count;
+   9 if there is too little to judge. busy: the part of the surroundings that stands out about as much as the mark itself */
+static float dust_unevenness(const uint16_t *D, const uint8_t *seed, int w, int h, const DustComp *cp, float *worst, float *busy) {
+  enum { MOST = 1600, AROUND = 34, CLEAR = 7 };
+  float X[MOST], Y[MOST], V[MOST]; int n = 0, seen = 0;
+  int H = cp->maxY - cp->minY + 2 * AROUND, W = cp->maxX - cp->minX + 2 * AROUND, step = 5;
+  while ((H / step + 1) * (W / step + 1) > MOST) step++;
+  for (int y = cp->minY - AROUND; y <= cp->maxY + AROUND; y += step) for (int x = cp->minX - AROUND; x <= cp->maxX + AROUND; x += step) {
+    if (y < CLEAR || x < CLEAR || y >= h - CLEAR || x >= w - CLEAR) continue;
+    seen++; int hit = 0, sum = 0;
+    for (int j = -CLEAR; j <= CLEAR && !hit; j++) for (int i = -CLEAR; i <= CLEAR; i++) if (seed[(size_t)(y + j) * w + x + i]) { hit = 1; break; }
+    if (hit) continue;
+    for (int j = -2; j <= 2; j++) for (int i = -2; i <= 2; i++) sum += D[((size_t)(y + j) * w + x + i) * 3 + 1];
+    X[n] = (float)(x - cp->cx); Y[n] = (float)(y - cp->cy); V[n++] = (float)sum * (1e-4f / 25.f);
+  }
+  *worst = 9.f; *busy = 1.f; if (n < 24 || n * 2 < seen) return 9.f;
+  double mx = 0, my = 0, mv = 0, xx = 0, xy = 0, yy = 0, xv = 0, yv = 0;
+  for (int i = 0; i < n; i++) { mx += X[i]; my += Y[i]; mv += V[i]; } mx /= n; my /= n; mv /= n;
+  for (int i = 0; i < n; i++) { double a = X[i] - mx, b = Y[i] - my, v = V[i] - mv; xx += a * a; xy += a * b; yy += b * b; xv += a * v; yv += b * v; }
+  double det = xx * yy - xy * xy, kx = 0, ky = 0, top = 0; if (det > 1e-3) { kx = (xv * yy - yv * xy) / det; ky = (yv * xx - xv * xy) / det; }
+  for (int i = 0; i < n; i++) { double r = fabs(V[i] - mv - kx * (X[i] - mx) - ky * (Y[i] - my)); if (r > top) top = r; X[i] = (float)r; }
+  int like = 0; for (int i = 0; i < n; i++) like += X[i] > .35f * cp->pk;
+  *busy = (float)like / (float)n; *worst = (float)top; return quantile_f(X, n, .9f);
+}
 
 static float xorshift_randn(uint32_t *rng) {
   float s = 0.f;
@@ -867,10 +926,16 @@ int nr_dust_repair(const uint16_t *src, uint16_t *dst, int w, int h,
       while (qh < qt) {
         Pt cur = queue[qh++];
         if (pt_n == pt_cap) {
-          pt_cap *= 2;
-          Pt *np = (Pt *)realloc(all_pts, sizeof(Pt) * (size_t)pt_cap);
-          if (!np) break;
+          int ncap = pt_cap <= INT_MAX / 2 ? pt_cap * 2 : 0;
+          Pt *np = ncap ? (Pt *)realloc(all_pts, sizeof(Pt) * (size_t)ncap) : NULL;
+          if (!np) {
+            free(queue); free(all_pts); free(comps); free(D); free(seed); free(vis);
+            if (!mask_out) free(mask);
+            free(peakD);
+            return 0;
+          }
           all_pts = np;
+          pt_cap = ncap;
         }
         all_pts[pt_n++] = cur;
         if (cur.x < minX) minX = cur.x;
@@ -918,6 +983,18 @@ int nr_dust_repair(const uint16_t *src, uint16_t *dst, int w, int h,
   Pt *grown = (Pt *)malloc(sizeof(Pt) * 2048);
   int rejected_edges = 0, speck_cnt = 0, hair_cnt = 0;
 
+  int *group = (int *)malloc(sizeof(int) * (size_t)(comp_n > 0 ? comp_n : 1));
+  uint8_t *pattern = (uint8_t *)calloc((size_t)(comp_n > 0 ? comp_n : 1), 1);
+  if (group) {
+    for (int i = 0; i < comp_n; i++) group[i] = i;
+    for (int i = 0; i < comp_n; i++) for (int j = i + 1; j < comp_n; j++) {
+      if (group[i] == group[j] || dust_gap(comps[i].minX, comps[i].maxX, comps[j].minX, comps[j].maxX) > 14 || dust_gap(comps[i].minY, comps[i].maxY, comps[j].minY, comps[j].maxY) > 14) continue;
+      int from = group[j], to = group[i];
+      for (int k = 0; k < comp_n; k++) if (group[k] == from) group[k] = to;
+    }
+    if (pattern) dust_patterns(comps, group, pattern, comp_n);
+  }
+
   if (bg[0] && bg[1] && bg[2] && grown) {
     for (int i = 0; i < comp_n; i++) {
       int nbrs = 0;
@@ -926,6 +1003,13 @@ int nr_dust_repair(const uint16_t *src, uint16_t *dst, int w, int h,
       }
       if (nbrs >= 4 && comps[i].pk < 0.55f) continue;
       DustComp *cp = &comps[i];
+
+      if (group && part_of_pattern(comps, group, pattern, comp_n, i)) { rejected_edges++; continue; }
+      float worst, busy, uneven = dust_unevenness(D, seed, w, h, cp, &worst, &busy);
+#ifdef DUST_TRACE
+      fprintf(stderr, "comp %d %d pk %.2f n %d uneven %.4f worst %.3f busy %.3f\n", cp->cx, cp->cy, cp->pk, cp->count, uneven, worst, busy);
+#endif
+      if (uneven > DUST_PLAIN || busy > .04f || worst > .8f * cp->pk || cp->pk < 8.f * uneven) { rejected_edges++; continue; }
 
       int by0 = opt_icl(cp->minY - 18, 1, h - 2), by1 = opt_icl(cp->maxY + 18, 1, h - 2);
       int bx0 = opt_icl(cp->minX - 18, 1, w - 2), bx1 = opt_icl(cp->maxX + 18, 1, w - 2);
@@ -1013,7 +1097,7 @@ int nr_dust_repair(const uint16_t *src, uint16_t *dst, int w, int h,
       }
       if (leaked) {
         for (int k = 0; k < gn; k++) mask[(size_t)grown[k].y * w + grown[k].x] = 0;
-        for (int k = qh; k < qt; k++) mask[(size_t)queue[k].y * w + queue[k].x] = 0;
+        for (int k = qh - 1; k < qt; k++) mask[(size_t)queue[k].y * w + queue[k].x] = 0;
         gn = cp->count < 2048 ? cp->count : 2048;
         memcpy(grown, all_pts + cp->start, sizeof(Pt) * (size_t)gn);
       }
@@ -1029,7 +1113,7 @@ int nr_dust_repair(const uint16_t *src, uint16_t *dst, int w, int h,
       if (diag >= 16.f && (float)gn / fmaxf(1.f, diag) < 10.f) hair_cnt++; else speck_cnt++;
     }
   }
-  free(bg[0]); free(bg[1]); free(bg[2]); free(grown);
+  free(bg[0]); free(bg[1]); free(bg[2]); free(grown); free(group); free(pattern);
   free(all_pts); free(comps);
 
   int mask_pixels = 0;
@@ -1152,6 +1236,17 @@ int nr_dust_repair(const uint16_t *src, uint16_t *dst, int w, int h,
     stats->rejected_edges = rejected_edges;
   }
   return 1;
+}
+
+void nr_clean(uint16_t *rgba, int w, int h, int is_bw, int *lens, int *dust) {
+  static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
+  pthread_mutex_lock(&one);
+  NRCA ca; NRDustStats st = {0};
+  int ok = nr_ca_fit(rgba, w, h, &ca) && nr_ca_apply(rgba, rgba, w, h, &ca);
+  int done = nr_dust_repair(rgba, rgba, w, h, .7f, is_bw, NULL, &st);
+  pthread_mutex_unlock(&one);
+  if (lens) *lens = ok;
+  if (dust) *dust = done ? st.speck_count + st.hair_count : 0;
 }
 
 /* ============================================================================
@@ -1325,7 +1420,11 @@ static void xfa_block(void *ctx, int blk, int worker) {
           lo = fmaxf(lo, lo3 - margin);
           hi = fminf(hi, hi3 + margin);
         }
-        f = opt_cl(f, lo, hi);
+        // A hard neighbourhood clamp biases the mean of high-contrast grain.
+        // Keep one eighth of the bounded residual, matching the Metal path.
+        float bounded = opt_cl(f, 0.4f * u, 2.5f * u);
+        float guarded = opt_cl(bounded, lo, hi);
+        f = guarded + 0.125f * (bounded - guarded);
         if (f > 65535.f) f = 65535.f;
         o[c] = (uint16_t)(int)(f + 0.5f);
       }

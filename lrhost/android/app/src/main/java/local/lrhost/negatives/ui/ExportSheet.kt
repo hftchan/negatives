@@ -211,6 +211,14 @@ fun ExportSheetDialog(
                         Text("Include camera EXIF data", modifier = Modifier.weight(1f))
                         Switch(checked = opts.facts, onCheckedChange = { opts = opts.copy(facts = it) })
                     }
+
+                    Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
+                        Column(Modifier.weight(1f)) {
+                            Text("Clean up film scans")
+                            Text("Removes colour fringes of the lens, and dust and hairs on plain areas such as sky. For Film Lab 2 prints from X-Trans cameras.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
+                        Switch(checked = opts.clean, onCheckedChange = { opts = opts.copy(clean = it) })
+                    }
                 }
 
                 Button(

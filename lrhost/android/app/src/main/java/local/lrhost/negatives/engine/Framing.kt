@@ -184,7 +184,8 @@ data class ExportOptions(
     val facts: Boolean = true,
     val compress: Boolean = false,
     val mask: Boolean = false,
-    val naming: Int = 0
+    val naming: Int = 0,
+    val clean: Boolean = true
 ) {
     val bits: Int get() = depth[format.id] ?: format.depths.last()
 
@@ -207,6 +208,7 @@ data class ExportOptions(
         put("compress", compress)
         put("mask", mask)
         put("naming", naming)
+        put("clean", clean)
     }
 
     companion object {
@@ -227,7 +229,8 @@ data class ExportOptions(
                 facts = j.optBoolean("facts", true),
                 compress = j.optBoolean("compress", false),
                 mask = j.optBoolean("mask", false),
-                naming = j.optInt("naming", 0)
+                naming = j.optInt("naming", 0),
+                clean = j.optBoolean("clean", true)
             )
         }
     }

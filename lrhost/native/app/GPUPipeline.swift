@@ -219,7 +219,9 @@ kernel void xfilm_k(
   float3 margin = 0.18f * (hi3 - lo3) + 120.f * p.green;
   float3 lo = max(0.4f * u, lo3 - margin);
   float3 hi = min(2.5f * u, hi3 + margin);
-  float3 f = clamp(u + much * (b - u), lo, hi);
+  float3 bounded = clamp(u + much * (b - u), 0.4f * u, 2.5f * u);
+  float3 guarded = clamp(bounded, lo, hi);
+  float3 f = guarded + 0.125f * (bounded - guarded);
   dst.write(float4(min(f / 65535.f, 1.f), 0.f), uint2(x, y));
 }
 

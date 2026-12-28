@@ -551,7 +551,18 @@ async function handle(q, s, isPublic) {
     if (m && cfg.files && !m[1].startsWith('.')) {
       const f = path.join(cfg.files, m[1]);
       if (!fs.existsSync(f)) return send(404, 'not found');
-      const mime = m[1].endsWith('.apk') ? 'application/vnd.android.package-archive' : 'application/octet-stream';
+      const ext = m[1].split('.').pop().toLowerCase();
+      s.setHeader('X-Content-Type-Options', 'nosniff');
+      // Only the offline report is a page. Give its scripts an opaque origin
+      // with no access to app storage, credentials or the sync API.
+      if (m[1] === 'Film-Lab-2.html') {
+        s.setHeader('Content-Security-Policy', "sandbox allow-scripts allow-downloads; default-src 'none'; img-src data: blob:; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'");
+        s.setHeader('Referrer-Policy', 'no-referrer');
+        return streamFile(q, s, f, 'text/html; charset=utf-8', null);
+      }
+      const inlineTypes = { md: 'text/markdown; charset=utf-8', txt: 'text/plain; charset=utf-8', json: 'application/json; charset=utf-8', csv: 'text/csv; charset=utf-8', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg' };
+      if (Object.hasOwn(inlineTypes, ext)) return streamFile(q, s, f, inlineTypes[ext], null);
+      const mime = ext === 'apk' ? 'application/vnd.android.package-archive' : 'application/octet-stream';
       return streamFile(q, s, f, mime, `attachment; filename="${m[1]}"`);
     }
     const f = path.join(web, u.pathname === '/' ? 'index.html' : path.normalize(decodeURIComponent(u.pathname)));
