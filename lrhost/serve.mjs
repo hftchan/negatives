@@ -553,9 +553,9 @@ async function handle(q, s, isPublic) {
       if (!fs.existsSync(f)) return send(404, 'not found');
       const ext = m[1].split('.').pop().toLowerCase();
       s.setHeader('X-Content-Type-Options', 'nosniff');
-      // Only the offline report is a page. Give its scripts an opaque origin
+      // Only the offline report and the screen check are pages. Give their scripts an opaque origin
       // with no access to app storage, credentials or the sync API.
-      if (m[1] === 'Film-Lab-2.html') {
+      if (['Film-Lab-2.html', 'Screen-Check.html'].includes(m[1])) {
         s.setHeader('Content-Security-Policy', "sandbox allow-scripts allow-downloads; default-src 'none'; img-src data: blob:; script-src 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'");
         s.setHeader('Referrer-Policy', 'no-referrer');
         return streamFile(q, s, f, 'text/html; charset=utf-8', null);
