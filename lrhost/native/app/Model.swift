@@ -274,6 +274,13 @@ final class FilmLabSession {
     }
     say("Synced Film Lab look to \(session.photos.count) photos")
   }
+  /// print this photo like the one before (-1) or after (1) it on the roll
+  func matchFilmLab(_ p: Photo, _ step: Int) {
+    guard var r = p.filmLab, var q = r.print.flatMap(FilmPrint.init(text:)), let i = p.roll.photos.firstIndex(where: { $0 === p }) else { return }; let l = p.roll.photos
+    guard l.indices.contains(i + step), let o = l[i + step].filmLab?.print.flatMap(FilmPrint.init(text:)) else { say(step < 0 ? "The photo before this one has no Film Lab 2 conversion" : "The photo after this one has no Film Lab 2 conversion"); return }
+    let same = q.match(o); r.print = q.text; r.filmType = q.bw ? .bw : .color; updateFilmLab(p, recipe: r)
+    say(same ? "Matched light, exposure and look" : "Another film: matched the look only")
+  }
   func commitFilmLab() {
     guard let session = filmLabSession else { return }
     filmLabSession = nil

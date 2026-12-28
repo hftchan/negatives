@@ -8,13 +8,14 @@ struct FilmPrint: Equatable {
     var id: Int { rawValue }
     var title: String { ["Accurate", "Kodak paper", "Fuji paper"][rawValue] } }
   /// places in the row; see nf_save in c/film.c. All run from -1 to 1 except exposure (stops) and light (0 to 1)
-  enum Slider: Int { case exposure = 15, contrast = 18, highlights, shadows, blacks, warmth, tint, light, shadowWarmth, highlightWarmth, saturation, skies, stone, leaves
+  enum Slider: Int { case exposure = 15, contrast = 18, highlights, shadows, blacks, warmth, tint, light, shadowWarmth, highlightWarmth, saturation, skies, stone, leaves, lookLess, whites, shadowTint, highlightTint, detail
     var normal: Double { self == .light ? 0.5 : 0 } }
   static let key = "NegativesFilm"
   private(set) var v: [Double]
   init(_ p: NFPhoto) { var p = p; v = [Double](repeating: 0, count: Int(NF_VALUES)); nf_save(&p, &v) }
-  init?(text: String) { v = text.split(separator: " ").map { Double($0) ?? .nan }; guard v.count == Int(NF_VALUES), photo != nil else { return nil } }
-  var text: String { v.map { String(format: "%.6g", $0) }.joined(separator: " ") }
+  init?(text: String) { v = text.split(separator: " ").map { Double($0) ?? .nan }; if v.count == Int(NF_FIRST) { v += [Double](repeating: 0, count: Int(NF_VALUES - NF_FIRST)) }; guard v.count == Int(NF_VALUES), photo != nil else { return nil } }
+  /// the newest sliders are left out while they are not used, so that older versions of the app can still read it
+  var text: String { let n = v[Int(NF_FIRST)...].allSatisfy { $0 == 0 } ? Int(NF_FIRST) : v.count; return v[..<n].map { String(format: "%.6g", $0) }.joined(separator: " ") }
   var photo: NFPhoto? { var p = NFPhoto(); return nf_load(v, Int32(v.count), &p) != 0 ? p : nil }
   /// One print of every film that was learned from a whole roll (eight photos or more), out of all the prints in the library
   static func films(_ prints: [String]) -> [FilmPrint] { var seen: [[Double]: (n: Int, print: FilmPrint)] = [:]
@@ -22,12 +23,27 @@ struct FilmPrint: Equatable {
     return seen.values.filter { $0.n >= 8 }.map(\.print) }
   subscript(_ s: Slider) -> Double { get { v[s.rawValue] } set { v[s.rawValue] = newValue } }
   var look: Look { get { Look(rawValue: Int(v[13])) ?? .accurate } set { v[13] = Double(newValue.rawValue) } }
-  var bw: Bool { get { v[14] != 0 } set { v[14] = newValue ? 1 : 0 } }
+  /// warmth and tint mean toning in black and white, so they start afresh when the film type changes
+  var bw: Bool { get { v[14] != 0 } set { if newValue != bw { for i in [22, 23, 25, 26, 33, 34] { v[i] = 0 } }; v[14] = newValue ? 1 : 0 } }
   /// what the film turned out to be
   var film: String { ["Colour film", "Kodak film", "Fujifilm (Japan)"][Int(v[12]) % 3] }
   /// another photo's sliders and look on this photo's own film, light and exposure
-  mutating func copyLook(from o: FilmPrint) { let light = v[10...11]; v.replaceSubrange(13...15, with: o.v[13...15]); v.replaceSubrange(18...30, with: o.v[18...30]); v.replaceSubrange(10...11, with: light) }
-  mutating func reset() { let keep = bw; v[13] = 0; v[15] = 0; for i in 18...30 { v[i] = 0 }; self[.light] = 0.5; bw = keep }
+  mutating func copyLook(from o: FilmPrint) { let light = v[10...11]; v.replaceSubrange(13...15, with: o.v[13...15]); v.replaceSubrange(18...35, with: o.v[18...35]); v.replaceSubrange(10...11, with: light) }
+  mutating func reset() { let keep = bw; v[13] = 0; v[15] = 0; for i in 18...35 { v[i] = 0 }; self[.light] = 0.5; bw = keep }
+  /// how much of the lens blur is taken out of full-size pictures, in percent; stored so that 0 means the usual 70
+  static let usualDetail = 70.0
+  var detail: Double { get { min(max((1 + self[.detail]) * Self.usualDetail, 0), 100) } set { self[.detail] = newValue / Self.usualDetail - 1 } }
+  /// how many stops more light this scan could have had before the clear film would be too bright for the sensor
+  var room: Double { max(0, -log2(max(v[1], v[2], v[3]) / 0.85)) }
+  /// ready-made styles, for colour or black and white
+  static func styles(bw: Bool) -> [String] { (0..<Int32(NF_STYLES)).compactMap { nf_style_name(bw ? 1 : 0, $0).map { String(cString: $0) } } }
+  mutating func style(_ i: Int) { guard var p = photo else { return }; nf_style(&p, Int32(i)); v = FilmPrint(p).v }
+  /// print like another photo. On the same film also with the same light and exposure (true), else only its look (false)
+  @discardableResult mutating func match(_ o: FilmPrint) -> Bool { guard var p = photo, var q = o.photo else { return false }; let same = nf_match(&p, &q) != 0; v = FilmPrint(p).v; return same }
+  /// the user's own styles are kept with the slider presets, so they reach every device the same way
+  private static let own = [13] + Array(18...23) + Array(25...34)
+  func preset(named name: String) -> SliderPreset { SliderPreset(name: name, entries: Self.own.map { .init(key: "film.\($0)", low: -1, high: 2, value: v[$0]) }) }
+  mutating func apply(_ s: SliderPreset) { for i in Self.own { v[i] = s.entries.first { $0.key == "film.\(i)" }.map { min(max($0.value, i == 13 || i == 31 ? 0 : -1), i == 13 ? 2 : 1) } ?? 0 }; v[13] = v[13].rounded() }
   /// the user tapped something grey; d: its densities over the film edge
   mutating func grey(at c: [Double]) { guard var p = photo else { return }; let rim = [v[1], v[2], v[3]], d = (0..<3).map { Float(-log10(max(c[$0] / rim[$0], 1e-4))) }; nf_grey(&p, d); let s = FilmPrint(p); v = s.v }
 
@@ -43,6 +59,8 @@ struct FilmPrint: Equatable {
   /// n: steps of the colour table. 33 while editing, 49 for files
   func bake(_ n: Int) -> (gain: [Double], lut: [Float])? { guard var p = photo else { return nil }; var g = [Float](repeating: 0, count: 3), l = [Float](repeating: 0, count: 3 * n * n * n); nf_bake(&p, Int32(n), &g, nil, &l); return (g.map(Double.init), l) }
 }
+/// which way full-size colour is made (nr_raw_full): the scanned-film way for Film Lab 2, else the usual one
+func rawQuality(_ s: Obj, best: Bool) -> Int32 { FilmPrint(settings: s).map { NR_FILM + Int32($0.detail.rounded()) } ?? (best ? 1 : 0) }
 extension Info { /// cameras with the sensor the colours were tuned on
   var filmCamera: Int32 { ["X-T4", "X-T3", "X-T30", "X-T30 II", "X-PRO3", "X100V", "X-S10", "X-E4"].contains(model.uppercased().replacingOccurrences(of: "FUJIFILM ", with: "")) ? 1 : 0 } }
 /// learn the film from these scans, in the order they were taken, and make a print of each

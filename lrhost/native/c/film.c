@@ -1,11 +1,12 @@
 // Film Lab 2. See film.h and lrhost/docs/COLOUR-RESEARCH.md
 #pragma GCC diagnostic ignored "-Wmissing-braces"
+#include <stddef.h>
 #include "film.h"
 #include "film_data.h"
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
-_Static_assert(sizeof(NFPhoto) == 30 * 4, "nf_load and nf_save walk the sliders as one row");
+_Static_assert(sizeof(NFPhoto) == (NF_VALUES - 1) * 4, "nf_load and nf_save walk the sliders as one row");
 
 #define TAU .12f
 #define HEAD 1.25f                                            // room above the film edge, so bare light does not clip into the picture
@@ -169,31 +170,57 @@ static void natural(const NFPhoto *p, float *o) {
   l = L + .3963377774f * a + .2158037573f * B; m = L - .1055613458f * a - .0638541728f * B; s = L - .0894841775f * a - 1.2914855480f * B; l *= l * l; m *= m * m; s *= s * s;
   o[0] = 4.0767416621f * l - 3.3077115913f * m + .2309699292f * s; o[1] = -1.2684380046f * l + 2.6097574011f * m - .3413193965f * s; o[2] = -.0041960863f * l - .7034186147f * m + 1.7076147010f * s; gamut(o);
 }
+static float exp10_(float x) { return expf(2.302585093f * x); }
 void nf_colour(const NFPhoto *p, const float d[3], float o[3]) {
   const NDModel *M = model(p); float X[3]; if (p->bw) { float g = .3f * d[0] + .6f * d[1] + .1f * d[2]; X[0] = X[1] = X[2] = g; } else straight(p, d, X);
   float I = G0[0] * X[0] + G0[1] * X[1] + G0[2] * X[2], u = p->range * (I - p->pivot), z;    // u: brightness around the middle of the print, in density
   z = tanhf(u / .35f); u += .11f * p->contrast * z * (1 - .25f * z * z) + .10f * p->highlights * fmaxf(z, 0) * fmaxf(z, 0) + .12f * p->shadows * fmaxf(-z, 0) * fmaxf(-z, 0) * (1 + .5f * fmaxf(-z, 0)) ;
-  float dark = cl(.5f - .5f * z, 0, 1), lite = 1 - dark, wr = p->warmth + 1.2f * p->shadowWarmth * dark * dark + 1.2f * p->highlightWarmth * lite * lite, g = M->y[ND_TAB - 1] > 0 ? .602f / 1.9f : .3f; u += p->exposure * g * .5f;
+  float dark = cl(.5f - .5f * z, 0, 1), lite = 1 - dark, wr = p->warmth + 1.2f * p->shadowWarmth * dark * dark + 1.2f * p->highlightWarmth * lite * lite, tint = p->tint + 1.2f * p->shadowTint * dark * dark + 1.2f * p->highlightTint * lite * lite, g = M->y[ND_TAB - 1] > 0 ? .602f / 1.9f : .3f; u += p->exposure * g * .5f;
   /* warmth and tint are filters in the enlarger: they add density, so greys shift evenly at every brightness */
-  if (!p->bw) { X[0] += .045f * wr + .02f * p->tint; X[1] -= .04f * p->tint; X[2] += -.06f * wr + .02f * p->tint; }
+  if (!p->bw) { X[0] += .045f * wr + .02f * tint; X[1] -= .04f * tint; X[2] += -.06f * wr + .02f * tint; }
   float m = (X[0] + X[1] + X[2]) / 3, f[NF_FEAT]; feat(X, m, f); if (p->bw) memset(f, 0, sizeof f);
-  if (p->look == NF_LOOK_ACCURATE) { float Lm = table(M, u + .55f) / table(M, .55f) * .18f; for (int c = 0; c < 3; c++) { float q = 1; for (int k = 0; k < NF_FEAT; k++) q += f[k] * M->M[k][c]; q = fmaxf(q, 0); o[c] = Lm * q * q * q; }
-    gamut(o); float n = 1.45f, Y = fmaxf(o[0] * LUMA[0] + o[1] * LUMA[1] + o[2] * LUMA[2], 1e-6f), y = soft(Y, n), hp[3], mx = 0; for (int c = 0; c < 3; c++) { hp[c] = o[c] * y / Y; mx = fmaxf(mx, hp[c]); } if (mx > 1) { float t = cl((1 - y) / fmaxf(mx - y, 1e-6f), 0, 1); for (int c = 0; c < 3; c++) hp[c] = y + (hp[c] - y) * t; } for (int c = 0; c < 3; c++) o[c] = .6f * hp[c] + .4f * soft(o[c], n); }
-  else { const NDPaper *q = &ND_PAPER[p->look == NF_LOOK_FUJI]; float D[3]; int fam = (p->model < 0 ? 0 : p->model) % 3;
+  float mix = p->look == NF_LOOK_ACCURATE ? 1 : cl(p->lookLess, 0, 1), plain[3];
+  if (mix > 0) { float Lm = table(M, u + .55f) / table(M, .55f) * .18f; for (int c = 0; c < 3; c++) { float q = 1; for (int k = 0; k < NF_FEAT; k++) q += f[k] * M->M[k][c]; q = fmaxf(q, 0); o[c] = Lm * q * q * q; }
+    gamut(o); float n = 1.45f, Y = fmaxf(o[0] * LUMA[0] + o[1] * LUMA[1] + o[2] * LUMA[2], 1e-6f), y = soft(Y, n), hp[3], mx = 0; for (int c = 0; c < 3; c++) { hp[c] = o[c] * y / Y; mx = fmaxf(mx, hp[c]); } if (mx > 1) { float t = cl((1 - y) / fmaxf(mx - y, 1e-6f), 0, 1); for (int c = 0; c < 3; c++) hp[c] = y + (hp[c] - y) * t; } for (int c = 0; c < 3; c++) o[c] = plain[c] = .6f * hp[c] + .4f * soft(o[c], n); }
+  if (mix < 1) { const NDPaper *q = &ND_PAPER[p->look == NF_LOOK_FUJI]; float D[3]; int fam = (p->model < 0 ? 0 : p->model) % 3;
     /* greys are printed neutral, as a lab does by calibrating its printer; colours then go through the paper's own three curves */
     float g0 = cl((-u * q->slope * .78f + 1.3f) / 2.6f * (ND_H - 1), 0, ND_H - 1.001f); int gi = (int)g0; g0 -= gi;
     for (int c = 0; c < 3; c++) { float H = q->cal[gi][c] + (q->cal[gi + 1][c] - q->cal[gi][c]) * g0; for (int k = 0; k < NF_FEAT; k++) H += .78f * f[k] * q->P[fam][k][c]; float x = cl((H + 2.2f) / 4.4f * (ND_C - 1), 0, ND_C - 1.001f); int i = (int)x; D[c] = q->cur[i][c] + (q->cur[i + 1][c] - q->cur[i][c]) * (x - i); }
-    o[0] = o[1] = o[2] = 0; for (int i = 0; i < ND_WL; i++) { float T = expf(-2.302585093f * (q->dye[i][0] * D[0] + q->dye[i][1] * D[1] + q->dye[i][2] * D[2])); for (int c = 0; c < 3; c++) o[c] += T * q->rgb[i][c]; } for (int c = 0; c < 3; c++) o[c] /= q->white; gamut(o); }
-  if (!p->bw) natural(p, o); float bk = .02f * p->blacks; for (int c = 0; c < 3; c++) o[c] = cl(bk > 0 ? bk + o[c] * (1 - bk) : (o[c] + bk * (1 - o[c])) , 0, 1);
+    o[0] = o[1] = o[2] = 0; for (int i = 0; i < ND_WL; i++) { float T = expf(-2.302585093f * (q->dye[i][0] * D[0] + q->dye[i][1] * D[1] + q->dye[i][2] * D[2])); for (int c = 0; c < 3; c++) o[c] += T * q->rgb[i][c]; } for (int c = 0; c < 3; c++) o[c] /= q->white; gamut(o); if (mix > 0) for (int c = 0; c < 3; c++) o[c] += mix * (plain[c] - o[c]); }
+  if (!p->bw) natural(p, o); else if (wr != 0 || tint != 0) { // toning: the silver changes colour, the bare paper stays white and nothing gets lighter or darker
+    float Y = o[0] * LUMA[0] + o[1] * LUMA[1] + o[2] * LUMA[2], a = 1.8f * (1 - Y * Y), t[3] = {exp10_(a * (.045f * wr + .02f * tint)), exp10_(-a * .04f * tint), exp10_(a * (-.06f * wr + .02f * tint))}, y = t[0] * LUMA[0] + t[1] * LUMA[1] + t[2] * LUMA[2]; for (int c = 0; c < 3; c++) o[c] = Y * t[c] / y; }
+  if (p->whites != 0) { float k = 1 + .3f * p->whites * (o[0] * LUMA[0] + o[1] * LUMA[1] + o[2] * LUMA[2]); for (int c = 0; c < 3; c++) o[c] *= k; } float bk = .02f * p->blacks; for (int c = 0; c < 3; c++) o[c] = cl(bk > 0 ? bk + o[c] * (1 - bk) : (o[c] + bk * (1 - o[c])) , 0, 1);
 }
+/* ---- ready-made styles, and taking the settings of another photo ---- */
+typedef struct { const char *name; int look; float contrast, highlights, shadows, blacks, warmth, tint, shadowWarmth, highlightWarmth, saturation, lookLess, whites, shadowTint, highlightTint; } Style;
+static const Style STYLE[2][NF_STYLES] = {{
+  {"Natural", 0},
+  {"Soft", 0, -.25f, -.3f, .3f, .1f, 0, 0, 0, 0, -.08f},
+  {"Punchy", 0, .4f, .1f, 0, -.35f, 0, 0, 0, 0, .2f},
+  {"Matte", 0, -.1f, -.2f, .15f, .9f, .05f, 0, -.1f, .1f, -.15f, 0, -.5f},
+  {"Cinema", 1, .15f, -.25f, .1f, .2f, 0, 0, -.5f, .4f, -.1f, .3f, -.15f, -.2f, 0},
+  {"Golden", 1, 0, -.1f, .15f, 0, .3f, .05f, .1f, .35f, .08f, .4f},
+  {"Airy", 2, -.3f, .1f, .5f, .3f, -.05f, 0, -.15f, 0, -.1f, .4f, .1f}}, {
+  {"Natural", 0},
+  {"Soft", 0, -.35f, -.3f, .3f, .2f},
+  {"Hard", 0, .7f, .1f, -.15f, -.5f},
+  {"Matte", 0, -.1f, -.2f, .15f, .9f, 0, 0, 0, 0, 0, 0, -.5f},
+  {"Sepia", 0, 0, 0, .1f, .2f, .9f, .1f, 0, .5f, 0, 0, -.15f},
+  {"Selenium", 0, .15f, 0, 0, -.2f, 0, .2f, -.15f, 0, 0, 0, 0, .4f},
+  {"Cold", 0, .1f, 0, .1f, 0, -.7f, -.25f, -.6f, -.3f}}};
+const char *nf_style_name(int bw, int i) { return i < 0 || i >= NF_STYLES ? NULL : STYLE[!!bw][i].name; }
+void nf_style(NFPhoto *p, int i) { if (i < 0 || i >= NF_STYLES) return; const Style *s = &STYLE[!!p->bw][i]; float light = p->lightAmount, detail = p->detail; NFPhoto q = *p; q.contrast = q.highlights = q.shadows = q.blacks = q.warmth = q.tint = 0; memset(&q.shadowWarmth, 0, sizeof q - offsetof(NFPhoto, shadowWarmth)); q.lightAmount = light; q.detail = detail;
+  q.look = s->look; q.contrast = s->contrast; q.highlights = s->highlights; q.shadows = s->shadows; q.blacks = s->blacks; q.warmth = s->warmth; q.tint = s->tint; q.shadowWarmth = s->shadowWarmth; q.highlightWarmth = s->highlightWarmth; q.saturation = s->saturation; q.lookLess = s->lookLess; q.whites = s->whites; q.shadowTint = s->shadowTint; q.highlightTint = s->highlightTint; *p = q; }
+int nf_match(NFPhoto *p, const NFPhoto *from) { int same = p->model == from->model && !memcmp(p->axis, from->axis, sizeof p->axis); NFPhoto q = *from; memcpy(q.rim, p->rim, sizeof q.rim); memcpy(q.axis, p->axis, sizeof q.axis); q.model = p->model;
+  if (!same) { q.light[0] = p->light[0]; q.light[1] = p->light[1]; q.pivot = p->pivot; q.range = p->range; } *p = q; return same; }
 int nf_load(const double *v, int n, NFPhoto *p) {
-  memset(p, 0, sizeof *p); if (n < NF_VALUES || v[0] != 1) return 0; for (int i = 0; i < NF_VALUES; i++) if (!(fabs(v[i]) < 1e6)) return 0;
+  memset(p, 0, sizeof *p); if (n < NF_FIRST || v[0] != 1) return 0; if (n > NF_VALUES) n = NF_VALUES; for (int i = 0; i < n; i++) if (!(fabs(v[i]) < 1e6)) return 0;
   for (int i = 0; i < 3; i++) p->rim[i] = (float)v[1 + i]; for (int i = 0; i < 6; i++) p->axis[i] = (float)v[4 + i]; p->light[0] = (float)v[10]; p->light[1] = (float)v[11];
-  p->model = (int)v[12]; p->look = (int)v[13]; p->bw = (int)v[14]; float *f = &p->exposure; for (int i = 0; i < 16; i++) f[i] = (float)v[15 + i]; return p->rim[0] > 0 && p->rim[1] > 0 && p->rim[2] > 0;
+  p->model = (int)v[12]; p->look = (int)v[13]; p->bw = (int)v[14]; float *f = &p->exposure; for (int i = 15; i < n; i++) f[i - 15] = (float)v[i]; return p->rim[0] > 0 && p->rim[1] > 0 && p->rim[2] > 0;
 }
 void nf_save(const NFPhoto *p, double *v) {
   v[0] = 1; for (int i = 0; i < 3; i++) v[1 + i] = p->rim[i]; for (int i = 0; i < 6; i++) v[4 + i] = p->axis[i]; v[10] = p->light[0]; v[11] = p->light[1];
-  v[12] = p->model; v[13] = p->look; v[14] = p->bw; const float *f = &p->exposure; for (int i = 0; i < 16; i++) v[15 + i] = f[i];
+  v[12] = p->model; v[13] = p->look; v[14] = p->bw; const float *f = &p->exposure; for (int i = 15; i < NF_VALUES; i++) v[i] = f[i - 15];
 }
 /* ---- a folder of scans ---- */
 int nf_scan(const uint16_t *im, int w, int h, const float *crop, NFScan *s) {
@@ -251,8 +278,12 @@ typedef struct { const NFPhoto *p; int N; float *lut; } Bake;
 static void plane(void *x, int i, int wk) { (void)wk; Bake *b = x; int N = b->N; float *o = b->lut + (size_t)3 * i * N * N, s = 1.f / (N - 1), c[3];
   for (int j = 0; j < N; j++) for (int k = 0; k < N; k++, o += 3) { float d[3] = {unplace(s * i), unplace(s * j), unplace(s * k)}; nf_colour(b->p, d, c); // sRGB light -> ProPhoto, encoded
     o[0] = encd(cl(.5293f * c[0] + .3301f * c[1] + .1406f * c[2], 0, 1)); o[1] = encd(cl(.0983f * c[0] + .8734f * c[1] + .0283f * c[2], 0, 1)); o[2] = encd(cl(.0169f * c[0] + .1177f * c[1] + .8654f * c[2], 0, 1)); } }
+/* Straight lines between the steps always miss a curve on the same side, by a twelfth of its second difference on average. Taking that off beforehand nearly halves the error, for nothing */
+typedef struct { const Bake *b; float *out; } Unbend;
+static void unbend(void *x, int i, int wk) { (void)wk; Unbend *S = x; const int N = S->b->N; const float *l = S->b->lut; const size_t step[3] = {(size_t)3 * N * N, (size_t)3 * N, 3};
+  for (int j = 0; j < N; j++) for (int k = 0; k < N; k++) { size_t at = ((size_t)(i * N + j) * N + k) * 3; int q[3] = {i, j, k}; for (int c = 0; c < 3; c++, at++) { float d = 0; for (int a = 0; a < 3; a++) if (q[a] > 0 && q[a] < N - 1) d += l[at + step[a]] - 2 * l[at] + l[at - step[a]]; S->out[at] = cl(l[at] - d / 12, 0, 1); } } }
 void nf_bake(const NFPhoto *p, int N, float gain[3], float *curve, float *lut) {
   if (gain) for (int c = 0; c < 3; c++) gain[c] = 1 / (fmaxf(p->rim[c], 1e-6f) * HEAD);
   if (curve) for (int i = 0; i < NR_T; i++) { double t = decd(i / 4096. > 1 ? 1 : i / 4096.), d = t > 1e-9 ? -log10(t) + D_LOW : 9; curve[i] = place(d); }
-  if (lut) { Bake b = {p, N, lut}; nr_parallel(N, plane, &b); }
+  if (lut) { Bake b = {p, N, lut}; nr_parallel(N, plane, &b); size_t n = (size_t)3 * N * N * N; float *was = malloc(n * sizeof(float)); if (!was) return; memcpy(was, lut, n * sizeof(float)); b.lut = was; Unbend z = {&b, lut}; nr_parallel(N, unbend, &z); free(was); }
 }

@@ -750,12 +750,12 @@ class NativeEngine(
         return d.await()
     }
 
-    suspend fun fullHalf(src: PhotoSource): Pair<Pic, RawInfo> {
+    suspend fun fullHalf(src: PhotoSource, quality: Int = 0): Pair<Pic, RawInfo> {
         val d = CompletableDeferred<Pair<Pic, RawInfo>>()
         rawExec.execute {
             runCatching {
                 withRaw(src.file) { h, info, _ ->
-                    val arr = NativeBridge.nativeRawFullHalf(h, 0, info.crop) ?: error("Not enough memory for full zoom")
+                    val arr = NativeBridge.nativeRawFullHalf(h, quality, info.crop) ?: error("Not enough memory for full zoom")
                     Pair(Pic.take(arr[0], arr[1].toInt(), arr[2].toInt()), info)
                 }
             }.onSuccess(d::complete).onFailure(d::completeExceptionally)
@@ -935,7 +935,7 @@ class NativeEngine(
                 val plan = DevelopPlan(st.prof, st.neutral, st.settings, st.look, fine = true)
                 val bytes = withRaw(st.src.file) { h, _, _ ->
                     NativeBridge.nativeDevelop(
-                        h, if (best) 1 else 0, intArrayOf(x0, y0, cw, ch), st.rot, outW, outH,
+                        h, FilmPrint.rawQuality(st.settings, best), intArrayOf(x0, y0, cw, ch), st.rot, outW, outH,
                         sharpen.toFloat(), space.matrixFloat, space.curve, bits, channels,
                         plan.jniScalars, plan.jniInts,
                         plan.curve?.data, plan.main?.data, plan.rgb[0].data, plan.rgb[1].data, plan.rgb[2].data,
@@ -967,7 +967,7 @@ class NativeEngine(
                 val plan = DevelopPlan(st.prof, st.neutral, st.settings, st.look, fine = true)
                 val res = withRaw(st.src.file) { h, _, _ ->
                     NativeBridge.nativeDevelopUltraHdr(
-                        h, if (best) 1 else 0, intArrayOf(x0, y0, cw, ch), st.rot, outW, outH,
+                        h, FilmPrint.rawQuality(st.settings, best), intArrayOf(x0, y0, cw, ch), st.rot, outW, outH,
                         sharpen.toFloat(), space.matrixFloat, space.curve,
                         plan.jniScalars, plan.jniInts,
                         plan.curve?.data, plan.main?.data, plan.rgb[0].data, plan.rgb[1].data, plan.rgb[2].data,

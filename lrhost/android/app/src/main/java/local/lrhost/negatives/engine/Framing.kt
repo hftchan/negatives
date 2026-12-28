@@ -91,6 +91,9 @@ data class SliderPreset(
         }
     }
 
+    /** A style of Film Lab 2, not sliders of a plug-in. */
+    val isFilmStyle: Boolean get() = entries.isNotEmpty() && entries.all { it.key.startsWith("film.") }
+
     fun toJson(): JSONObject = JSONObject().put("id", id).put("name", name)
         .put("entries", JSONArray().apply { entries.forEach { put(it.toJson()) } })
 

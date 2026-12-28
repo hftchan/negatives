@@ -33,6 +33,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import local.lrhost.negatives.engine.*
@@ -120,13 +121,16 @@ fun EditorScreen(
     }
 
     // Load Level 3 full 24MP sensor texture when user pinches past 1.8x zoom!
-    LaunchedEffect(photo.id, zoom > 1.8f) {
+    val quality = remember(photo.id, photo.version) { FilmPrint.rawQuality(photo.settings, false) }
+    LaunchedEffect(photo.id, zoom > 1.8f, quality) {
         if (zoom <= 1.8f) return@LaunchedEffect
         val eng = state.engine ?: return@LaunchedEffect
-        if (glViewRef.value?.renderer?.hasLevel(photo.id, 3) == true) return@LaunchedEffect
+        val renderer = glViewRef.value?.renderer
+        if (renderer?.hasLevel(photo.id, 3) == true && renderer.fullMade == Pair(photo.id, quality)) return@LaunchedEffect
+        delay(150) // the slider may still be moving
         withContext(Dispatchers.IO) {
-            runCatching { eng.fullHalf(photo.src).first }.onSuccess { full ->
-                withContext(Dispatchers.Main) { state.onGpuUpload?.invoke(photo.id, full, 3) }
+            runCatching { eng.fullHalf(photo.src, quality).first }.onSuccess { full ->
+                withContext(Dispatchers.Main) { renderer?.fullMade = Pair(photo.id, quality); state.onGpuUpload?.invoke(photo.id, full, 3) }
             }
         }
     }

@@ -57,7 +57,7 @@ struct SliderPresets: View {
         name = ""
         creating = true
       }.disabled(w.sliders.isEmpty)
-      ForEach(presets) { preset in
+      ForEach(presets.filter { !$0.isFilmStyle }) { preset in
         Menu(preset.name) {
           Button("Apply Matching Sliders") {
             applying = true

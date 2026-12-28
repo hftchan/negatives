@@ -16,7 +16,8 @@ class FilmPrint private constructor(private val v: DoubleArray) {
     /** Places in the row; see nf_save in film.c. All run from -1 to 1 except EXPOSURE (stops) and LIGHT (0 to 1). */
     enum class Slider(val at: Int, val normal: Double = 0.0) {
         EXPOSURE(15), CONTRAST(18), HIGHLIGHTS(19), SHADOWS(20), BLACKS(21), WARMTH(22), TINT(23), LIGHT(24, 0.5),
-        SHADOW_WARMTH(25), HIGHLIGHT_WARMTH(26), SATURATION(27), SKIES(28), STONE(29), LEAVES(30)
+        SHADOW_WARMTH(25), HIGHLIGHT_WARMTH(26), SATURATION(27), SKIES(28), STONE(29), LEAVES(30),
+        LOOK_LESS(31), WHITES(32), SHADOW_TINT(33), HIGHLIGHT_TINT(34), DETAIL(35)
     }
 
     operator fun get(s: Slider): Double = v[s.at]
@@ -27,17 +28,41 @@ class FilmPrint private constructor(private val v: DoubleArray) {
     /** What the film turned out to be. */
     val film: String get() = listOf("Colour film", "Kodak film", "Fujifilm (Japan)")[v[12].toInt().mod(3)]
 
-    /** %.6g like the iPhone app writes it. */
-    val text: String get() = v.joinToString(" ") { number(it) }
+    /** %.6g like the iPhone app writes it. The newest sliders are left out while they are not used, so that older versions can still read it. */
+    val text: String get() = v.take(if ((FIRST until VALUES).all { v[it] == 0.0 }) FIRST else VALUES).joinToString(" ") { number(it) }
 
     private fun edit(f: (DoubleArray) -> Unit) = FilmPrint(v.copyOf().also(f))
     fun with(s: Slider, x: Double) = edit { it[s.at] = x }
     fun with(l: Look) = edit { it[13] = l.ordinal.toDouble() }
-    fun withBw(on: Boolean) = edit { it[14] = if (on) 1.0 else 0.0 }
+    /** Warmth and tint mean toning in black and white, so they start afresh when the film type changes. */
+    fun withBw(on: Boolean) = if (on == bw) this else edit { n -> for (i in listOf(22, 23, 25, 26, 33, 34)) n[i] = 0.0; n[14] = if (on) 1.0 else 0.0 }
+
+    /** How much of the lens blur is taken out of full-size pictures, in percent; stored so that 0 means the usual 70. */
+    val detail: Double get() = ((1 + v[35]) * USUAL_DETAIL).coerceIn(0.0, 100.0)
+    fun withDetail(percent: Double) = with(Slider.DETAIL, percent / USUAL_DETAIL - 1)
+
+    /** How many stops more light this scan could have had before the clear film would be too bright for the sensor. */
+    val room: Double get() = max(0.0, -kotlin.math.log2(maxOf(v[1], v[2], v[3]) / 0.85))
+
+    /** Ready-made style i of [styles]. */
+    fun withStyle(i: Int): FilmPrint = NativeBridge.nativeFilmStyle(v, i)?.let(::FilmPrint) ?: this
+
+    /** Printed like another photo. On the same film also with the same light and exposure (true), else only its look (false). */
+    fun matching(o: FilmPrint): Pair<FilmPrint, Boolean> {
+        val same = v[12] == o.v[12] && (4..9).all { v[it].toFloat() == o.v[it].toFloat() }
+        return Pair(NativeBridge.nativeFilmMatch(v, o.v)?.let(::FilmPrint) ?: this, same)
+    }
+
+    /** The user's own styles are kept with the slider presets, so they reach every device the same way. */
+    fun preset(name: String) = SliderPreset(name = name, entries = OWN.map { SliderPreset.Entry("film.$it", -1.0, 2.0, v[it]) })
+    fun withStyle(s: SliderPreset) = edit { n ->
+        for (i in OWN) n[i] = s.entries.firstOrNull { it.key == "film.$i" }?.value?.takeIf { it.isFinite() }?.coerceIn(if (i == 13 || i == 31) 0.0 else -1.0, if (i == 13) 2.0 else 1.0) ?: 0.0
+        n[13] = Math.round(n[13]).toDouble()
+    }
 
     /** Another photo's sliders and look on this photo's own film, light and range. */
-    fun withLookOf(o: FilmPrint) = edit { n -> for (i in 13..15) n[i] = o.v[i]; for (i in 18..30) n[i] = o.v[i] }
-    fun reset() = edit { n -> n[13] = 0.0; n[15] = 0.0; for (i in 18..30) n[i] = 0.0; n[Slider.LIGHT.at] = Slider.LIGHT.normal }
+    fun withLookOf(o: FilmPrint) = edit { n -> for (i in 13..15) n[i] = o.v[i]; for (i in 18 until VALUES) n[i] = o.v[i] }
+    fun reset() = edit { n -> n[13] = 0.0; n[15] = 0.0; for (i in 18 until VALUES) n[i] = 0.0; n[Slider.LIGHT.at] = Slider.LIGHT.normal }
 
     /** The user tapped something grey; c: its camera colour. */
     fun withGrey(c: DoubleArray): FilmPrint {
@@ -57,7 +82,22 @@ class FilmPrint private constructor(private val v: DoubleArray) {
 
     companion object {
         const val KEY = "NegativesFilm"
-        const val VALUES = 31
+        const val VALUES = 36
+
+        const val USUAL_DETAIL = 70.0
+
+        /** NR_FILM in native.h: from here on, full-size colour is made the way for scanned film. */
+        private const val FILM_WAY = 2
+
+        /** Which way full-size colour is made (nr_raw_full). */
+        fun rawQuality(s: JSONObject, best: Boolean): Int = of(s)?.let { FILM_WAY + Math.round(it.detail).toInt() } ?: if (best) 1 else 0
+
+        /** The first version had no more than this. */
+        const val FIRST = 31
+        private val OWN = listOf(13) + (18..23) + (25..34)
+
+        /** Ready-made styles, for colour or black and white. */
+        fun styles(bw: Boolean): List<String> = NativeBridge.nativeFilmStyles(bw)?.toList() ?: emptyList()
 
         /** Camera colour to density; the same for every photo. */
         val curve: CurveTable by lazy { CurveTable(NativeBridge.nativeFilmCurve()) }
@@ -65,8 +105,8 @@ class FilmPrint private constructor(private val v: DoubleArray) {
         fun parse(text: String?): FilmPrint? {
             if (text.isNullOrEmpty()) return null
             val a = text.split(' ').filter { it.isNotEmpty() }.map { it.toDoubleOrNull() ?: return null }
-            if (a.size != VALUES || a[0] != 1.0 || a.any { !it.isFinite() }) return null
-            return FilmPrint(a.toDoubleArray())
+            if ((a.size != VALUES && a.size != FIRST) || a[0] != 1.0 || a.any { !it.isFinite() }) return null
+            return FilmPrint(a.toDoubleArray().copyOf(VALUES))
         }
 
         /** The older curves stay underneath, for Lightroom and older versions. If anything else changes them, this no longer applies. */

@@ -22,6 +22,7 @@ add_library(negatives_jni SHARED
     "${NATIVE_C_DIR}/render.c"
     "${NATIVE_C_DIR}/film.c"
     "${NATIVE_C_DIR}/xtrans.c"
+    "${NATIVE_C_DIR}/xfilm.c"
     "${NATIVE_C_DIR}/lua.c"
     "${NATIVE_C_DIR}/jxl.c"
     "${NATIVE_C_DIR}/net.c"

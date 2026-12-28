@@ -178,6 +178,24 @@ class EngineParityTest {
         assertNull(FilmPrint.of(JSONObject(s.toString()).put("ToneCurvePV2012Red", arr(0.0, 255.0, 255.0, 0.0))))
         assertNull(FilmPrint.of(JSONObject(s.toString()).put(FilmPrint.KEY, "")))
         assertNull(FilmPrint.parse("1 2 3"))
+        // the newest sliders, and rows of the first version
+        val newer = "$sharedPrint 0.4 -0.5 0.1 -0.2 0.25"
+        assertEquals(newer, FilmPrint.parse(newer)!!.text)
+        assertEquals(-0.2, FilmPrint.parse(newer)!![FilmPrint.Slider.HIGHLIGHT_TINT], 0.0)
+        assertEquals(sharedPrint, FilmPrint.parse("$sharedPrint 0 0 0 0 0")!!.text)
+        assertNull(FilmPrint.parse("$sharedPrint 0"))
+        // the user's own style travels as a slider preset
+        val style = SliderPreset.fromJson(JSONObject(FilmPrint.parse(newer)!!.preset("Mine").toJson().toString()))
+        assertTrue(style.isFilmStyle)
+        val worn = FilmPrint.parse(sharedPrint)!!.with(FilmPrint.Slider.EXPOSURE, 1.0).with(FilmPrint.Slider.SKIES, 0.9).withStyle(style)
+        assertEquals(FilmPrint.parse(newer)!!.with(FilmPrint.Slider.EXPOSURE, 1.0).withDetail(FilmPrint.USUAL_DETAIL).text, worn.text)
+        // Scan Detail: 70 % unless changed, and only for Film Lab 2
+        assertEquals(70.0, FilmPrint.parse(sharedPrint)!!.detail, 1e-9)
+        assertEquals(100.0, FilmPrint.parse(sharedPrint)!!.withDetail(100.0).detail, 1e-9)
+        assertEquals(72, FilmPrint.rawQuality(JSONObject(s.toString()).also { FilmPrint.parse(sharedPrint)!!.write(it) }, true))
+        assertEquals(1, FilmPrint.rawQuality(JSONObject(), true))
+        // warmth means toning in black and white, so it does not carry over
+        assertEquals(0.0, FilmPrint.parse(sharedPrint)!!.withBw(true)[FilmPrint.Slider.WARMTH], 0.0)
     }
 
     @Test

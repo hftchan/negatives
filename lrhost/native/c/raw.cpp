@@ -232,7 +232,7 @@ const uint16_t *nr_raw_full(NRRaw *H, int best, int *w, int *h, float scale[3]) 
     if (!H->full) H->full = (uint16_t *)malloc((size_t)S.w * S.h * 8);
     if (H->full) {
       int ok = 0;
-      if (S.period == 6) ok = nr_xtrans(S.raw, S.pitch, S.w, S.h, S.cfa, S.black, S.mul, S.cam, best ? 3 : 1, H->full);
+      if (S.period == 6) ok = (best >= NR_FILM && nr_xfilm(&S, (best - NR_FILM) / 100.f, H->full)) || nr_xtrans(S.raw, S.pitch, S.w, S.h, S.cfa, S.black, S.mul, S.cam, best ? 3 : 1, H->full);
       else if (S.period == 2) {
         unsigned char b2[2][2] = {{S.cfa[0][0], S.cfa[0][1]}, {S.cfa[1][0], S.cfa[1][1]}};
         unsigned k2[2][2] = {{S.black[0][0], S.black[0][1]}, {S.black[1][0], S.black[1][1]}};

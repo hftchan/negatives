@@ -9,6 +9,9 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Colorize
+import androidx.compose.material.icons.filled.Compare
+import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.FilterVintage
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -90,7 +93,8 @@ fun FilmLabPanelView(photo: PhotoModel, state: NegativesAppState, modifier: Modi
             if (print != null) FilmLab2Tab(tab, print, isBW, analyzing, state.greyPick, ::change,
                 filmType = { ft -> mutate { r -> r.copy(filmType = ft, print = FilmPrint.parse(r.print)?.withBw(ft == FilmLab.FilmType.BW)?.text) } },
                 pickGrey = { state.greyPick = !state.greyPick },
-                relearn = ::triggerReanalyze
+                relearn = ::triggerReanalyze,
+                styles = { Styles(photo, state, print, isBW, ::change) }
             ) else when (tab) {
                 LabTab.FILM -> {
                     recipe.analysis?.let { a ->
@@ -210,11 +214,64 @@ fun FilmLabPanelView(photo: PhotoModel, state: NegativesAppState, modifier: Modi
     }
 }
 
+/** Ready-made and own styles, and matching the photo next to this one. */
+@Composable
+private fun Styles(photo: PhotoModel, state: NegativesAppState, print: FilmPrint, isBW: Boolean, change: ((FilmPrint) -> FilmPrint) -> Unit) {
+    var menu by remember { mutableStateOf(false) }
+    var match by remember { mutableStateOf(false) }
+    var name by remember { mutableStateOf<String?>(null) }
+    val ready = remember(isBW) { FilmPrint.styles(isBW) }
+    val mine = state.sliderPresets.filter { it.isFilmStyle }
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
+        Box(Modifier.weight(1f)) {
+            OutlinedButton(onClick = { menu = true }, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Default.FilterVintage, null, modifier = Modifier.size(16.dp)); Spacer(Modifier.width(6.dp)); Text("Style")
+            }
+            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                ready.forEachIndexed { i, n -> DropdownMenuItem(text = { Text(n) }, onClick = { menu = false; change { it.withStyle(i) } }) }
+                if (mine.isNotEmpty()) HorizontalDivider()
+                mine.forEach { s ->
+                    DropdownMenuItem(text = { Text(s.name) }, onClick = { menu = false; change { it.withStyle(s) } }, trailingIcon = {
+                        IconButton(onClick = { menu = false; state.saveSliderPresets(state.sliderPresets.filter { it.id != s.id }) }) { Icon(Icons.Default.Delete, "Delete ${s.name}") }
+                    })
+                }
+                HorizontalDivider()
+                DropdownMenuItem(text = { Text("Save as Style…") }, onClick = { menu = false; name = "" })
+            }
+        }
+        Box(Modifier.weight(1f)) {
+            OutlinedButton(onClick = { match = true }, modifier = Modifier.fillMaxWidth()) {
+                Icon(Icons.Default.Compare, null, modifier = Modifier.size(16.dp)); Spacer(Modifier.width(6.dp)); Text("Match")
+            }
+            DropdownMenu(expanded = match, onDismissRequest = { match = false }) {
+                DropdownMenuItem(text = { Text("Photo Before") }, onClick = { match = false; state.matchFilmLab(photo, -1) })
+                DropdownMenuItem(text = { Text("Photo After") }, onClick = { match = false; state.matchFilmLab(photo, 1) })
+            }
+        }
+    }
+    name?.let { typed ->
+        AlertDialog(
+            onDismissRequest = { name = null },
+            title = { Text("Save as Style") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Keeps the look and sliders, not exposure or Correct Light. It reaches your other devices when they sync.")
+                    OutlinedTextField(typed, { name = it }, label = { Text("Name") }, singleLine = true)
+                }
+            },
+            confirmButton = {
+                TextButton(enabled = typed.isNotBlank(), onClick = { state.saveSliderPresets(state.sliderPresets + print.preset(typed.trim().take(60))); name = null }) { Text("Save") }
+            },
+            dismissButton = { TextButton(onClick = { name = null }) { Text("Cancel") } }
+        )
+    }
+}
+
 /** The controls of Film Lab 2: the same ones, names and ranges as on iPhone and iPad. */
 @Composable
 private fun FilmLab2Tab(
     tab: LabTab, print: FilmPrint, isBW: Boolean, busy: Boolean, picking: Boolean,
-    change: ((FilmPrint) -> FilmPrint) -> Unit, filmType: (FilmLab.FilmType) -> Unit, pickGrey: () -> Unit, relearn: () -> Unit
+    change: ((FilmPrint) -> FilmPrint) -> Unit, filmType: (FilmLab.FilmType) -> Unit, pickGrey: () -> Unit, relearn: () -> Unit, styles: @Composable () -> Unit
 ) {
     @Composable
     fun slider(title: String, s: FilmPrint.Slider, range: ClosedFloatingPointRange<Double> = -100.0..100.0, scale: Double = 100.0, unit: String = "", left: String? = null, right: String? = null) =
@@ -238,7 +295,11 @@ private fun FilmLab2Tab(
                             shape = SegmentedButtonDefaults.itemShape(i, FilmPrint.Look.entries.size)) { Text(l.title, maxLines = 1) }
                     }
                 }
+                if (print.look != FilmPrint.Look.ACCURATE) {
+                    LabSlider("Look Strength", (1 - print[FilmPrint.Slider.LOOK_LESS]) * 100, 0.0..100.0, 100.0, "%") { v -> change { it.with(FilmPrint.Slider.LOOK_LESS, 1 - v / 100) } }
+                }
             }
+            styles()
             slider("Exposure", FilmPrint.Slider.EXPOSURE, scale = 50.0)
             slider("Contrast", FilmPrint.Slider.CONTRAST)
             if (!isBW) {
@@ -248,6 +309,10 @@ private fun FilmLab2Tab(
                     Text(if (picking) "Tap something grey in the photo" else "Set Grey")
                 }
                 Text("Colours come from the whole roll. Film: ${print.film}.", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+            if (print.room > 0.7) {
+                val times = Math.pow(2.0, Math.floor(print.room * 2) / 2)
+                Text("This scan used little of the sensor. About ${times.roundToInt()}× the shutter time would give cleaner colours.", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
                 OutlinedButton(onClick = relearn, enabled = !busy, modifier = Modifier.weight(1f)) {
@@ -264,7 +329,18 @@ private fun FilmLab2Tab(
             HorizontalDivider(color = line)
             slider("Highlights", FilmPrint.Slider.HIGHLIGHTS)
             slider("Shadows", FilmPrint.Slider.SHADOWS)
-            slider("Blacks", FilmPrint.Slider.BLACKS)
+            slider("Whites", FilmPrint.Slider.WHITES, left = "Faded", right = "Bright")
+            slider("Blacks", FilmPrint.Slider.BLACKS, left = "Deep", right = "Faded")
+            HorizontalDivider(color = line)
+            LabSlider("Scan Detail", print.detail, 0.0..100.0, FilmPrint.USUAL_DETAIL, "%", "As scanned", "Sharpest film") { v -> change { it.withDetail(v) } }
+            Text("Takes out the blur of the scanning lens. Zoom in to see it. Fujifilm X-Trans cameras only.", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            if (isBW) {
+                HorizontalDivider(color = line)
+                slider("Toning", FilmPrint.Slider.WARMTH, left = "Cold", right = "Sepia")
+                slider("Toning Tint", FilmPrint.Slider.TINT, left = "Green", right = "Magenta")
+                slider("Shadow Toning", FilmPrint.Slider.SHADOW_WARMTH, left = "Cold", right = "Sepia")
+                slider("Highlight Toning", FilmPrint.Slider.HIGHLIGHT_WARMTH, left = "Cold", right = "Sepia")
+            }
         }
 
         else -> {
@@ -273,7 +349,9 @@ private fun FilmLab2Tab(
             slider("Correct Light", FilmPrint.Slider.LIGHT, 0.0..100.0, unit = "%", left = "Keep the mood", right = "Neutral")
             HorizontalDivider(color = line)
             slider("Shadow Warmth", FilmPrint.Slider.SHADOW_WARMTH, left = "Blue", right = "Yellow")
+            slider("Shadow Tint", FilmPrint.Slider.SHADOW_TINT, left = "Green", right = "Magenta")
             slider("Highlight Warmth", FilmPrint.Slider.HIGHLIGHT_WARMTH, left = "Blue", right = "Yellow")
+            slider("Highlight Tint", FilmPrint.Slider.HIGHLIGHT_TINT, left = "Green", right = "Magenta")
             HorizontalDivider(color = line)
             slider("Saturation", FilmPrint.Slider.SATURATION)
             slider("Skies", FilmPrint.Slider.SKIES, left = "Cyan", right = "Deep blue")

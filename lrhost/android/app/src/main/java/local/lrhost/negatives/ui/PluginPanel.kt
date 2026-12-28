@@ -152,7 +152,7 @@ private fun SliderPresetsBar(w: PlugWindow, state: NegativesAppState, sliders: L
                     leadingIcon = { Icon(Icons.Default.AddCircleOutline, null) },
                     onClick = { expanded = false; presetName = ""; creating = true }
                 )
-                state.sliderPresets.forEach { preset ->
+                state.sliderPresets.filter { !it.isFilmStyle }.forEach { preset ->
                     DropdownMenuItem(
                         text = { Text(preset.name) },
                         leadingIcon = { Icon(Icons.Default.Tune, null) },

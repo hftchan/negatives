@@ -26,6 +26,9 @@ typedef struct {
   float warmth, tint, lightAmount;                          // -1..1, -1..1, 0..1 (how much of `light` is taken out)
   float shadowWarmth, highlightWarmth;                      // -1..1: print filters that act only in the dark or bright part
   float saturation, skies, stone, leaves;                   // -1..1: overall, and three natural colours on their own
+  float lookLess;                                           // 0..1: how much of the paper's own character is left out
+  float whites, shadowTint, highlightTint;                  // -1..1: faded or glowing whites; green to magenta in only the dark or bright part
+  float detail;                                             // -1..: how much lens blur is taken out of a full-size picture, 0.7 * (1 + detail). Not colour: used by raw.cpp
 } NFPhoto;
 /* im: half-float RGBA camera colour, uncropped */
 int nf_edge(const uint16_t *im, int w, int h, NFEdge *out);
@@ -50,9 +53,16 @@ int nf_film(const NFScan *s, const int *camera, int n, NFPhoto *out, int *film);
 /* the same, remembering: known holds one photo of every film learned before from eight photos or more */
 int nf_film_known(const NFScan *s, const int *camera, int n, const NFPhoto *known, int nk, NFPhoto *out, int *film);
 /* The same thing as a row of numbers, which is how it is stored and synced: [0] = 1 (version), then the fields of NFPhoto in order */
-#define NF_VALUES 31
+#define NF_VALUES 36
+#define NF_FIRST 31                                          // the first version had no more than this; the rest is 0 then
 int nf_load(const double *v, int n, NFPhoto *p);                 // 0 = not one of ours
 void nf_save(const NFPhoto *p, double *v);
+/* ready-made styles for colour (bw 0) and black and white (bw 1). They set the look and the sliders, never exposure or how much of the light is corrected */
+#define NF_STYLES 7
+const char *nf_style_name(int bw, int i);
+void nf_style(NFPhoto *p, int i);
+/* print p like `from`. On the same film (1) also with the same light and exposure, so the same thing in both photos gets the same colour; else (0) only its look */
+int nf_match(NFPhoto *p, const NFPhoto *from);
 /* the renderer's tables; any of them may be null, and p too when only the curve is wanted. curve: NR_T values, encoded transmission to table position. gain: what camera colour is multiplied by. lut: 3*N^3, encoded ProPhoto */
 void nf_bake(const NFPhoto *p, int N, float gain[3], float *curve, float *lut);
 /* one colour through the whole recipe: density over the film edge to linear sRGB (reference for tests) */

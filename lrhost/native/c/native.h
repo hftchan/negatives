@@ -32,6 +32,11 @@ uint8_t *nr_raw_pack(NRRaw *, int tw, int th, uint32_t **tiles, int *ntiles, siz
 const uint16_t *nr_raw_full(NRRaw *, int best, int *w, int *h, float scale[3]);     // every pixel in colour: 4 x 16 bit, value * scale = camera colour; valid until close
 int nr_xtrans(const uint16_t *raw, int pitch, int w, int h, const unsigned char cfa[6][6], const unsigned black[6][6], const float mul[3], const float cam[3][3], int passes, uint16_t *out);   // X-Trans sensor values to 4 x 16 bit; 0: not possible
 int nr_bayer(const uint16_t *raw, int pitch, int w, int h, const unsigned char cfa[2][2], const unsigned black[2][2], const float mul[3], int best, uint16_t *out);  // Bayer sensor values to 4 x 16 bit; 0: not possible
+#define NR_FILM 2                                           // for `best` of nr_raw_full: this plus 0 to 100 (how much of the lens blur is taken out) gives the scanned-film method below, where the sensor allows it
+int nr_xfilm(const NRSensor *, float detail, uint16_t *out);  // X-Trans sensor values of a film scan to 4 x 16 bit; detail 0 to 1; 0: not possible
+int nr_xfilm_place(const unsigned char cfa[6][6], int *sy, int *sx);
+int nr_xfilm_setup(const NRSensor *, float *weights, float *gain);  // the same for a GPU. weights: [as scanned, blur removed][y % 6 * 6 + x % 6][7 x 7][colour], 10584 in all; gain: white balance and evening, [y % 12][x % 12]; 0: not possible
+void nr_even(const uint16_t *raw, int pitch, int w, int h, const unsigned char cfa[6][6], const unsigned black[6][6], unsigned white, float gain[12][12], float level[3]);  // evens out pixels of one colour that differ, by place in 12 x 12
 void nr_raw_close(NRRaw *);
 /* ---- picture maths ---- */
 #define NR_T 4098                                           // length of every 1D table (4096 steps, plus two)

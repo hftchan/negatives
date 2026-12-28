@@ -44,4 +44,6 @@ struct SliderPreset: Codable, Identifiable {
   var id = UUID()
   let name: String
   let entries: [Entry]
+  /// a style of Film Lab 2, not sliders of a plug-in
+  var isFilmStyle: Bool { !entries.isEmpty && entries.allSatisfy { $0.key.hasPrefix("film.") } }
 }

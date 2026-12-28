@@ -80,9 +80,12 @@ final class GPU { static let shared = GPU(); let dev: MTLDevice, queue: MTLComma
     return pics.first { $0.id == id }?.level ?? 0
   }
   // Only a full sensor texture has the same coordinates and precision as export.
-  func fullSensor(_ id: String) -> (tex: MTLTexture, scale: SIMD3<Float>)? {
+  private var made: (id: String, quality: Int32)?   // how the one full sensor texture was made
+  func fullQuality(_ id: String) -> Int32? { lock.lock(); defer { lock.unlock() }; return made?.id == id ? made?.quality : nil }
+  func fullSensor(_ id: String, _ quality: Int32) -> (tex: MTLTexture, scale: SIMD3<Float>)? {
     lock.lock(); defer { lock.unlock() }
-    guard let x = pics.first(where: { $0.id == id && $0.level == 3 && $0.t.pixelFormat == .rgba16Unorm }) else { return nil }
+    // a normal camera has one way only, except for film
+    guard made?.id == id, made?.quality == quality || (made!.quality < NR_FILM && quality < NR_FILM), let x = pics.first(where: { $0.id == id && $0.level == 3 && $0.t.pixelFormat == .rgba16Unorm }) else { return nil }
     return (x.t, x.scale)
   }
   func drop(_ id: String) { lock.lock(); defer { lock.unlock() }; pics.removeAll { $0.id == id } }
@@ -91,9 +94,10 @@ final class GPU { static let shared = GPU(); let dev: MTLDevice, queue: MTLComma
 
   /// make a texture off the main thread, then hand it over with take()
   func texture(_ m: Pic) -> MTLTexture? { let k = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: m.w, height: m.h, mipmapped: true); guard let t = dev.makeTexture(descriptor: k) else { return nil }; t.replace(region: MTLRegionMake2D(0, 0, m.w, m.h), mipmapLevel: 0, withBytes: m.p, bytesPerRow: m.w * 8); if t.mipmapLevelCount > 1 { guard let b = queue.makeCommandBuffer(), let e = b.makeBlitCommandEncoder() else { return nil }; e.generateMipmaps(for: t); e.endEncoding(); b.commit(); b.waitUntilCompleted(); guard b.status == .completed else { return nil } }; return t }
-  func take(_ id: String, _ t: MTLTexture, level: Int, scale: SIMD3<Float> = SIMD3<Float>(1, 1, 1), inset: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1)) {
+  func take(_ id: String, _ t: MTLTexture, level: Int, scale: SIMD3<Float> = SIMD3<Float>(1, 1, 1), inset: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1), quality: Int32 = 0) {
     lock.lock(); defer { lock.unlock() }
-    guard !pics.contains(where: { $0.id == id && $0.level >= level }) else { return }
+    guard !pics.contains(where: { $0.id == id && ($0.level > level || ($0.level == level && level != 3)) }) else { return }
+    if level == 3 { made = (id, quality) }
     pics.removeAll { $0.id == id || (level == 3 && $0.level == 3) }
     pics.append((id, t, scale, inset, level))
     // One full sensor plus a bounded preview cache, including portrait textures.
@@ -247,7 +251,7 @@ final class Canvas: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate { priv
           let g = GPU.shared, let e = Model.shared.engine, let i = p.eid else { return }
     guard asked[p.id] == nil else { return }
     let level = g.level(p.id)
-    let need: Int
+    let need: Int, quality = rawQuality(p.s, best: false)
     switch level {
     case 0: need = 1
     case 1: need = 2
@@ -260,7 +264,8 @@ final class Canvas: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate { priv
       let fraction = span / Double(max(1, p.shot!.w, p.shot!.h))
       guard shown > CGFloat(g.size(p.id)) * fraction else { return }
       need = 3
-    default: return
+    default: // Scan Detail was changed, or the photo went to or from Film Lab 2
+      guard !p.reference, let q = g.fullQuality(p.id), q != quality else { return }; need = 3
     }
     asked[p.id] = need
     Task { @MainActor [weak self] in
@@ -278,19 +283,19 @@ final class Canvas: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate { priv
           if tex == nil { let m = try await e.pixels(p.src); tex = await Task.detached { g.texture(m) }.value }
         } else {
           if let res = (try? await e.raw.run(urgent: true) { () -> (MTLTexture, SIMD3<Float>, CGRect)? in guard let gp = GPUPipeline.shared else { return nil }; return try e.withRawSensor(p.src.file) { s, info -> (MTLTexture, SIMD3<Float>, CGRect)? in
-            guard let dm = gp.demosaicTexture(s, best: false, mipmapped: true) else { return nil }
+            guard let dm = gp.demosaicTexture(s, quality: quality, mipmapped: true) else { return nil }
             let ic = CGRect(x: Double(info.crop[0]) / Double(info.w), y: Double(info.crop[1]) / Double(info.h), width: Double(info.crop[2]) / Double(info.w), height: Double(info.crop[3]) / Double(info.h))
             return (dm.tex, dm.scale, ic)
           } }) ?? nil {
             tex = res.0; scale = res.1; inset = res.2
           }
-          if tex == nil { let m = try await e.full(p.src).0; tex = await Task.detached { g.texture(m) }.value }
+          if tex == nil { let m = try await e.full(p.src, quality: quality).0; tex = await Task.detached { g.texture(m) }.value }
         }
         self?.asked[p.id] = nil
         guard let tex else { throw Fail("Could not create the preview texture") }
         if self?.photo === p, p.reference || Model.shared.current === p, UIApplication.shared.applicationState != .background,
            !p.roll.gone, p.reference || p.roll.photos.contains(p) {
-          g.take(p.id, tex, level: need, scale: scale, inset: inset)
+          g.take(p.id, tex, level: need, scale: scale, inset: inset, quality: quality)
           self?.port.sharp = tex.width
           self?.drawNow()
           self?.want()

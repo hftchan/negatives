@@ -332,10 +332,10 @@ import SwiftUI
       let res: (g1: Double, g3: Double, gDev: Double, c1: Double, c3: Double, cDev: Double, meanD: Double, maxD: Int) = try await eng.raw.run {
         // GPU 1-pass & 3-pass demosaic + full-res 24MP develop
         let tg1 = ms()
-        guard try eng.withRawSensor(st.src.file, { s, _ in gp.demosaicTexture(s, best: false, mipmapped: false) }) != nil else { throw Fail("GPU 1-pass failed") }
+        guard try eng.withRawSensor(st.src.file, { s, _ in gp.demosaicTexture(s, quality: 0, mipmapped: false) }) != nil else { throw Fail("GPU 1-pass failed") }
         let g1 = ms() - tg1
         let tg3 = ms()
-        guard let dm3 = try eng.withRawSensor(st.src.file, { s, _ in gp.demosaicTexture(s, best: true, mipmapped: false) }) else { throw Fail("GPU demosaic failed") }
+        guard let dm3 = try eng.withRawSensor(st.src.file, { s, _ in gp.demosaicTexture(s, quality: 1, mipmapped: false) }) else { throw Fail("GPU demosaic failed") }
         let g3 = ms() - tg3
         let tgDev = ms()
         guard let gBmp = gp.developBitmap(tex: dm3.tex, texScale: dm3.scale, plan: q, crop: crop, long: nil, rot: 0, space: .p3, bits: 8, channels: 4, sharpen: 0.5) else { throw Fail("GPU develop failed") }
@@ -429,7 +429,7 @@ import SwiftUI
       let st = try await m.engine.photoState(i), eng = m.engine!
       let q = Plan(st.prof, st.neutral, st.settings, st.look)
       let res: (spacesMaxMean: Double, rotsMaxMean: Double, res1200PSNR: Double, res1200Mean: Double, edgesOK: Bool, detail: String) = try await eng.raw.run {
-        guard let dm1 = try eng.withRawSensor(st.src.file, { s, _ in gp.demosaicTexture(s, best: false, mipmapped: false) }) else { throw Fail("GPU demosaic failed") }
+        guard let dm1 = try eng.withRawSensor(st.src.file, { s, _ in gp.demosaicTexture(s, quality: 0, mipmapped: false) }) else { throw Fail("GPU demosaic failed") }
         // Reference full 3-pass CPU demosaic (kept locked for entire comparison so px3 lifetime is 100% guaranteed)
         return try eng.withRaw(st.src.file) { h, _ in
           var w3: Int32 = 0, h3: Int32 = 0, sc3: [Float] = [0, 0, 0]
@@ -532,6 +532,13 @@ import SwiftUI
       recipe.print = print2.text; m.updateFilmLab(p, recipe: recipe)
       let film2OK = q2.plain && film2.0 < 1.0 && classicOK && m.plan(p)?.plain == true
 
+      // 1c. Scan Detail: the same full-size colours from the graphics chip and the processor
+      let sharpDiff: Double = try await m.engine.raw.run { [engine = m.engine!, file = p.src.file] in guard let gp = GPUPipeline.shared else { return 0 }
+        guard let dm = try engine.withRawSensor(file, { s, _ in gp.demosaicTexture(s, quality: NR_FILM + 70, mipmapped: false) }) else { throw Fail("Scan Detail failed on the graphics chip") }
+        return try engine.withRaw(file) { h, _ in var w: Int32 = 0, k: Int32 = 0, sc: [Float] = [0, 0, 0]; guard let px = nr_raw_full(h.h, NR_FILM + 70, &w, &k, &sc), let up = gp.uploadDemosaiced(px, w: Int(w), h: Int(k), scale: sc) else { throw Fail("Scan Detail failed on the processor") }
+          let at = [Int(w) / 3, Int(k) / 3, 640, 640], pics = [dm, up].map { gp.developBitmap(tex: $0.tex, texScale: $0.scale, plan: q2, crop: at, long: nil, rot: 0, space: .p3, bits: 8, channels: 4, sharpen: 0) }
+          guard let a = pics[0], let b = pics[1] else { throw Fail("develop") }; return diff([UInt8](a.data), [UInt8](b.data)).0 } }
+
       // 2. Pro Framing (straighten + stretch) through BOTH CoreImage JPEG and 16-bit TIFF Bitmap paths
       p.framing = Framing(angle: 7.5, stretch: 12)
       m.engine.prepare([id], p.s)
@@ -556,11 +563,12 @@ import SwiftUI
       await pause(0.25)
       NotificationCenter.default.post(name: .tool, object: "single")
       await pause(0.15)
-      return (flOK && film2OK && frameOK && restoredOK, [
+      return (flOK && film2OK && sharpDiff < 0.5 && frameOK && restoredOK, [
         "analyzeMs": round1(analyzeMs),
         "stops": round1(analysis.estimatedStops),
         "filmLabMean": round2(flDelta.0),
         "filmLab2Mean": round2(film2.0),
+        "scanDetailMean": round2(sharpDiff),
         "filmLab2LearnMs": round1(learnMs),
         "frameJPEG": .str(jImg.map { "\($0.width)x\($0.height)" } ?? "fail"),
         "frameTIFF16": .str(tImg.map { "\($0.width)x\($0.height)" } ?? "fail"),

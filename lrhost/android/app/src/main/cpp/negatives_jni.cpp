@@ -985,6 +985,34 @@ static bool loadFilm(JNIEnv *env, jdoubleArray jValues, NFPhoto &p) {
     return nf_load(v, NF_VALUES, &p) != 0;
 }
 
+static jdoubleArray saveFilm(JNIEnv *env, const NFPhoto &p) {
+    double v[NF_VALUES];
+    nf_save(&p, v);
+    jdoubleArray out = env->NewDoubleArray(NF_VALUES);
+    if (out) env->SetDoubleArrayRegion(out, 0, NF_VALUES, v);
+    return out;
+}
+
+JNIEXPORT jobjectArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeFilmStyles(JNIEnv *env, jclass, jboolean bw) {
+    jobjectArray out = env->NewObjectArray(NF_STYLES, env->FindClass("java/lang/String"), nullptr);
+    for (int i = 0; out && i < NF_STYLES; i++) env->SetObjectArrayElement(out, i, env->NewStringUTF(nf_style_name(bw, i)));
+    return out;
+}
+
+JNIEXPORT jdoubleArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeFilmStyle(JNIEnv *env, jclass, jdoubleArray jValues, jint i) {
+    NFPhoto p;
+    if (!loadFilm(env, jValues, p)) return nullptr;
+    nf_style(&p, i);
+    return saveFilm(env, p);
+}
+
+JNIEXPORT jdoubleArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeFilmMatch(JNIEnv *env, jclass, jdoubleArray jValues, jdoubleArray jFrom) {
+    NFPhoto p, q;
+    if (!loadFilm(env, jValues, p) || !loadFilm(env, jFrom, q)) return nullptr;
+    nf_match(&p, &q);
+    return saveFilm(env, p);
+}
+
 JNIEXPORT jfloatArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeFilmBake(JNIEnv *env, jclass, jdoubleArray jValues, jint n, jfloatArray jGain) {
     NFPhoto p;
     if (n < 2 || n > 64 || !loadFilm(env, jValues, p)) return nullptr;

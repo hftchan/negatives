@@ -134,6 +134,34 @@ static inline int xt_hex(constant XTP &p, int r3, int c3, int k) {
   return p.hex_dx[idx] + p.hex_dy[idx] * p.sw;
 }
 
+/* Camera-scanned film: one weighted sum of 7 x 7 sensor pixels per place (c/xfilm.c, the same numbers) */
+struct XFP { int pitch, w, h; float mix; float black[36]; float gain[144]; };
+kernel void xfilm_k(
+  device const ushort *raw [[buffer(0)]],
+  constant XFP &p [[buffer(1)]],
+  device const packed_float3 *W [[buffer(2)]],
+  texture2d<float, access::write> dst [[texture(0)]],
+  uint2 gid [[thread_position_in_grid]])
+{
+  int x = int(gid.x), y = int(gid.y);
+  if (x >= p.w || y >= p.h) return;
+  int sx[7], c6[7], c12[7];
+  for (int d = 0; d < 7; d++) { sx[d] = xt_within(x + d - 3, p.w); c6[d] = sx[d] % 6; c12[d] = sx[d] % 12; }
+  device const packed_float3 *A = W + (y % 6 * 6 + x % 6) * 49, *B = A + 36 * 49;
+  float3 a = 0, b = 0;
+  for (int e = 0; e < 7; e++) {
+    int sy = xt_within(y + e - 3, p.h), r6 = sy % 6 * 6, r12 = sy % 12 * 12;
+    device const ushort *R = raw + uint(sy) * uint(p.pitch);
+    for (int d = 0; d < 7; d++) {
+      float v = (float(R[sx[d]]) - p.black[r6 + c6[d]]) * p.gain[r12 + c12[d]];
+      a += v * float3(A[e * 7 + d]); b += v * float3(B[e * 7 + d]);
+    }
+  }
+  a = max(a, 0.f);
+  float3 f = clamp(a + p.mix * (b - a), .4f * a, 2.5f * a);
+  dst.write(float4(min(f / 65535.f, 1.f), 0), gid);
+}
+
 kernel void xt_load_k(
   device const ushort *raw [[buffer(0)]],
   constant XTP &p [[buffer(1)]],
@@ -743,6 +771,10 @@ private struct BayerParams {
   var mul: (Float, Float, Float) = (1, 1, 1)
 }
 
+private struct XFParams {
+  var pitch: Int32 = 0, w: Int32 = 0, h: Int32 = 0, mix: Float = 0
+}
+
 private struct XTParams {
   var pitch: Int32 = 0, w: Int32 = 0, h: Int32 = 0
   var sw: Int32 = 0, sh: Int32 = 0, y0: Int32 = 0, ch: Int32 = 0, edge: Int32 = 0, nd: Int32 = 4, sr: Int32 = 0, sc: Int32 = 0, planeOffset: Int32 = 0
@@ -775,7 +807,7 @@ final class GPUPipeline {
   static let shared = GPUPipeline()
   let dev: MTLDevice, queue: MTLCommandQueue
   private let pShrink, pBayer: MTLComputePipelineState
-  private let pXtLoad, pXtGreen, pXtIso, pXtRB, pXtGsq, pXtP2Copy, pXtP2G, pXtLabSlope, pXtHomo, pXtFin: MTLComputePipelineState
+  private let pXFilm, pXtLoad, pXtGreen, pXtIso, pXtRB, pXtGsq, pXtP2Copy, pXtP2G, pXtLabSlope, pXtHomo, pXtFin: MTLComputePipelineState
   private let pDevColor, pDevSharpH, pDevOutBuf, pDevOutTex: MTLComputePipelineState
   private let pBenchFP16, pBenchFP32, pBenchBW: MTLComputePipelineState
   private let demosaicLock = NSLock()
@@ -791,7 +823,7 @@ final class GPUPipeline {
         return try d.makeComputePipelineState(function: fn)
       }
       pShrink = try mk("raw_shrink_k"); pBayer = try mk("bayer_demosaic_k")
-      pXtLoad = try mk("xt_load_k"); pXtGreen = try mk("xt_green_k"); pXtIso = try mk("xt_spread_iso_k")
+      pXFilm = try mk("xfilm_k"); pXtLoad = try mk("xt_load_k"); pXtGreen = try mk("xt_green_k"); pXtIso = try mk("xt_spread_iso_k")
       pXtRB = try mk("xt_spread_rb_k"); pXtGsq = try mk("xt_spread_gsq_k"); pXtP2Copy = try mk("xt_pass2_copy_k")
       pXtP2G = try mk("xt_pass2_g_k"); pXtLabSlope = try mk("xt_lab_slope_tg_k")
       pXtHomo = try mk("xt_homo_k"); pXtFin = try mk("xt_finish_k")
@@ -882,19 +914,19 @@ final class GPUPipeline {
 
   /// Non-blocking GPU demosaic attempt for heterogeneous CPU+GPU batch scheduling:
   /// returns nil immediately if another lane is already using the GPU demosaic engine so caller can run CPU nr_raw_full in parallel!
-  func tryDemosaicTexture(_ s: NRSensor, best: Bool, mipmapped: Bool = false) -> (tex: MTLTexture, scale: SIMD3<Float>)? {
+  func tryDemosaicTexture(_ s: NRSensor, quality: Int32, mipmapped: Bool = false) -> (tex: MTLTexture, scale: SIMD3<Float>)? {
     guard demosaicLock.try() else { return nil }
     defer { demosaicLock.unlock() }
-    return demosaicLocked(s, best: best, mipmapped: mipmapped)
+    return demosaicLocked(s, quality: quality, mipmapped: mipmapped)
   }
 
   /// Full-resolution GPU Demosaic (both X-Trans Markesteijn 1/3-pass AND Bayer Malvar-He-Cutler) -> rgba16Unorm MTLTexture + texScale
-  func demosaicTexture(_ s: NRSensor, best: Bool, mipmapped: Bool = false) -> (tex: MTLTexture, scale: SIMD3<Float>)? {
+  func demosaicTexture(_ s: NRSensor, quality: Int32, mipmapped: Bool = false) -> (tex: MTLTexture, scale: SIMD3<Float>)? {
     demosaicLock.lock(); defer { demosaicLock.unlock() }
-    return demosaicLocked(s, best: best, mipmapped: mipmapped)
+    return demosaicLocked(s, quality: quality, mipmapped: mipmapped)
   }
 
-  private func demosaicLocked(_ s: NRSensor, best: Bool, mipmapped: Bool) -> (tex: MTLTexture, scale: SIMD3<Float>)? {
+  private func demosaicLocked(_ s: NRSensor, quality: Int32, mipmapped: Bool) -> (tex: MTLTexture, scale: SIMD3<Float>)? {
     let w = Int(s.w), h = Int(s.h)
     guard w >= 48, h >= 48, let (rawBuf, rawOff) = sensorBuffer(s) else { return nil }
     let scale = SIMD3<Float>(s.scale.0 * 65535.0, s.scale.1 * 65535.0, s.scale.2 * 65535.0)
@@ -924,6 +956,25 @@ final class GPUPipeline {
     }
 
     guard s.period == 6 else { return nil }
+    if quality >= NR_FILM {
+      var weights = [Float](repeating: 0, count: 10584), gain = [Float](repeating: 0, count: 144), sensor = s
+      if nr_xfilm_setup(&sensor, &weights, &gain) != 0 {
+        let head = XFParams(pitch: s.pitch, w: s.w, h: s.h, mix: Float(quality - NR_FILM) / 100)
+        var bytes = withUnsafeBytes(of: head) { Data($0) }
+        for x in copyCFA(s).1.map(Float.init) + gain { withUnsafeBytes(of: x) { bytes.append(contentsOf: $0) } }
+        guard let wBuf = dev.makeBuffer(bytes: weights, length: weights.count * 4, options: .storageModeShared), let cmd = queue.makeCommandBuffer(), let enc = cmd.makeComputeCommandEncoder() else { return nil }
+        enc.setBuffer(rawBuf, offset: rawOff, index: 0)
+        bytes.withUnsafeBytes { enc.setBytes($0.baseAddress!, length: $0.count, index: 1) }
+        enc.setBuffer(wBuf, offset: 0, index: 2)
+        enc.setTexture(outTex, index: 0)
+        dispatch2D(enc, pXFilm, w, h)
+        enc.endEncoding()
+        if mipmapped, outTex.mipmapLevelCount > 1 { guard let blit = cmd.makeBlitCommandEncoder() else { return nil }; blit.generateMipmaps(for: outTex); blit.endEncoding() }
+        cmd.commit(); cmd.waitUntilCompleted()
+        return cmd.status == .completed ? (outTex, scale) : nil
+      }
+    }
+    let best = quality >= 1
     let (col, blk) = copyCFA(s)
     var counts = [0, 0, 0, 0]; for v in col { counts[Int(v & 3)] += 1 }
     guard counts[0] == 8, counts[1] == 20, counts[2] == 8 else { return nil }

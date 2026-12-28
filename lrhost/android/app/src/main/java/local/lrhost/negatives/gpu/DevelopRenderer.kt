@@ -78,6 +78,9 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
         pendingUploads.add(PendingUpload(photoId, pic, level))
     }
 
+    /** Which photo the one full-size texture shows, and how its colour was made. */
+    @Volatile var fullMade: Pair<String, Int>? = null
+
     fun hasLevel(photoId: String, minLevel: Int): Boolean = synchronized(texLock) {
         texCache.any { it.id == photoId && it.level >= minLevel }
     }
@@ -280,7 +283,7 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
         while (uploaded < 2) {
             val item = pendingUploads.poll() ?: break
             uploaded++
-            val alreadyHigher = synchronized(texLock) { texCache.any { it.id == item.id && it.level >= item.level } }
+            val alreadyHigher = synchronized(texLock) { texCache.any { it.id == item.id && (it.level > item.level || (it.level == item.level && item.level != 3)) } }
             if (alreadyHigher) { item.pic.close(); continue }
             val ids = IntArray(1)
             GLES32.glGenTextures(1, ids, 0)

@@ -7,6 +7,9 @@ struct FilmLabPanel: View {
   @Environment(Model.self) private var m
   @State private var tab = Tab.film
   @State private var analyzing = false
+  @AppStorage("editor.sliderPresets") private var stored = Data()
+  @State private var naming = false
+  @State private var styleName = ""
 
   enum Tab: String, CaseIterable, Identifiable {
     case film = "Film"
@@ -101,6 +104,32 @@ struct FilmLabPanel: View {
     })) { Text("Film Lab 2").tag(true); Text("Classic").tag(false) }
       .pickerStyle(.segmented)
   }
+  /// all saved presets; the styles among them are the user's own
+  private var presets: [SliderPreset] { (try? JSONDecoder().decode([SliderPreset].self, from: stored)) ?? [] }
+  private func save(_ l: [SliderPreset]) { guard let d = try? JSONEncoder().encode(l) else { return }; stored = d; m.syncNow() }
+  private var styles: some View {
+    HStack(spacing: 10) {
+      Menu {
+        ForEach(Array(FilmPrint.styles(bw: isBW).enumerated()), id: \.offset) { i, name in Button(name) { change { $0.style(i) } } }
+        let mine = presets.filter(\.isFilmStyle)
+        if !mine.isEmpty { Section("My styles") { ForEach(mine) { s in Button(s.name) { change { $0.apply(s) } } } } }
+        Section {
+          Button("Save as Style…", systemImage: "plus.circle") { styleName = ""; naming = true }
+          if !mine.isEmpty { Menu("Delete Style") { ForEach(mine) { s in Button(s.name, role: .destructive) { save(presets.filter { $0.id != s.id }) } } } }
+        }
+      } label: { Label("Style", systemImage: "camera.filters").frame(maxWidth: .infinity) }
+      Menu {
+        Button("Photo Before", systemImage: "arrow.left") { m.matchFilmLab(photo, -1) }
+        Button("Photo After", systemImage: "arrow.right") { m.matchFilmLab(photo, 1) }
+      } label: { Label("Match", systemImage: "equal.circle").frame(maxWidth: .infinity) }
+    }
+    .buttonStyle(.bordered).font(.subheadline)
+    .alert("Save as Style", isPresented: $naming) {
+      TextField("Name", text: $styleName)
+      Button("Cancel", role: .cancel) {}
+      Button("Save") { let n = String(styleName.trimmingCharacters(in: .whitespacesAndNewlines).prefix(60)); if let q = print, !n.isEmpty { save(presets + [q.preset(named: n)]) } }
+    } message: { Text("Keeps the look and sliders, not exposure or Correct Light. It reaches your other devices when they sync.") }
+  }
   private var filmType: some View {
     Picker("Film Type", selection: Binding(get: { recipe.filmType }, set: { v in update { r in r.filmType = v; if var q = r.print.flatMap(FilmPrint.init(text:)) { q.bw = v == .bw; r.print = q.text } } })) {
       ForEach(FilmLab.FilmType.allCases) { Text($0.rawValue).tag($0) }
@@ -114,8 +143,10 @@ struct FilmLabPanel: View {
         VStack(alignment: .leading, spacing: 6) {
           Text("Look").font(.subheadline)
           Picker("Look", selection: Binding(get: { q.look }, set: { v in change { $0.look = v } })) { ForEach(FilmPrint.Look.allCases) { Text($0.title).tag($0) } }.pickerStyle(.segmented)
+          if q.look != .accurate { LabSlider(title: "Look Strength", value: Binding(get: { ((1 - q[.lookLess]) * 100).rounded() }, set: { v in change { $0[.lookLess] = 1 - v / 100 } }), range: 0...100, defaultValue: 100, unit: "%") }
         }
       }
+      styles
       slider("Exposure", .exposure, scale: 50)
       slider("Contrast", .contrast)
       if !isBW {
@@ -123,6 +154,7 @@ struct FilmLabPanel: View {
           .buttonStyle(.bordered).tint(m.greyPick ? .film : nil)
         Text("Colours come from the whole roll. Film: \(q.film).").font(.caption).foregroundStyle(.secondary)
       }
+      if q.room > 0.7 { Label(String(format: "This scan used little of the sensor. About %.0f× the shutter time would give cleaner colours.", pow(2, (q.room * 2).rounded(.down) / 2)), systemImage: "lightbulb").font(.caption).foregroundStyle(.secondary) }
       HStack(spacing: 10) {
         Button { reanalyze() } label: { Text("Learn Film Again").frame(maxWidth: .infinity) }.buttonStyle(.bordered)
         Button("Reset Look") { update { r in if var q = r.print.flatMap(FilmPrint.init(text:)) { q.reset(); r.print = q.text } }; reanalyze() }.buttonStyle(.bordered)
@@ -135,7 +167,16 @@ struct FilmLabPanel: View {
     Divider().opacity(0.4)
     slider("Highlights", .highlights)
     slider("Shadows", .shadows)
-    slider("Blacks", .blacks)
+    slider("Whites", .whites, left: "Faded", right: "Bright")
+    slider("Blacks", .blacks, left: "Deep", right: "Faded")
+    Divider().opacity(0.4)
+    LabSlider(title: "Scan Detail", value: Binding(get: { (print?.detail ?? FilmPrint.usualDetail).rounded() }, set: { v in change { $0.detail = v } }), range: 0...100, defaultValue: FilmPrint.usualDetail, unit: "%", left: "As scanned", right: "Sharpest film")
+    Text("Takes out the blur of the scanning lens. Zoom in to see it. Fujifilm X-Trans cameras only.").font(.caption).foregroundStyle(.secondary)
+    if isBW { Divider().opacity(0.4)
+      slider("Toning", .warmth, left: "Cold", right: "Sepia")
+      slider("Toning Tint", .tint, left: "Green", right: "Magenta")
+      slider("Shadow Toning", .shadowWarmth, left: "Cold", right: "Sepia")
+      slider("Highlight Toning", .highlightWarmth, left: "Cold", right: "Sepia") }
   }
   @ViewBuilder private var colorTab2: some View {
     slider("Warmth", .warmth, left: "Blue", right: "Yellow")
@@ -143,7 +184,9 @@ struct FilmLabPanel: View {
     slider("Correct Light", .light, 0...100, unit: "%", left: "Keep the mood", right: "Neutral")
     Divider().opacity(0.4)
     slider("Shadow Warmth", .shadowWarmth, left: "Blue", right: "Yellow")
+    slider("Shadow Tint", .shadowTint, left: "Green", right: "Magenta")
     slider("Highlight Warmth", .highlightWarmth, left: "Blue", right: "Yellow")
+    slider("Highlight Tint", .highlightTint, left: "Green", right: "Magenta")
     Divider().opacity(0.4)
     slider("Saturation", .saturation)
     slider("Skies", .skies, left: "Cyan", right: "Deep blue")

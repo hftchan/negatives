@@ -101,6 +101,34 @@ Mistakes that were found in earlier claims: some "hidden" cameras had also been 
 - Colour table against the full formula: average difference 0.0014 of full scale in files, 0.0024 on screen. The worst case is 0.07 to 0.08, in very bright saturated colours that are about to clip.
 - Speed on the mini PC: 336 photos learned in 0.7 s, one slider step about 4 ms. Phone times come from the self-test.
 
+## Getting everything out of the raw file (Fujifilm X-T4)
+
+Lightroom, and so Negative Lab Pro, sees these files only after Adobe's own conversion of the X-Trans pattern, which is [widely blamed for smeared detail and "worms"](https://blog.thomasfitzgeraldphotography.com/blog/2025/7/the-best-way-to-process-fujifilm-x-trans-files-in-lightroom-in-2025). Our engine reads the sensor itself. This is what was measured on real scans, and what was done about it.
+
+| Question | Measured | What follows |
+|---|---|---|
+| Was anything lost in the camera? | 14 bit, lossless compression, ISO 160, DR100 on all 336 frames | No. This is the best the camera can do |
+| Is black right? | The film holder reads a density over 3 with the file's black level of 1022 | Yes, nothing to correct |
+| Stray light | About 0.1 % of the clear film reaches the holder | Too small to matter |
+| Is the sensor used fully? | Clear film sits at 35 / 31 / 10 % of full scale (red / green / blue) | About 1.5 stops are left unused. The app now says so |
+| Is the backlight even? | Opposite film edges differ by 0.01 to 0.05 density, equally in all colours | A slight brightness slope, no colour cast. Not corrected |
+| Are pixels of one colour equal? | Greens that stand alone read 1 to 2 % higher than greens in squares, and a pattern repeats every 12 pixels, most likely the [focus pixels](https://www.neocamera.com/camera/fuji/xt4/review/performance) | Measured from each scan and evened out. The pattern left in the picture falls from 0.35 % to 0.01 % |
+| Is the average colour kept? | The usual method (Markesteijn, as in LibRaw) shifts red and blue by 0.2 % | The new one is within 0.01 % |
+| How sharp is the scan? | The likeness of neighbouring grains matches diffraction at f/13 to f/18 | f/8 to f/11 acts like that this close to the film. About a third of the fine contrast is lost |
+
+**Scan Detail.** Normally the two missing colours of every pixel are guessed first, and sharpening comes later and amplifies the mistakes. A film scan is softer than the sensor, so nothing has to be guessed: one weighted sum of the 7 x 7 pixels around each place gives its three colours and takes out the blur in the same step (`native/c/xfilm.c`). The weights are fitted on simulated scans with a known answer, are exact on flat colour, and adapt to the average colour of each scan.
+
+| Error against the known film (lower is better) | Detail | False colour |
+|---|---|---|
+| Markesteijn, 3 passes (before) | 21.7 | 15.2 |
+| Scan Detail 70 % (new) | **15.6** | **14.4** |
+
+It also takes less processor time than the 3-pass method. Limits: grain is part of the film, so it gets crisper too. The slider goes down to 0 for that reason. It only works for X-Trans sensors.
+
+**Tone.** Over the 77 chosen frames, 0.04 % of the picture ends pure black and 0.01 % pure white. The darkest tone is typically 20 of 255.
+
+**Colour tables.** Straight lines between the steps of a table always miss a curve on the same side. Taking off a twelfth of the second difference beforehand cuts the average colour error by 44 %: from 0.78 to 0.44 CIELAB units on screen and from 0.36 to 0.20 in files.
+
 ## Against Negative Lab Pro
 
 48 raw files of known colours were made with the simulator: Gold 200, UltraMax 400 and Portra 400, two simulated X-T4 sensors, one LED backlight, a real film edge. The unmodified plug-in converted each one at its default settings, with white balance taken from the film edge. Nothing was applied, so no trial conversion was used.

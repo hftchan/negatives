@@ -888,6 +888,18 @@ class NegativesAppState(val context: Context) {
         say("Synced Film Lab look to ${session.photos.size} photos")
     }
 
+    /** Print this photo like the one before (-1) or after (1) it on the roll. */
+    fun matchFilmLab(p: PhotoModel, step: Int) {
+        val r = p.filmLab ?: return
+        val q = FilmPrint.parse(r.print) ?: return
+        val i = p.roll.photos.indexOf(p)
+        val o = if (i < 0) null else FilmPrint.parse(p.roll.photos.getOrNull(i + step)?.filmLab?.print)
+        if (o == null) { say("The photo ${if (step < 0) "before" else "after"} this one has no Film Lab 2 conversion"); return }
+        val (n, same) = q.matching(o)
+        updateFilmLab(p, r.copy(print = n.text, filmType = if (n.bw) FilmLab.FilmType.BW else FilmLab.FilmType.COLOR))
+        say(if (same) "Matched light, exposure and look" else "Another film: matched the look only")
+    }
+
     fun commitFilmLab() {
         val session = filmLabSession ?: return
         filmLabSession = null

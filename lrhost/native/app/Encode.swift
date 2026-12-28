@@ -72,7 +72,8 @@ extension Model {
     let long: Int? = o.long == 0 ? nil : o.long
     // Zoom uses a one-pass full-sensor texture. Bayer has only one quality
     // setting. A high-quality X-Trans export must still use all three passes.
-    let zoom = (!best || st.info.period == 2) ? GPU.shared?.fullSensor(photoID) : nil
+    let quality = rawQuality(st.settings, best: best)
+    let zoom = (quality != 1 || st.info.period == 2) ? GPU.shared?.fullSensor(photoID, quality) : nil
     let plan = Plan(st.prof, st.neutral, st.settings, st.look, fine: true)
     let b = box(st.settings), c = st.info.crop.map(Double.init)
     let x0 = Int(c[0] + b[0] * c[2]), y0 = Int(c[1] + b[1] * c[3])
@@ -88,20 +89,20 @@ extension Model {
       // Heterogeneous scheduler: try GPU demosaic without blocking; if GPU is busy and CPU demosaic slot is free, run 6-core CPU in parallel!
       if let zoom, zoom.tex.width == st.info.w, zoom.tex.height == st.info.h {
         srcTex = zoom.tex; srcScale = zoom.scale; mode = "zoom"
-      } else if let dm = (try? self.engine.withRawSensor(st.src.file, { s, _ in gp.tryDemosaicTexture(s, best: best, mipmapped: false) })) ?? nil {
+      } else if let dm = (try? self.engine.withRawSensor(st.src.file, { s, _ in gp.tryDemosaicTexture(s, quality: quality, mipmapped: false) })) ?? nil {
         srcTex = dm.tex; srcScale = dm.scale; mode = "gpu"
       } else if Model.cpuDemosaicLock.try() {
         defer { Model.cpuDemosaicLock.unlock() }
         if let cpuDm = (try? self.engine.withRaw(st.src.file, { h, _ -> (tex: MTLTexture, scale: SIMD3<Float>)? in
           var w: Int32 = 0, k: Int32 = 0, sc: [Float] = [0, 0, 0]
-          guard let px = nr_raw_full(h.h, best ? 1 : 0, &w, &k, &sc) else { return nil }
+          guard let px = nr_raw_full(h.h, quality, &w, &k, &sc) else { return nil }
           return gp.uploadDemosaiced(px, w: Int(w), h: Int(k), scale: sc)
         })) ?? nil {
           srcTex = cpuDm.tex; srcScale = cpuDm.scale; mode = "cpu+gpu"
         }
       }
       if srcTex == nil {
-        if let dm = (try? self.engine.withRawSensor(st.src.file, { s, _ in gp.demosaicTexture(s, best: best, mipmapped: false) })) ?? nil {
+        if let dm = (try? self.engine.withRawSensor(st.src.file, { s, _ in gp.demosaicTexture(s, quality: quality, mipmapped: false) })) ?? nil {
           srcTex = dm.tex; srcScale = dm.scale; mode = "gpu"
         }
       }
