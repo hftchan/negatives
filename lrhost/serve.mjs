@@ -657,6 +657,13 @@ function streamFile(q, s, filePath, contentType, disposition) {
     if (q.method === 'HEAD') return s.end();
     return fs.createReadStream(filePath, { start, end, highWaterMark: 256 * 1024 }).pipe(s);
   }
+  // pages carry their pictures as text, which packs a quarter smaller
+  if (size > 1e4 && /^text\/|json/.test(contentType) && /\bgzip\b/.test(q.headers['accept-encoding'] || '') && q.method === 'GET') {
+    s.writeHead(200, { ...base, 'content-encoding': 'gzip', vary: 'accept-encoding' });
+    const f = fs.createReadStream(filePath, { highWaterMark: 256 * 1024 }), z = zlib.createGzip({ level: 5 });
+    f.on('error', () => s.destroy()); s.on('close', () => f.destroy());
+    return f.pipe(z).pipe(s);
+  }
   s.writeHead(200, { ...base, 'content-length': size });
   if (q.method === 'HEAD') return s.end();
   return fs.createReadStream(filePath, { highWaterMark: 256 * 1024 }).pipe(s);

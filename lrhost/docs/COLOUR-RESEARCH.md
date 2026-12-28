@@ -233,6 +233,18 @@ So a true print looks quieter beside the plug-in's. That is taste, and the Film 
 - A better average can hide one badly wrong colour, so look at pictures after every change.
 - Check the screen as well. Wide-colour laptops often show ordinary photos too strong.
 
+## Version 3.6: sensor dust, highlights, and two ideas that failed
+
+**Sensor dust and faulty pixels** (`tools/roll_sensor_cal.py`, applied by `nr_cal_apply` in `optics.c`). The median over many scans of how much darker a place is than its surroundings makes the pictures cancel out. A spot counts when groups of scans, also from other rolls, agree on it. Edges of the film holder change from frame to frame and are left out for that reason. On 47 scans that took no part in the measurement, darkening at the 19 spots fell from 2.09 % to 0.49 %. An earlier detector took holder edges for dust and was removed.
+
+**Highlights below zero** used to flatten mid-bright skies to about 28 % of their contrast. Every tone above the middle now goes down by the same share. All other sliders and all older recipes give the same numbers as before (270,000 colours compared).
+
+**Dropped: filtering colour noise with brightness as a guide.** On four frames with known colour the error was 14.65 without it and 14.76 with it. The best of 18 other settings reached 14.64.
+
+**Dropped: the dark-colour path for the Kodak and Fuji prints.** Dark colours changed from 3.52 to 3.56 and from 3.93 to 3.77. Normal colours got worse, from 6.80 to 7.27 and from 6.46 to 7.03.
+
+**The scanning lens** bends the long film edges by about 1 pixel in 6,246, less than film curl does. No distortion correction.
+
 ## Limits on what we may claim or ship
 
 - Frontier and Noritsu processing is not public. A look may be "inspired by" them, never "the same as".

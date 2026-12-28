@@ -85,7 +85,8 @@ In at most 5 short bullets, in plain English: which scans stand out and why, whe
         job.status = 'done';
       } catch (e) {
         job.status = 'error';
-        job.error = String(e?.message || e).slice(0, 500);
+        const why = String(e?.message || e), who = { neon: 'Neon', astra: 'Astra', opus: 'Opus' }[engine];
+        job.error = who && /authenticat|log ?in|sign ?in|unauthorized|401/i.test(why) ? `${who} is not signed in on the mini PC. Run “${path.basename(cmds[engine][0])}” there once and sign in.` : why.slice(0, 500);
       }
       if (empty) fs.rmSync(empty, { recursive: true, force: true });
       if (ai === job) ai = null;
