@@ -161,4 +161,39 @@ test('previews, deleted photos and the trash', { timeout: 15000 }, async t => {
   await post('roll?id=synctest', JSON.stringify({ id: 'synctest', name: 'x', updatedAt: 1, photos: {} }));
   await post('delete?id=synctest');
   assert.equal((await get('rolls')).rolls.some(r => r.id === 'synctest'), false);
+
+  // live SSE bus (/sync/events) pushes mid-edit roll updates immediately with X-Client-Id echo tag
+  const ping = await get('ping');
+  assert.equal(ping.sse, true);
+  assert.equal(ping.sensorcal, true);
+  const ac = new AbortController();
+  const sseRes = await fetch(at + 'events', { headers: { Accept: 'text/event-stream', 'X-Client-Id': 'tablet-1' }, signal: ac.signal });
+  assert.equal(sseRes.status, 200);
+  const reader = sseRes.body.getReader();
+  const dec = new TextDecoder();
+  let buf = '', gotSyncEvt = null;
+  const readUntil = async pred => {
+    while (true) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      buf += dec.decode(value, { stream: true });
+      for (const line of buf.split('\n')) {
+        if (!line.startsWith('data: ')) continue;
+        try { const obj = JSON.parse(line.slice(6)); if (pred(obj)) return obj; } catch {}
+      }
+    }
+    return null;
+  };
+  await readUntil(o => o.ok === true);
+  const postRes = await fetch(at + 'roll?id=live1', {
+    method: 'POST',
+    headers: { 'X-Client-Id': 'phone-1' },
+    body: JSON.stringify({ id: 'live1', name: 'Live Roll', updatedAt: 100, nameUpdatedAt: 100, photos: { 'A.RAF': { updatedAt: 100, filmLab: '{"warmth":12}' } } })
+  });
+  assert.equal(postRes.status, 200);
+  gotSyncEvt = await readUntil(o => o.type === 'roll' && o.id === 'live1');
+  ac.abort();
+  assert.equal(gotSyncEvt?.sender, 'phone-1');
+  const single = await get('roll?id=live1');
+  assert.equal(single.photos['A.RAF'].filmLab, '{"warmth":12}');
 });

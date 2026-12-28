@@ -56,7 +56,7 @@ final class FilmLabSession {
     return .plugin
   }() { didSet { UserDefaults.standard.set(engineMode.rawValue, forKey: "conversionEngine") } }
   var editingFilm: Bool { !windows.isEmpty || filmLabSession != nil }
-  var offlineMode = UserDefaults.standard.bool(forKey: "offlineMode") { didSet { UserDefaults.standard.set(offlineMode, forKey: "offlineMode"); nr_net_offline(offlineMode ? 1 : 0); if !offlineMode { nr_net_flush(); syncNow() } } }
+  var offlineMode = UserDefaults.standard.bool(forKey: "offlineMode") { didSet { UserDefaults.standard.set(offlineMode, forKey: "offlineMode"); nr_net_offline(offlineMode ? 1 : 0); if offlineMode { stopLiveSync() } else { nr_net_flush(); syncNow(); startLiveSync() } } }
   var dcpCount = 0; var looksTotal = 0; var looksCached = 0; var syncingOffline = false; var syncingRolls = false; var lastSync: Date?
   var downloadingRolls = Set<String>()
   var isBackground = false
@@ -64,7 +64,11 @@ final class FilmLabSession {
   var stopDownloads = false
   var downloadStatus = ""
   var syncIssue: String?
+  var liveSyncConnected = false
+  var copiedFilmLook: FilmLab.Recipe?
   @ObservationIgnored var syncTesting = false
+  @ObservationIgnored var liveSyncTask: Task<Void, Never>?
+  @ObservationIgnored var midEditTask: Task<Void, Never>?
   /// rolls deleted here that the mini PC may not know about yet
   @ObservationIgnored var deletedRolls = UserDefaults.standard.dictionary(forKey: "deletedRolls") as? [String: Int64] ?? [:] { didSet { UserDefaults.standard.set(deletedRolls, forKey: "deletedRolls") } }
   @ObservationIgnored private(set) var engine: Engine!; @ObservationIgnored private var byID: [Int: Photo] = [:]; @ObservationIgnored private var early: [Int: Obj] = [:]; @ObservationIgnored private var saving: [String: Task<Void, Never>] = [:]; @ObservationIgnored private var drawing = Workers("thumb", 2, .utility); @ObservationIgnored private var looksCache: [String: Look?] = [:]; @ObservationIgnored private var toastTask: Task<Void, Never>?; @ObservationIgnored private var starting = false
@@ -84,18 +88,18 @@ final class FilmLabSession {
         return
       }
       do { try await engine.start(host: f("host"), sdk: f("lrsdk")); pluginReady = engine.pluginReady; phase = .ready; let up = Int(ms() - t); measure("started", ["ms": J(up), "rolls": J(rolls.count), "photos": J(rolls.reduce(0) { $0 + $1.photos.count }), "cores": J(ProcessInfo.processInfo.activeProcessorCount), "version": .str(Model.version), "ios": .str(UIDevice.current.systemVersion), "gpu": .str(GPU.shared?.dev.name ?? "none"), "offline": .bool(offlineMode)])
-        for case .roll(let r) in path { open(r) }; if !Model.testing { for r in rolls where r.photos.contains(where: { $0.thumb == nil }) { loadLocalPhotos(r) }; stock(); syncNow(); resumePersistedDownloads() }
+        for case .roll(let r) in path { open(r) }; if !Model.testing { for r in rolls where r.photos.contains(where: { $0.thumb == nil }) { loadLocalPhotos(r) }; stock(); syncNow(); startLiveSync(); resumePersistedDownloads() }
       } catch {
         if !Model.testing && engineMode == .builtin {
           do { try await engine.startStandalone(host: f("host"), sdk: f("lrsdk")); pluginReady = engine.pluginReady; phase = .ready
-            for case .roll(let r) in path { open(r) }; for r in rolls where r.photos.contains(where: { $0.thumb == nil }) { loadLocalPhotos(r) }; syncNow(); resumePersistedDownloads()
+            for case .roll(let r) in path { open(r) }; for r in rolls where r.photos.contains(where: { $0.thumb == nil }) { loadLocalPhotos(r) }; syncNow(); startLiveSync(); resumePersistedDownloads()
             return
           } catch {}
         }
         phase = error.localizedDescription == "address" ? .address : .failed(error.localizedDescription)
       } } }
   func useBuiltInEngine() { engineMode = .builtin; if phase != .ready { start() } }
-  func setServer(_ a: String) -> Bool { let ok = nr_net_set(a.trimmingCharacters(in: .whitespaces)) != 0; if ok { if phase != .ready || !pluginReady { start() } else { syncNow(verbose: true) } }; return ok }
+  func setServer(_ a: String) -> Bool { let ok = nr_net_set(a.trimmingCharacters(in: .whitespaces)) != 0; if ok { stopLiveSync(); if phase != .ready || !pluginReady { start() } else { syncNow(verbose: true); startLiveSync() } }; return ok }
   func measure(_ what: String, _ d: Obj) { if Model.testing || offlineMode { return }; let b = Data(("APP " + what + " " + J.obj(d).text).utf8); engine.net.add { let r = Reply.post("/log", b); DispatchQueue.main.async { self.online = r.code == 200 } } }
   /// Cache the camera pack and film looks for offline editing.
   func stock() {
@@ -242,7 +246,7 @@ final class FilmLabSession {
   /// the user tapped something that should be grey
   func pickGrey(_ p: Photo, _ x: Double, _ y: Double) { guard let id = p.eid, var recipe = p.filmLab, var q = recipe.print.flatMap(FilmPrint.init(text:)) else { return }
     Task { @MainActor in do { q.grey(at: try await engine.filmColour(id, x, y)); recipe.print = q.text; updateFilmLab(p, recipe: recipe); UIImpactFeedbackGenerator(style: .medium).impactOccurred() } catch { say(error.localizedDescription) } } }
-  func updateFilmLab(_ p: Photo, recipe: FilmLab.Recipe) {
+  func updateFilmLab(_ p: Photo, recipe: FilmLab.Recipe, sync: Bool = true) {
     p.filmLab = recipe
     let dev = FilmLab.developSettings(for: recipe)
     guard !dev.keys.isEmpty else { return }
@@ -253,6 +257,36 @@ final class FilmLabSession {
     p.done = Model.converted(flat(merged["ToneCurvePV2012Red"] ?? .null))
     redraw(p)
     if current === p { NotificationCenter.default.post(name: .redraw, object: p) }
+    if sync { scheduleMidEditSync(p) }
+  }
+  /// Debounced mid-edit sync (~650 ms off the 120 Hz Metal render loop) so switching iPad <-> iPhone stays live without stutter.
+  func scheduleMidEditSync(_ p: Photo) {
+    guard canSync, !Model.testing, !p.roll.gone, syncable(p.roll.id) else { return }
+    midEditTask?.cancel()
+    midEditTask = Task { @MainActor in
+      try? await Task.sleep(nanoseconds: 650_000_000)
+      guard !Task.isCancelled, !p.roll.gone else { return }
+      let r = p.roll
+      let stamp = max(Model.stamp, (r.saved[p.name]?.updatedAt ?? 0) + 1)
+      let prev = r.saved[p.name]
+      r.saved[p.name] = (p.rot, prev?.snap ?? p.snap, p.framing, p.versions, p.filmLab, stamp)
+      r.updatedAt = max(r.updatedAt, stamp)
+      writeLocalMetadata(r)
+      pushRollToServer(r)
+    }
+  }
+  func copyCurrentFilmLook(_ p: Photo) {
+    guard let r = p.filmLab else { say("No Film Lab look to copy"); return }
+    copiedFilmLook = r
+    say("Copied Film Lab look")
+  }
+  func pasteFilmLook(to p: Photo) {
+    guard let src = copiedFilmLook else { say("Copy a Film Lab look first"); return }
+    var r = p.filmLab ?? FilmLab.Recipe()
+    r.applyLook(from: src)
+    updateFilmLab(p, recipe: r)
+    if filmLabSession == nil { keep(p) }
+    say("Pasted Film Lab look")
   }
   @MainActor func reanalyzeFilmLab(_ p: Photo) async {
     guard let id = p.eid else { return }
@@ -289,6 +323,7 @@ final class FilmLabSession {
   }
   func commitFilmLab() {
     guard let session = filmLabSession else { return }
+    midEditTask?.cancel()
     filmLabSession = nil
     for p in session.photos {
       if let id = p.eid { engine.prepare([id], p.s) }
@@ -298,15 +333,24 @@ final class FilmLabSession {
   }
   func cancelFilmLab() {
     guard let session = filmLabSession else { return }
+    midEditTask?.cancel()
     filmLabSession = nil
+    var touchedRolls = Set<Roll>()
     for p in session.photos {
       if let b = session.backups[p.id] {
         p.s = b.settings
         p.filmLab = b.recipe
         p.done = b.done
+        let r = p.roll
+        let stamp = max(Model.stamp, (r.saved[p.name]?.updatedAt ?? 0) + 1)
+        let prev = r.saved[p.name]
+        r.saved[p.name] = (p.rot, prev?.snap ?? p.snap, p.framing, p.versions, p.filmLab, stamp)
+        r.updatedAt = max(r.updatedAt, stamp)
+        touchedRolls.insert(r)
         redraw(p)
       }
     }
+    for r in touchedRolls { writeLocalMetadata(r); pushRollToServer(r) }
     if let cur = current { NotificationCenter.default.post(name: .redraw, object: cur) }
   }
   func activate(_ p: Photo) { if let i = p.eid { engine.call("LR.catalog.active=LR.catalog.photos[\(i)]") } }

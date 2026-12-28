@@ -14,10 +14,11 @@ final class AppDelegate: NSObject, UIApplicationDelegate {
       if p == .active {
         m.handleForeground()
         if m.current != nil { NotificationCenter.default.post(name: .redraw, object: nil) }
-        if m.phase == .ready { m.syncNow() }
+        if m.phase == .ready { m.syncNow(); m.startLiveSync() }
       }
       if p == .background {
         m.isBackground = true
+        m.stopLiveSync()
         GPU.shared?.trim()
         let t = UIApplication.shared.beginBackgroundTask()
         Task { @MainActor in await m.flush(); UIApplication.shared.endBackgroundTask(t) }

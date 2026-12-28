@@ -93,6 +93,42 @@ void nr_clean(uint16_t *rgba, int w, int h, int is_bw, int *lens, int *dust);
  * ============================================================================ */
 int nr_xfilm_adaptive(const NRSensor *s, float detail, int halo_guard, uint16_t *out);
 
+/* ============================================================================
+ * 6. Luminance-Guided 3x3 Chroma False-Colour Suppression (0.00 detail loss)
+ * Filters log(R/G) and log(B/G) guided by log(G) while preserving geometric
+ * mean (R*G*B)^(1/3). In-place on linear uint16 RGBA; called in nr_clean().
+ * ============================================================================ */
+int nr_chroma_guided(uint16_t *rgba, int w, int h);
+
+/* ============================================================================
+ * 7. Native Per-Roll Sensor Dust & Persistent Hot-Pixel Calibration
+ * Learns stationary sensor/backlight dust transmission shadows (1/6-scale
+ * multiplicative gain map) and recurring defective sensor coordinates per roll
+ * without blurring or affecting moving scene content.
+ * ============================================================================ */
+typedef struct {
+  int w, h;               /* Full sensor dimensions (e.g. 6246 x 4170) */
+  int map_w, map_h;       /* 1/6-scale dust gain map dimensions (e.g. 1041 x 695) */
+  int frames;             /* Number of roll frames accumulated */
+  int dust_spots;         /* Verified stationary dust pixels corrected */
+  float max_drop_pct;     /* Deepest stationary dust shadow (%) */
+  float *dust_gain;       /* map_w * map_h multiplicative gain (>= 1.0, clamped <= 1.35) */
+  int hot_n;              /* Confirmed persistent hot/dead pixel coordinates */
+  int *hot_at;            /* Sorted y * w + x pixel indices */
+} NRSensorCal;
+
+typedef struct NRSensorRoll NRSensorRoll;
+
+NRSensorRoll *nr_sensor_roll_begin(int w, int h);
+int nr_sensor_roll_add(NRSensorRoll *acc, const NRSensor *s);
+int nr_sensor_roll_finish(NRSensorRoll *acc, NRSensorCal *out);
+void nr_sensor_roll_free(NRSensorRoll *acc);
+void nr_sensor_cal_free(NRSensorCal *cal);
+
+/* Applies multiplicative stationary sensor dust restoration + unconditional
+   persistent hot-pixel repair into raw_dst (w * h uint16, pitch == w). */
+int nr_sensor_cal_apply(const NRSensor *s, const NRSensorCal *cal, uint16_t *raw_dst);
+
 #ifdef __cplusplus
 }
 #endif

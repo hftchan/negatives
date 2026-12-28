@@ -1243,6 +1243,7 @@ void nr_clean(uint16_t *rgba, int w, int h, int is_bw, int *lens, int *dust) {
   pthread_mutex_lock(&one);
   NRCA ca; NRDustStats st = {0};
   int ok = nr_ca_fit(rgba, w, h, &ca) && nr_ca_apply(rgba, rgba, w, h, &ca);
+  if (!is_bw) nr_chroma_guided(rgba, w, h);
   int done = nr_dust_repair(rgba, rgba, w, h, .7f, is_bw, NULL, &st);
   pthread_mutex_unlock(&one);
   if (lens) *lens = ok;
@@ -1466,4 +1467,379 @@ int nr_xfilm_adaptive(const NRSensor *s, float detail, int halo_guard, uint16_t 
   for (int i = 0; i < 16; i++) free(J->buf[i]);
   free(J);
   return ok;
+}
+
+/* ============================================================================
+ * 6. LUMINANCE-GUIDED 3x3 CHROMA FALSE-COLOUR SUPPRESSION (0.00 detail loss)
+ * ============================================================================ */
+typedef struct {
+  const float *I, *lr, *lb;
+  float *aR, *bR, *aB, *bB;
+  int w, h;
+} GuidedJob1;
+
+static void guided_pass1_row(void *ctx, int y, int worker) {
+  (void)worker;
+  GuidedJob1 *J = (GuidedJob1 *)ctx;
+  const int w = J->w, h = J->h;
+  const float eps = 0.001f;
+  int ym = y > 0 ? y - 1 : 0, yp = y + 1 < h ? y + 1 : h - 1;
+  const float *I0 = J->I + (size_t)ym * w, *I1 = J->I + (size_t)y * w, *I2 = J->I + (size_t)yp * w;
+  const float *R0 = J->lr + (size_t)ym * w, *R1 = J->lr + (size_t)y * w, *R2 = J->lr + (size_t)yp * w;
+  const float *B0 = J->lb + (size_t)ym * w, *B1 = J->lb + (size_t)y * w, *B2 = J->lb + (size_t)yp * w;
+  float *oAR = J->aR + (size_t)y * w, *oBR = J->bR + (size_t)y * w;
+  float *oAB = J->aB + (size_t)y * w, *oBB = J->bB + (size_t)y * w;
+  for (int x = 0; x < w; x++) {
+    int xm = x > 0 ? x - 1 : 0, xp = x + 1 < w ? x + 1 : w - 1;
+    float i_v[9] = {I0[xm], I0[x], I0[xp], I1[xm], I1[x], I1[xp], I2[xm], I2[x], I2[xp]};
+    float r_v[9] = {R0[xm], R0[x], R0[xp], R1[xm], R1[x], R1[xp], R2[xm], R2[x], R2[xp]};
+    float b_v[9] = {B0[xm], B0[x], B0[xp], B1[xm], B1[x], B1[xp], B2[xm], B2[x], B2[xp]};
+    float sI = 0.f, sII = 0.f, sR = 0.f, sIR = 0.f, sB = 0.f, sIB = 0.f;
+    for (int k = 0; k < 9; k++) {
+      float iv = i_v[k];
+      sI += iv; sII += iv * iv;
+      sR += r_v[k]; sIR += iv * r_v[k];
+      sB += b_v[k]; sIB += iv * b_v[k];
+    }
+    const float inv9 = 1.f / 9.f;
+    float mI = sI * inv9, vI = sII * inv9 - mI * mI;
+    float mR = sR * inv9, covR = sIR * inv9 - mI * mR;
+    float mB = sB * inv9, covB = sIB * inv9 - mI * mB;
+    float denom = (vI > 0.f ? vI : 0.f) + eps;
+    float ar = covR / denom, br = mR - ar * mI;
+    float ab = covB / denom, bb = mB - ab * mI;
+    oAR[x] = ar; oBR[x] = br;
+    oAB[x] = ab; oBB[x] = bb;
+  }
+}
+
+typedef struct {
+  uint16_t *rgba;
+  const float *I, *lr, *lb, *aR, *bR, *aB, *bB;
+  int w, h;
+} GuidedJob2;
+
+static void guided_pass2_row(void *ctx, int y, int worker) {
+  (void)worker;
+  GuidedJob2 *J = (GuidedJob2 *)ctx;
+  const int w = J->w, h = J->h;
+  int ym = y > 0 ? y - 1 : 0, yp = y + 1 < h ? y + 1 : h - 1;
+  const float *AR0 = J->aR + (size_t)ym * w, *AR1 = J->aR + (size_t)y * w, *AR2 = J->aR + (size_t)yp * w;
+  const float *BR0 = J->bR + (size_t)ym * w, *BR1 = J->bR + (size_t)y * w, *BR2 = J->bR + (size_t)yp * w;
+  const float *AB0 = J->aB + (size_t)ym * w, *AB1 = J->aB + (size_t)y * w, *AB2 = J->aB + (size_t)yp * w;
+  const float *BB0 = J->bB + (size_t)ym * w, *BB1 = J->bB + (size_t)y * w, *BB2 = J->bB + (size_t)yp * w;
+  const float *Ir = J->I + (size_t)y * w, *LR = J->lr + (size_t)y * w, *LB = J->lb + (size_t)y * w;
+  uint16_t *o = J->rgba + (size_t)y * w * 4;
+  const float inv9 = 1.f / 9.f;
+  for (int x = 0; x < w; x++, o += 4) {
+    if (o[1] < 16 || o[0] < 8 || o[2] < 8) continue;
+    int xm = x > 0 ? x - 1 : 0, xp = x + 1 < w ? x + 1 : w - 1;
+    float mAR = (AR0[xm] + AR0[x] + AR0[xp] + AR1[xm] + AR1[x] + AR1[xp] + AR2[xm] + AR2[x] + AR2[xp]) * inv9;
+    float mBR = (BR0[xm] + BR0[x] + BR0[xp] + BR1[xm] + BR1[x] + BR1[xp] + BR2[xm] + BR2[x] + BR2[xp]) * inv9;
+    float mAB = (AB0[xm] + AB0[x] + AB0[xp] + AB1[xm] + AB1[x] + AB1[xp] + AB2[xm] + AB2[x] + AB2[xp]) * inv9;
+    float mBB = (BB0[xm] + BB0[x] + BB0[xp] + BB1[xm] + BB1[x] + BB1[xp] + BB2[xm] + BB2[x] + BB2[xp]) * inv9;
+    float iv = Ir[x];
+    float fr = mAR * iv + mBR;
+    float fb = mAB * iv + mBB;
+    /* Preserve exact geometric-mean density (logR+logG+logB)/3 -> 0.00 detail RMS loss */
+    float dlg = ((LR[x] - fr) + (LB[x] - fb)) * (1.f / 3.f);
+    float g2 = (float)o[1] * expf(opt_cl(dlg, -0.35f, 0.35f));
+    float r2 = g2 * expf(opt_cl(fr, -4.f, 4.f));
+    float b2 = g2 * expf(opt_cl(fb, -4.f, 4.f));
+    o[0] = (uint16_t)(int)opt_cl(r2 + 0.5f, 0.f, 65535.f);
+    o[1] = (uint16_t)(int)opt_cl(g2 + 0.5f, 0.f, 65535.f);
+    o[2] = (uint16_t)(int)opt_cl(b2 + 0.5f, 0.f, 65535.f);
+  }
+}
+
+typedef struct {
+  const uint16_t *rgba;
+  float *I, *lr, *lb;
+  int w;
+} GuidedPrepJob;
+
+static void guided_prep_row(void *ctx, int y, int worker) {
+  (void)worker;
+  GuidedPrepJob *J = (GuidedPrepJob *)ctx;
+  const int w = J->w;
+  const uint16_t *s = J->rgba + (size_t)y * w * 4;
+  float *I = J->I + (size_t)y * w, *lr = J->lr + (size_t)y * w, *lb = J->lb + (size_t)y * w;
+  for (int x = 0; x < w; x++, s += 4) {
+    float g = s[1] > 1 ? (float)s[1] : 1.f;
+    float r = s[0] > 1 ? (float)s[0] : 1.f;
+    float b = s[2] > 1 ? (float)s[2] : 1.f;
+    float lg = logf(g);
+    I[x] = lg;
+    lr[x] = logf(r) - lg;
+    lb[x] = logf(b) - lg;
+  }
+}
+
+int nr_chroma_guided(uint16_t *rgba, int w, int h) {
+  if (!rgba || w < 16 || h < 16) return 0;
+  size_t np = (size_t)w * (size_t)h;
+  float *I = (float *)malloc(np * sizeof(float));
+  float *lr = (float *)malloc(np * sizeof(float));
+  float *lb = (float *)malloc(np * sizeof(float));
+  float *aR = (float *)malloc(np * sizeof(float));
+  float *bR = (float *)malloc(np * sizeof(float));
+  float *aB = (float *)malloc(np * sizeof(float));
+  float *bB = (float *)malloc(np * sizeof(float));
+  if (!I || !lr || !lb || !aR || !bR || !aB || !bB) {
+    free(I); free(lr); free(lb); free(aR); free(bR); free(aB); free(bB);
+    return 0;
+  }
+  GuidedPrepJob pj = {rgba, I, lr, lb, w};
+  nr_parallel(h, guided_prep_row, &pj);
+  GuidedJob1 j1 = {I, lr, lb, aR, bR, aB, bB, w, h};
+  nr_parallel(h, guided_pass1_row, &j1);
+  GuidedJob2 j2 = {rgba, I, lr, lb, aR, bR, aB, bB, w, h};
+  nr_parallel(h, guided_pass2_row, &j2);
+  free(I); free(lr); free(lb); free(aR); free(bR); free(aB); free(bB);
+  return 1;
+}
+
+/* ============================================================================
+ * 7. NATIVE PER-ROLL STATIONARY SENSOR DUST & PERSISTENT HOT-PIXEL CALIBRATION
+ * ============================================================================ */
+enum { SC_MAX_FRAMES = 36 };
+
+struct NRSensorRoll {
+  int w, h, map_w, map_h, frames;
+  NRHotRoll *hot;
+  float *hp_stack[SC_MAX_FRAMES]; /* 1/6-scale tight log-G high-pass per frame */
+};
+
+static inline int opt_cl_i(int x, int a, int b) { return x < a ? a : x > b ? b : x; }
+
+static void box_blur_f(const float *src, float *dst, float *tmp, int w, int h, int rad) {
+  if (rad <= 0) { memcpy(dst, src, (size_t)w * (size_t)h * sizeof(float)); return; }
+  for (int y = 0; y < h; y++) {
+    const float *s = src + (size_t)y * w;
+    float *t = tmp + (size_t)y * w;
+    float sum = 0.f;
+    for (int i = -rad; i <= rad; i++) sum += s[opt_cl_i(i, 0, w - 1)];
+    float inv = 1.f / (float)(2 * rad + 1);
+    for (int x = 0; x < w; x++) {
+      t[x] = sum * inv;
+      sum += s[opt_cl_i(x + rad + 1, 0, w - 1)] - s[opt_cl_i(x - rad, 0, w - 1)];
+    }
+  }
+  for (int x = 0; x < w; x++) {
+    float sum = 0.f;
+    for (int j = -rad; j <= rad; j++) sum += tmp[(size_t)opt_cl_i(j, 0, h - 1) * w + x];
+    float inv = 1.f / (float)(2 * rad + 1);
+    for (int y = 0; y < h; y++) {
+      dst[(size_t)y * w + x] = sum * inv;
+      sum += tmp[(size_t)opt_cl_i(y + rad + 1, 0, h - 1) * w + x] - tmp[(size_t)opt_cl_i(y - rad, 0, h - 1) * w + x];
+    }
+  }
+}
+
+NRSensorRoll *nr_sensor_roll_begin(int w, int h) {
+  if (w < 96 || h < 96) return NULL;
+  NRSensorRoll *acc = (NRSensorRoll *)calloc(1, sizeof(*acc));
+  if (!acc) return NULL;
+  acc->w = w; acc->h = h;
+  acc->map_w = w / 6; acc->map_h = h / 6;
+  acc->hot = nr_hot_roll_begin(w, h);
+  if (!acc->hot) { free(acc); return NULL; }
+  return acc;
+}
+
+int nr_sensor_roll_add(NRSensorRoll *acc, const NRSensor *s) {
+  if (!acc || !s || !s->raw || s->w != acc->w || s->h != acc->h) return 0;
+  nr_hot_roll_add(acc->hot, s);
+  int slot = acc->frames;
+  acc->frames++;
+  if (slot >= SC_MAX_FRAMES) return 1; /* keep streaming hot pixels even past 36 frames */
+
+  int mw = acc->map_w, mh = acc->map_h;
+  size_t mp = (size_t)mw * (size_t)mh;
+  float *lg = (float *)malloc(mp * sizeof(float));
+  float *sm = (float *)malloc(mp * sizeof(float));
+  float *bg = (float *)malloc(mp * sizeof(float));
+  float *tmp = (float *)malloc(mp * sizeof(float));
+  if (!lg || !sm || !bg || !tmp) { free(lg); free(sm); free(bg); free(tmp); return 0; }
+
+  for (int by = 0; by < mh; by++) {
+    for (int bx = 0; bx < mw; bx++) {
+      float sum = 0.f; int cnt = 0;
+      for (int dy = 0; dy < 6; dy++) {
+        int y = by * 6 + dy;
+        const uint16_t *r = s->raw + (size_t)y * s->pitch + bx * 6;
+        for (int dx = 0; dx < 6; dx++) {
+          int cfa = s->period == 6 ? s->cfa[dy][dx] : s->cfa[dy & 1][dx & 1];
+          if (cfa == 1) {
+            float v = (float)r[dx] - (float)s->black[dy][dx];
+            sum += v > 1.f ? v : 1.f;
+            cnt++;
+          }
+        }
+      }
+      lg[(size_t)by * mw + bx] = logf(cnt > 0 ? sum / (float)cnt : 1.f);
+    }
+  }
+  /* Tight dust band: smooth r=1 (6px) minus smooth r=7 (42px) — catches sensor dust blobs while ignoring scene gradients */
+  box_blur_f(lg, sm, tmp, mw, mh, 1);
+  box_blur_f(lg, bg, tmp, mw, mh, 7);
+  box_blur_f(bg, lg, tmp, mw, mh, 7); /* 2-pass box ~= Gaussian sigma ~6 */
+  for (size_t i = 0; i < mp; i++) sm[i] -= lg[i];
+  free(lg); free(bg); free(tmp);
+  acc->hp_stack[slot] = sm;
+  return 1;
+}
+
+int nr_sensor_roll_finish(NRSensorRoll *acc, NRSensorCal *out) {
+  if (!acc || !out) return 0;
+  memset(out, 0, sizeof(*out));
+  int nf = acc->frames < SC_MAX_FRAMES ? acc->frames : SC_MAX_FRAMES;
+  out->w = acc->w; out->h = acc->h;
+  out->map_w = acc->map_w; out->map_h = acc->map_h;
+  out->frames = acc->frames;
+  if (nf < 1) return 0;
+
+  /* 1. Extract confirmed persistent hot/dead pixels (>=25% of roll frames, min 3) */
+  int min_hits = acc->frames >= 12 ? (acc->frames + 3) / 4 : (acc->frames >= 4 ? 3 : acc->frames);
+  int *hot_at = (int *)malloc(sizeof(int) * NR_HOT);
+  int8_t *hot_sign = (int8_t *)malloc(sizeof(int8_t) * NR_HOT);
+  if (hot_at && hot_sign) {
+    out->hot_n = nr_hot_roll_finish(acc->hot, min_hits, hot_at, hot_sign, NR_HOT);
+    if (out->hot_n > 0) {
+      out->hot_at = (int *)malloc(sizeof(int) * (size_t)out->hot_n);
+      if (out->hot_at) memcpy(out->hot_at, hot_at, sizeof(int) * (size_t)out->hot_n);
+      else out->hot_n = 0;
+    }
+  }
+  free(hot_at); free(hot_sign);
+
+  /* 2. Build multiplicative stationary sensor dust map (requires >= 6 frames to separate dust from scenes) */
+  int mw = acc->map_w, mh = acc->map_h;
+  size_t mp = (size_t)mw * (size_t)mh;
+  float *gain = (float *)malloc(mp * sizeof(float));
+  if (!gain) { nr_sensor_cal_free(out); return 0; }
+  for (size_t i = 0; i < mp; i++) gain[i] = 1.f;
+
+  if (nf >= 6) {
+    float *raw_drop = (float *)calloc(mp, sizeof(float));
+    float *tmp = (float *)malloc(mp * sizeof(float));
+    float *sm_drop = (float *)malloc(mp * sizeof(float));
+    if (raw_drop && tmp && sm_drop) {
+      int my = (int)(mh * 0.11f), mx = (int)(mw * 0.09f);
+      float vals[SC_MAX_FRAMES];
+      for (int y = my; y < mh - my; y++) {
+        for (int x = mx; x < mw - mx; x++) {
+          size_t idx = (size_t)y * mw + x;
+          int n = 0;
+          for (int k = 0; k < nf; k++) if (acc->hp_stack[k]) vals[n++] = acc->hp_stack[k][idx];
+          if (n < 6) continue;
+          float med = quantile_f(vals, n, 0.50f);
+          float p75 = quantile_f(vals, n, 0.75f);
+          /* Strict stationary dust shadow: median <= -2.0% AND 75th percentile <= -0.8% (present in >=75% of frames) */
+          if (med <= -0.020f && p75 <= -0.008f) {
+            float drop = -med;
+            if (drop > 0.25f) drop = 0.25f;
+            raw_drop[idx] = drop;
+          }
+        }
+      }
+      /* Smooth edges slightly (r=1) so gain transitions are C1 seamless */
+      box_blur_f(raw_drop, sm_drop, tmp, mw, mh, 1);
+      int spots = 0; float max_d = 0.f;
+      for (size_t i = 0; i < mp; i++) {
+        if (sm_drop[i] > 0.004f) {
+          float g = expf(sm_drop[i]);
+          if (g > 1.35f) g = 1.35f;
+          gain[i] = g;
+          spots++;
+          float pct = (1.f - 1.f / g) * 100.f;
+          if (pct > max_d) max_d = pct;
+        }
+      }
+      out->dust_spots = spots;
+      out->max_drop_pct = max_d;
+    }
+    free(raw_drop); free(tmp); free(sm_drop);
+  }
+  out->dust_gain = gain;
+  return 1;
+}
+
+void nr_sensor_roll_free(NRSensorRoll *acc) {
+  if (!acc) return;
+  nr_hot_roll_free(acc->hot);
+  for (int i = 0; i < SC_MAX_FRAMES; i++) free(acc->hp_stack[i]);
+  free(acc);
+}
+
+void nr_sensor_cal_free(NRSensorCal *cal) {
+  if (!cal) return;
+  free(cal->dust_gain);
+  free(cal->hot_at);
+  memset(cal, 0, sizeof(*cal));
+}
+
+typedef struct {
+  const NRSensor *s;
+  const NRSensorCal *cal;
+  uint16_t *raw_dst;
+} SensorCalApplyJob;
+
+static void sensor_cal_apply_row(void *ctx, int y, int worker) {
+  (void)worker;
+  SensorCalApplyJob *J = (SensorCalApplyJob *)ctx;
+  const NRSensor *s = J->s;
+  const NRSensorCal *cal = J->cal;
+  const int w = s->w, mw = cal->map_w, mh = cal->map_h;
+  const uint16_t *src = s->raw + (size_t)y * s->pitch;
+  uint16_t *dst = J->raw_dst + (size_t)y * w;
+  if (!cal->dust_gain) { memcpy(dst, src, (size_t)w * sizeof(uint16_t)); return; }
+  float fy = ((float)y + 0.5f) / 6.f - 0.5f;
+  int y0 = opt_cl_i((int)floorf(fy), 0, mh - 1);
+  int y1 = opt_cl_i(y0 + 1, 0, mh - 1);
+  float wy = opt_cl(fy - (float)y0, 0.f, 1.f);
+  const float *g0 = cal->dust_gain + (size_t)y0 * mw;
+  const float *g1 = cal->dust_gain + (size_t)y1 * mw;
+  for (int x = 0; x < w; x++) {
+    float fx = ((float)x + 0.5f) / 6.f - 0.5f;
+    int x0 = opt_cl_i((int)floorf(fx), 0, mw - 1);
+    int x1 = opt_cl_i(x0 + 1, 0, mw - 1);
+    float wx = opt_cl(fx - (float)x0, 0.f, 1.f);
+    float g = (g0[x0] * (1.f - wx) + g0[x1] * wx) * (1.f - wy) +
+              (g1[x0] * (1.f - wx) + g1[x1] * wx) * wy;
+    if (g <= 1.0005f) { dst[x] = src[x]; continue; }
+    float bl = (float)s->black[y % 6][x % 6];
+    float v = (float)src[x] - bl;
+    float fixed = v > 0.f ? bl + v * g : (float)src[x];
+    if (fixed > (float)s->white) fixed = (float)s->white;
+    dst[x] = (uint16_t)(int)(fixed + 0.5f);
+  }
+}
+
+int nr_sensor_cal_apply(const NRSensor *s, const NRSensorCal *cal, uint16_t *raw_dst) {
+  if (!s || !s->raw || !cal || !raw_dst || s->w != cal->w || s->h != cal->h) return 0;
+  const int w = s->w, h = s->h;
+  /* 1. Multi-threaded multiplicative stationary sensor dust restoration in 14-bit linear space */
+  SensorCalApplyJob aj = {s, cal, raw_dst};
+  nr_parallel(h, sensor_cal_apply_row, &aj);
+  /* 2. Unconditional persistent hot/dead pixel repair using 4 same-CFA neighbors */
+  if (cal->hot_n > 0 && cal->hot_at) {
+    int step = s->period == 6 ? 6 : 2;
+    for (int i = 0; i < cal->hot_n; i++) {
+      int pos = cal->hot_at[i];
+      int y = pos / w, x = pos % w;
+      if (y < step || y >= h - step || x < step || x >= w - step) continue;
+      float q[4] = {
+        (float)raw_dst[(size_t)y * w + (x - step)],
+        (float)raw_dst[(size_t)y * w + (x + step)],
+        (float)raw_dst[(size_t)(y - step) * w + x],
+        (float)raw_dst[(size_t)(y + step) * w + x]
+      };
+      float lo = fminf(fminf(q[0], q[1]), fminf(q[2], q[3]));
+      float hi = fmaxf(fmaxf(q[0], q[1]), fmaxf(q[2], q[3]));
+      float mid = 0.5f * (q[0] + q[1] + q[2] + q[3] - lo - hi);
+      raw_dst[(size_t)y * w + x] = (uint16_t)(int)(opt_cl(mid + 0.5f, 0.f, (float)s->white));
+    }
+  }
+  return 1;
 }

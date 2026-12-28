@@ -71,6 +71,13 @@ object NativeBridge {
         .retryOnConnectionFailure(true)
         .build()
 
+    val sseClient: OkHttpClient = OkHttpClient.Builder()
+        .connectTimeout(20, TimeUnit.SECONDS)
+        .readTimeout(60, TimeUnit.SECONDS)
+        .writeTimeout(20, TimeUnit.SECONDS)
+        .retryOnConnectionFailure(true)
+        .build()
+
     /** Called by net.c over JNI for https:// Mini PC URLs. */
     @JvmStatic
     fun httpCallback(method: String, url: String, body: ByteArray?): Array<Any?> {

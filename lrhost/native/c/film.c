@@ -484,9 +484,17 @@ void nf_colour(const NFPhoto *p, const float d[3], float o[3]) {
     int fam = (p->model < 0 ? 0 : p->model) % 3;
     float h_neut = cl(-ev * .120f, -1.25f, 1.15f);
     float g0 = cl((h_neut + 1.3f) / 2.6f * (ND_H - 1), 0, ND_H - 2.001f); int gi = (int)g0; g0 -= gi;
+    float fp[NF_FEAT];
+    if (!p->legacy && !p->bw) {
+      float El[3], mE = 0, Xl[3], i0 = fmaxf(I, 0.f), sure = i0 * i0 / (i0 * i0 + GRAIN * GRAIN);
+      for (int c = 0; c < 3; c++) { El[c] = logf(table(M, X0[c]) + FOG) + shift[c] * LIGHT; mE += El[c] / 3.f; }
+      for (int c = 0; c < 3; c++) Xl[c] = I + (El[c] - mE) / LIGHT * sure;
+      feat(Xl, I, fp);
+      for (int k = 0; k < NF_FEAT; k++) fp[k] *= thin * rich;
+    } else memcpy(fp, f, sizeof fp);
     for (int c = 0; c < 3; c++) {
       float H = q->cal[gi][c] + (q->cal[gi + 1][c] - q->cal[gi][c]) * g0;
-      for (int k = 0; k < NF_FEAT; k++) H += .76f * f[k] * q->P[fam][k][c];
+      for (int k = 0; k < NF_FEAT; k++) H += .76f * fp[k] * q->P[fam][k][c];
       if (H < -.55f) H = -.55f - .45f * tanhf((-H - .55f) / .45f);
       float x = cl((H + 2.2f) / 4.4f * (ND_C - 1), 0, ND_C - 1.001f); int i = (int)x;
       D[c] = q->cur[i][c] + (q->cur[i + 1][c] - q->cur[i][c]) * (x - i);
@@ -507,6 +515,13 @@ void nf_colour(const NFPhoto *p, const float d[3], float o[3]) {
     float bpc_sc = Y_new / Y1;
     for (int c = 0; c < 3; c++) o[c] *= bpc_sc;
     gamut(o);
+    if (!p->legacy && !p->bw) {
+      float Yk = fmaxf(o[0] * LUMA[0] + o[1] * LUMA[1] + o[2] * LUMA[2], 1e-6f);
+      float mxk = brightest(o, Yk), warmk = cl((o[0] - o[2]) / fmaxf(mxk, 1e-6f), 0.f, 1.f);
+      float u = Yk * Yk, v = mxk * mxk, w = warmk * warmk; u *= u; v *= v; w *= w;
+      float kk = powf((1.f + u * u) / (1.f + v * v), .75f * KEEP * w / 8.f);
+      for (int c = 0; c < 3; c++) o[c] *= kk;
+    }
     highlight_roll(o, .915f);
     float Yp = fmaxf(o[0] * LUMA[0] + o[1] * LUMA[1] + o[2] * LUMA[2], 1e-6f);
     float yt = is_fuji ? bpc_toe(Yp, .76f, .038f) : bpc_toe(Yp, .90f, .048f);
@@ -568,7 +583,7 @@ void nf_style(NFPhoto *p, int i) { if (i < 0 || i >= NF_STYLES) return; const St
 void nf_renew(NFPhoto *p) {
   if (!p->legacy) return;
   p->legacy = 0; if (fabsf(p->lightAmount - .5f) < 1e-4f) p->lightAmount = HALF;
-  if (!p->bw) { const NDModel *M = model(p); p->pivot = cl(ev_to_d(M, 0, d_to_ev(M, 0, p->pivot) - (LIFT - .08f)), .01f, 2.2f); }
+  if (!p->bw) { const NDModel *M = model(p); float day = cl((p->pivot - .20f) / .18f, 0.f, 1.f); p->pivot = cl(ev_to_d(M, 0, d_to_ev(M, 0, p->pivot) - (LIFT - .08f) * day), .01f, 2.2f); }
 }
 int nf_match(NFPhoto *p, const NFPhoto *from) {
   NFPhoto q = *from; if (p->legacy && !q.legacy) nf_renew(p); else if (q.legacy && !p->legacy) nf_renew(&q);

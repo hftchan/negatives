@@ -206,7 +206,19 @@ static int run_self_test(void) {
       }
     }
   }
-  /* Optics dust + CA + flat smoke test */
+  /* Optics dust + chroma false-colour + persistent sensor dust/hot-pixel calibration smoke test */
+  if (!nr_chroma_guided(dem, W, H)) {
+    fprintf(stderr, "FAIL: nr_chroma_guided\n");
+    return 1;
+  }
+  for (int i = 0; i < W * H; i++) {
+    for (int c = 0; c < 3; c++) {
+      if (fabsf((float)dem[4 * i + c] - lv[c]) > 3.f) {
+        fprintf(stderr, "FAIL: nr_chroma_guided flat drift at %d ch %d: got %u want %.0f\n", i, c, dem[4 * i + c], lv[c]);
+        return 1;
+      }
+    }
+  }
   NRDustStats ds;
   if (!nr_dust_repair(dem, dem, W, H, 0.75f, 0, NULL, &ds) || ds.mask_pixels != 0) {
     fprintf(stderr, "FAIL: nr_dust_repair flat-field false positive (%d)\n", ds.mask_pixels);
@@ -222,8 +234,30 @@ static int run_self_test(void) {
     fprintf(stderr, "FAIL: nr_hot_roll expected 1 at %d got %d (%d)\n", 40 * W + 60, hn, hn > 0 ? hat[0] : -1);
     return 1;
   }
+  /* Per-roll stationary sensor dust & persistent hot-pixel calibration test */
+  NRSensorRoll *sr = nr_sensor_roll_begin(W, H);
+  for (int k = 0; k < 4; k++) nr_sensor_roll_add(sr, &S);
+  NRSensorCal cal;
+  if (!nr_sensor_roll_finish(sr, &cal)) {
+    nr_sensor_roll_free(sr);
+    fprintf(stderr, "FAIL: nr_sensor_roll_finish\n");
+    return 1;
+  }
+  nr_sensor_roll_free(sr);
+  if (cal.hot_n != 1 || cal.hot_at[0] != 40 * W + 60 || !nr_sensor_cal_apply(&S, &cal, raw)) {
+    nr_sensor_cal_free(&cal);
+    fprintf(stderr, "FAIL: nr_sensor_cal expected 1 hot pixel at %d got %d\n", 40 * W + 60, cal.hot_n);
+    return 1;
+  }
+  float want_hot = 1022.f + lv[base[40 % 6][60 % 6]];
+  if (fabsf((float)raw[40 * W + 60] - want_hot) > 3.f) {
+    nr_sensor_cal_free(&cal);
+    fprintf(stderr, "FAIL: nr_sensor_cal_apply hot pixel not fixed: got %u want %.0f\n", raw[40 * W + 60], want_hot);
+    return 1;
+  }
+  nr_sensor_cal_free(&cal);
   free(raw); free(dem);
-  printf("PASS X-Trans adaptive HaloGuard, nr_hot_roll, nr_dust_repair (0 false positives)\n");
+  printf("PASS X-Trans adaptive HaloGuard, nr_chroma_guided, nr_hot_roll, nr_sensor_roll, nr_dust_repair\n");
 
   double bw = nr_bench_memcpy(32u << 20, 8);
   printf("PASS Hardware check: nr_cores=%d, memcpy=%.1f GB/s\n", nr_cores, bw);

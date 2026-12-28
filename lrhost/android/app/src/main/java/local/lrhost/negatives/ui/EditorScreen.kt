@@ -206,7 +206,12 @@ fun EditorScreen(
                 },
                 title = {
                     Column {
-                        Text(photo.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(5.dp)) {
+                            if (state.liveSyncConnected) {
+                                Box(Modifier.size(7.dp).background(Color(0xFF34C759), CircleShape))
+                            }
+                            Text(photo.title, style = MaterialTheme.typography.titleSmall, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                        }
                         val idx = roll.photos.indexOf(photo) + 1
                         val iso = photo.shot?.info?.iso?.takeIf { it > 0 }?.let { " · ISO ${it.toInt()}" } ?: ""
                         Text("$idx of ${roll.photos.size}$iso", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -232,6 +237,19 @@ fun EditorScreen(
                                     )
                                 }
                                 if (!state.editingFilm) {
+                                    DropdownMenuItem(
+                                        text = { Text("Copy Film Lab Look") },
+                                        leadingIcon = { Icon(Icons.Default.ContentCopy, null) },
+                                        enabled = photo.filmLab != null,
+                                        onClick = { showVersionMenu = false; state.copyCurrentFilmLook(photo) }
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text("Paste Film Lab Look") },
+                                        leadingIcon = { Icon(Icons.Default.ContentPaste, null) },
+                                        enabled = state.copiedFilmLook != null,
+                                        onClick = { showVersionMenu = false; state.pasteFilmLook(photo) }
+                                    )
+                                    HorizontalDivider()
                                     DropdownMenuItem(
                                         text = { Text("Save Named Version…") },
                                         leadingIcon = { Icon(Icons.Default.BookmarkAdd, null) },

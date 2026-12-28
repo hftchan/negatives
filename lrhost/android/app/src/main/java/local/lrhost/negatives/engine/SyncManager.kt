@@ -1,7 +1,15 @@
 package local.lrhost.negatives.engine
 
+import java.io.BufferedReader
+import java.io.File
+import java.io.FileOutputStream
+import java.io.InputStreamReader
 import java.util.Base64
+import java.util.UUID
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -9,8 +17,6 @@ import okhttp3.RequestBody.Companion.asRequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
-import java.io.File
-import java.io.FileOutputStream
 
 /**
  * 100% wire-compatible Mini PC sync client matching iOS Sync.swift & serve.mjs:
@@ -20,6 +26,7 @@ import java.io.FileOutputStream
  * - Persists pending RAW downloads in d/downloads.json for seamless resume
  */
 object SyncClient {
+    val clientId: String = UUID.randomUUID().toString()
     private val JSON_MT = "application/json; charset=utf-8".toMediaType()
     private val OCTET_MT = "application/octet-stream".toMediaType()
     private val JPEG_MT = "image/jpeg".toMediaType()
@@ -34,7 +41,7 @@ object SyncClient {
     suspend fun request(method: String = "GET", path: String, body: ByteArray? = null): Pair<Int, ByteArray> =
         withContext(Dispatchers.IO) {
             val url = baseUrl() + path
-            val rb = Request.Builder().url(url).header("Cache-Control", "no-cache")
+            val rb = Request.Builder().url(url).header("Cache-Control", "no-cache").header("X-Client-Id", clientId)
             when (method.uppercase()) {
                 "POST" -> rb.post((body ?: ByteArray(0)).toRequestBody(JSON_MT))
                 "HEAD" -> rb.head()
@@ -42,6 +49,41 @@ object SyncClient {
             }
             NativeBridge.httpClient.newCall(rb.build()).execute().use { resp ->
                 Pair(resp.code, resp.body?.bytes() ?: ByteArray(0))
+            }
+        }
+
+    /** Real-time Server-Sent Events stream from Mini PC (/sync/events) with immediate cancellation support. */
+    suspend fun streamEvents(onConnected: (Boolean) -> Unit, onEvent: suspend (JSONObject) -> Unit) =
+        withContext(Dispatchers.IO) {
+            val base = baseUrl()
+            if (!base.startsWith("http://") && !base.startsWith("https://")) return@withContext
+            val req = Request.Builder()
+                .url("$base/sync/events")
+                .header("Accept", "text/event-stream")
+                .header("Cache-Control", "no-cache")
+                .header("X-Client-Id", clientId)
+                .get()
+                .build()
+            val call = NativeBridge.sseClient.newCall(req)
+            val handle = currentCoroutineContext()[Job]?.invokeOnCompletion { call.cancel() }
+            try {
+                call.execute().use { resp ->
+                    if (resp.code != 200) error("SSE HTTP ${resp.code}")
+                    val stream = resp.body?.byteStream() ?: error("Empty SSE stream")
+                    onConnected(true)
+                    BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
+                        while (currentCoroutineContext().isActive) {
+                            val line = reader.readLine() ?: break
+                            if (!line.startsWith("data: ")) continue
+                            val evt = runCatching { JSONObject(line.substring(6)) }.getOrNull() ?: continue
+                            if (evt.optString("sender") == clientId) continue
+                            onEvent(evt)
+                        }
+                    }
+                }
+            } finally {
+                handle?.dispose()
+                onConnected(false)
             }
         }
 

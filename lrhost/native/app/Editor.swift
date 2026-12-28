@@ -7,6 +7,7 @@ struct EditorView: View {
   @State private var referencePort = Viewport()
   @State private var reference: Photo?
   @State private var referenceLabel = ""
+  @State private var syncZoom = true
   @State private var tool = Tool.none
   @State private var crop = CGRect(x: 0, y: 0, width: 1, height: 1)
   @State private var ratio = Ratio.free
@@ -84,10 +85,10 @@ struct EditorView: View {
         if tool == .none && (showStrip || roomy) { strip(p, roomy: roomy) }
       }.frame(maxWidth: .infinity, maxHeight: .infinity)
       if showTools {
-        if side { Divider() }
+        if side { Divider().opacity(0.4) }
         inspector(p, side: side, roomy: roomy, size: size)
           .frame(width: side ? sideWidth : nil)
-          .background(Color(white: 0.09))
+          .background(side ? AnyShapeStyle(.ultraThinMaterial) : AnyShapeStyle(Color(white: 0.09)))
       }
     }
     .disabled(working)
@@ -100,14 +101,20 @@ struct EditorView: View {
       let layout = horizontal ? AnyLayout(HStackLayout(spacing: 1)) : AnyLayout(VStackLayout(spacing: 1))
       layout {
         if let ref = reference, tool == .none {
-          Preview(photo: ref, view: referencePort)
+          Preview(photo: ref, view: syncZoom ? port : referencePort)
             .id(ObjectIdentifier(ref))
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
             .overlay(alignment: .topLeading) { badge("A  ·  " + referenceLabel) }
             .overlay(alignment: .topTrailing) {
-              Button { reference = nil } label: { Image(systemName: "xmark.circle.fill").font(.title2).padding(10) }
-                .foregroundStyle(.white).accessibilityLabel("End comparison")
+              HStack(spacing: 6) {
+                Button { syncZoom.toggle() } label: {
+                  Label(syncZoom ? "Linked" : "Free", systemImage: syncZoom ? "link" : "link.badge.plus")
+                    .font(.caption.weight(.semibold)).padding(.horizontal, 10).padding(.vertical, 6).glass()
+                }.hoverEffect(.highlight)
+                Button { reference = nil } label: { Image(systemName: "xmark.circle.fill").font(.title2).padding(6) }
+                  .foregroundStyle(.white).accessibilityLabel("End comparison").hoverEffect(.highlight)
+              }.padding(6)
             }
         }
         picture(p)
@@ -120,8 +127,8 @@ struct EditorView: View {
   }
 
   private func badge(_ text: String) -> some View {
-    Text(text).font(.caption.weight(.medium)).lineLimit(1).padding(.horizontal, 10).padding(.vertical, 6)
-      .background(.black.opacity(0.7), in: Capsule()).padding(10).padding(.trailing, 38).allowsHitTesting(false)
+    Text(text).font(.caption.weight(.semibold)).lineLimit(1).padding(.horizontal, 12).padding(.vertical, 6)
+      .glass().padding(10).padding(.trailing, 42).allowsHitTesting(false)
   }
 
   @ViewBuilder private func inspector(_ p: Photo, side: Bool, roomy: Bool, size: CGSize) -> some View {
@@ -168,9 +175,15 @@ struct EditorView: View {
             }
             if roomy {
               Divider()
+              HStack(spacing: 8) {
+                Button { m.copyCurrentFilmLook(p) } label: { Label("Copy Look", systemImage: "doc.on.doc").frame(maxWidth: .infinity) }
+                  .buttonStyle(.bordered).controlSize(.small).keyboardShortcut("c", modifiers: [.command, .shift]).hoverEffect(.highlight)
+                Button { m.pasteFilmLook(to: p) } label: { Label("Paste", systemImage: "doc.on.clipboard").frame(maxWidth: .infinity) }
+                  .buttonStyle(.bordered).controlSize(.small).disabled(m.copiedFilmLook == nil).keyboardShortcut("v", modifiers: [.command, .shift]).hoverEffect(.highlight)
+              }
               Toggle("Filmstrip", isOn: $showStrip)
-              Slider(value: $width, in: 320...440, step: 4) { Text("Inspector width") }
-              Text("Inspector width").font(.caption).foregroundStyle(.secondary)
+              Slider(value: $width, in: 320...480, step: 4) { Text("Inspector width") }
+              Text("Inspector width · \(Int(width)) pt").font(.caption).foregroundStyle(.secondary).monospacedDigit()
             }
           } else { tools(p) }
         }.padding(16)
@@ -188,7 +201,10 @@ struct EditorView: View {
   @ToolbarContentBuilder private func toolbar(_ p: Photo) -> some ToolbarContent {
     ToolbarItem(placement: .principal) {
       VStack(spacing: 0) {
-        Text(p.title).font(.subheadline.weight(.semibold)).lineLimit(1)
+        HStack(spacing: 5) {
+          if m.liveSyncConnected { Circle().fill(.green).frame(width: 6, height: 6) }
+          Text(p.title).font(.subheadline.weight(.semibold)).lineLimit(1)
+        }
         Text(place(p)).font(.caption2).foregroundStyle(.secondary).monospacedDigit()
       }
     }
@@ -215,12 +231,13 @@ struct EditorView: View {
             }
           }
           Divider()
-          Toggle("Filmstrip", isOn: $showStrip)
-          Button(collapsed ? "Show Controls" : "Hide Controls", systemImage: "sidebar.right") { collapsed.toggle() }
+          Toggle("Filmstrip", isOn: $showStrip).keyboardShortcut("s", modifiers: [])
+          Button(collapsed ? "Show Controls" : "Hide Controls", systemImage: "sidebar.right") { collapsed.toggle() }.keyboardShortcut("\\", modifiers: [])
+          Button(bare ? "Show Positive" : "Show Negative", systemImage: "eye") { bare.toggle() }.keyboardShortcut(.space, modifiers: [])
         } label: { Label("Compare and versions", systemImage: "rectangle.split.2x1") }
         .disabled(p.shot == nil || working)
         if !m.editingFilm {
-          Button("Export", systemImage: "square.and.arrow.up") { m.choosing = [p] }.disabled(p.eid == nil || working)
+          Button("Export", systemImage: "square.and.arrow.up") { m.choosing = [p] }.keyboardShortcut("e", modifiers: .command).disabled(p.eid == nil || working)
         }
       }
     }
@@ -289,10 +306,10 @@ struct EditorView: View {
               LazyHStack(spacing: 6) {
                 ForEach(list) { q in
                   Button { go(q) } label: {
-                    Thumb(photo: q).frame(width: side, height: side).clipShape(RoundedRectangle(cornerRadius: 7))
-                      .overlay { RoundedRectangle(cornerRadius: 7).strokeBorder(q == p ? Color.film : .clear, lineWidth: 2) }
+                    Thumb(photo: q).frame(width: side, height: side).clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                      .overlay { RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(q == p ? Color.film : .clear, lineWidth: 2) }
                       .overlay(alignment: .bottomTrailing) { if q.done { Circle().fill(.film).frame(width: 6, height: 6).padding(5) } }
-                  }.buttonStyle(.plain).id(q.id).accessibilityLabel(q.title)
+                  }.buttonStyle(.plain).hoverEffect(.highlight).id(q.id).accessibilityLabel(q.title)
                     .contextMenu { Button("Pin for Comparison", systemImage: "pin") { pin(q) }.disabled(q.shot == nil) }
                 }
               }.padding(.horizontal, 10)
@@ -303,9 +320,11 @@ struct EditorView: View {
         } else { Text(place(p)).font(.caption).monospacedDigit() }
         if roomy {
           Button("Next", systemImage: "chevron.right") { step(1) }.labelStyle(.iconOnly)
-            .keyboardShortcut(.rightArrow, modifiers: []).disabled(index >= list.count - 1).frame(width: 40)
+            .keyboardShortcut(.rightArrow, modifiers: []).disabled(index >= list.count - 1).frame(width: 40).hoverEffect(.highlight)
         }
-      }.frame(minHeight: 42)
+      }.frame(minHeight: 42).padding(.horizontal, roomy ? 8 : 0).padding(.vertical, roomy ? 4 : 0)
+        .background { if roomy { Color.clear.glass(RoundedRectangle(cornerRadius: 16, style: .continuous)) } }
+        .padding(.horizontal, roomy ? 10 : 0).padding(.bottom, roomy ? 6 : 0)
     }
   }
 
@@ -313,11 +332,11 @@ struct EditorView: View {
     if side {
       VStack(spacing: 12) {
         HStack(spacing: 4) {
-          ToolButton("Crop", "crop") { beginCrop(p) }
+          ToolButton("Crop", "crop") { beginCrop(p) }.keyboardShortcut("c", modifiers: [])
           Spacer()
-          ToolButton("Border", "eyedropper.halffull") { port.reset(); tool = .border }
+          ToolButton("Border", "eyedropper.halffull") { port.reset(); tool = .border }.keyboardShortcut("b", modifiers: [])
           Spacer()
-          ToolButton("Rotate", "rotate.right") { m.rotate([p]) }
+          ToolButton("Rotate", "rotate.right") { m.rotate([p]) }.keyboardShortcut("r", modifiers: [])
         }
         convertButton(p, wide: true)
       }.disabled(p.shot == nil || m.phase != .ready || m.plugBusy)
@@ -377,7 +396,7 @@ struct EditorView: View {
     }
   } }
 struct ToolButton: View { let t: String, i: String, f: () -> Void; init(_ t: String, _ i: String, _ f: @escaping () -> Void) { self.t = t; self.i = i; self.f = f }; @Environment(\.isEnabled) private var on
-  var body: some View { Button(action: f) { VStack(spacing: 4) { Image(systemName: i).font(.system(size: 20)).frame(height: 24); Text(t).font(.caption2) }.frame(minWidth: 52).contentShape(Rectangle()) }.buttonStyle(.plain).opacity(on ? 1 : 0.35).accessibilityLabel(t) } }
+  var body: some View { Button(action: f) { VStack(spacing: 4) { Image(systemName: i).font(.system(size: 20)).frame(height: 24); Text(t).font(.caption2) }.frame(minWidth: 52).contentShape(Rectangle()) }.buttonStyle(.plain).hoverEffect(.highlight).opacity(on ? 1 : 0.35).accessibilityLabel(t) } }
 enum Ratio: String, CaseIterable, Identifiable { case free = "Free", film = "3:2", square = "1:1", six7 = "7:6", six45 = "4:3", four5 = "5:4", wide = "16:9", panorama = "2:1", cinema = "65:24", paper = "7:5"; var id: String { rawValue }
   var value: Double? { self == .free ? nil : { let p = rawValue.split(separator: ":").map { Double($0)! }; return p[0] / p[1] }() }
   /// largest frame of this shape inside r; upright photos get the upright shape

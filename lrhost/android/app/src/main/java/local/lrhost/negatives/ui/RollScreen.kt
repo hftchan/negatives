@@ -91,6 +91,15 @@ fun RollScreen(
                                 DropdownMenuItem(text = { Text("Select / Choose Photos") }, leadingIcon = { Icon(Icons.Default.CheckCircle, null) }, onClick = { showMore = false; selecting = true })
                                 DropdownMenuItem(text = { Text("Rename Roll") }, leadingIcon = { Icon(Icons.Default.Edit, null) }, onClick = { showMore = false; renameText = roll.name; renaming = true })
                                 DropdownMenuItem(text = { Text("Rotate All") }, leadingIcon = { Icon(Icons.Default.RotateRight, null) }, onClick = { showMore = false; state.rotatePhotos(roll.photos.toList()) })
+                                if (state.canSync) {
+                                    HorizontalDivider()
+                                    DropdownMenuItem(text = { Text("Native Sensor & Dust Cal") }, leadingIcon = { Icon(Icons.Default.Memory, null) }, onClick = { showMore = false; state.runRollAnalysis(roll, "native") })
+                                    DropdownMenuItem(text = { Text("Deep Review · Neon CLI") }, leadingIcon = { Icon(Icons.Default.AutoAwesome, null) }, onClick = { showMore = false; state.runRollAnalysis(roll, "neon") })
+                                    DropdownMenuItem(text = { Text("Deep Review · Astra") }, leadingIcon = { Icon(Icons.Default.AutoAwesome, null) }, onClick = { showMore = false; state.runRollAnalysis(roll, "astra") })
+                                    DropdownMenuItem(text = { Text("Deep Review · Opus") }, leadingIcon = { Icon(Icons.Default.AutoAwesome, null) }, onClick = { showMore = false; state.runRollAnalysis(roll, "opus") })
+                                    DropdownMenuItem(text = { Text("Check Analysis Status") }, leadingIcon = { Icon(Icons.Default.Info, null) }, onClick = { showMore = false; state.checkRollAnalysis(roll) })
+                                    HorizontalDivider()
+                                }
                                 if (roll.photos.isNotEmpty() && roll.cloud.isNotEmpty()) {
                                     DropdownMenuItem(text = { Text("Remove Downloads Only") }, leadingIcon = { Icon(Icons.Default.CloudDone, null) }, onClick = { showMore = false; state.removeDownloadsOnly(roll) })
                                 }

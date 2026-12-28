@@ -311,6 +311,8 @@ class NegativesAppState(val context: Context) {
     var syncingOffline by mutableStateOf(false)
     val downloadingRolls = mutableStateMapOf<String, Boolean>()
     var gpuRedrawTick by mutableIntStateOf(0)
+    var liveSyncConnected by mutableStateOf(false)
+    var copiedFilmLook by mutableStateOf<FilmLab.Recipe?>(null)
     var benchResult by mutableStateOf<HardwareBenchResult?>(null)
     var benchRunning by mutableStateOf(false)
 
@@ -338,6 +340,8 @@ class NegativesAppState(val context: Context) {
     private val looksCache = ConcurrentHashMap<String, FilmLook?>()
     private val deletedRolls = ConcurrentHashMap<String, Long>()
     private var toastJob: Job? = null
+    private var liveSyncJob: Job? = null
+    private var midEditJob: Job? = null
     private var started = false
     private var convertSet: List<PhotoModel> = emptyList()
 
@@ -397,6 +401,7 @@ class NegativesAppState(val context: Context) {
                 loadInitialLocalThumbs()
                 stockOfflinePack()
                 syncAll()
+                startLiveSync()
                 resumePersistedDownloads()
             } else {
                 // Always allow Built-in Film Lab standalone fallback!
@@ -406,7 +411,7 @@ class NegativesAppState(val context: Context) {
                     phase = AppPhase.Ready
                     dcpCount = eng.dcpPackCount
                     loadInitialLocalThumbs()
-                    if (canSync) { syncAll(); resumePersistedDownloads() }
+                    if (canSync) { syncAll(); startLiveSync(); resumePersistedDownloads() }
                 } else {
                     val msg = res.exceptionOrNull()?.message ?: "Start failed"
                     phase = if (msg == "address") AppPhase.Address else AppPhase.Failed(msg)
@@ -431,7 +436,7 @@ class NegativesAppState(val context: Context) {
             NativeBridge.nativeNetOffline(if (on) 1 else 0)
             if (!on) NativeBridge.nativeNetFlush()
         }
-        if (!on) syncNow()
+        if (on) stopLiveSync() else { syncNow(); startLiveSync() }
     }
 
     fun setStripVisible(on: Boolean) {
@@ -454,11 +459,13 @@ class NegativesAppState(val context: Context) {
         val clean = addr.trim()
         if (!NativeBridge.loaded || NativeBridge.nativeNetSet(clean) == 0) return false
         serverAddress = NativeBridge.nativeNetServer()
+        stopLiveSync()
         if (phase != AppPhase.Ready || !pluginReady) {
             started = false
             start()
         } else {
             syncNow(verbose = true)
+            startLiveSync()
         }
         return true
     }
@@ -848,7 +855,7 @@ class NegativesAppState(val context: Context) {
         }
     }
 
-    fun updateFilmLab(p: PhotoModel, recipe: FilmLab.Recipe) {
+    fun updateFilmLab(p: PhotoModel, recipe: FilmLab.Recipe, sync: Boolean = true) {
         p.filmLab = recipe
         val dev = FilmLab.developSettings(recipe)
         if (dev.length() == 0) return
@@ -863,6 +870,38 @@ class NegativesAppState(val context: Context) {
         p.done = isConvertedCurve(flatCurve(next.optJSONArray("ToneCurvePV2012Red")))
         redrawThumb(p)
         if (currentPhoto === p) gpuRedrawTick++
+        if (sync) scheduleMidEditSync(p)
+    }
+
+    /** Debounced (~650 ms) mid-edit sync off the 120 Hz GL thread so switching Android <-> iPad/iPhone stays live. */
+    private fun scheduleMidEditSync(p: PhotoModel) {
+        if (!canSync || p.roll.gone || p.roll.id == "selftest" || p.roll.id == "synctest") return
+        midEditJob?.cancel()
+        midEditJob = scope.launch {
+            delay(650L)
+            if (p.roll.gone) return@launch
+            val r = p.roll
+            val prev = r.saved[p.name]
+            val stamp = max(System.currentTimeMillis(), (prev?.updatedAt ?: 0L) + 1L)
+            r.saved[p.name] = SavedEdit(p.rot, prev?.snap ?: p.snap, p.framing, p.versions, p.filmLab, stamp)
+            r.updatedAt = max(r.updatedAt, stamp)
+            writeLocalMetadata(r)
+            pushRollToServer(r)
+        }
+    }
+
+    fun copyCurrentFilmLook(p: PhotoModel) {
+        val r = p.filmLab ?: run { say("No Film Lab look to copy"); return }
+        copiedFilmLook = r
+        say("Copied Film Lab look")
+    }
+
+    fun pasteFilmLook(p: PhotoModel) {
+        val src = copiedFilmLook ?: run { say("Copy a Film Lab look first"); return }
+        val r = (p.filmLab ?: FilmLab.Recipe()).withLookFrom(src)
+        updateFilmLab(p, r)
+        if (filmLabSession == null) keepPhoto(p)
+        say("Pasted Film Lab look")
     }
 
     suspend fun reanalyzeFilmLab(p: PhotoModel) {
@@ -914,6 +953,7 @@ class NegativesAppState(val context: Context) {
 
     fun commitFilmLab() {
         val session = filmLabSession ?: return
+        midEditJob?.cancel()
         filmLabSession = null
         greyPick = false
         for (p in session.photos) {
@@ -925,8 +965,10 @@ class NegativesAppState(val context: Context) {
 
     fun cancelFilmLab() {
         val session = filmLabSession ?: return
+        midEditJob?.cancel()
         filmLabSession = null
         greyPick = false
+        val touched = LinkedHashSet<RollModel>()
         for (p in session.photos) {
             session.backups[p.id]?.let { (sJson, rec, wasDone) ->
                 p.settings = JSONObject(sJson)
@@ -934,9 +976,16 @@ class NegativesAppState(val context: Context) {
                 p.done = wasDone
                 p.version++
                 p.cachedPlan = null
+                val r = p.roll
+                val prev = r.saved[p.name]
+                val stamp = max(System.currentTimeMillis(), (prev?.updatedAt ?: 0L) + 1L)
+                r.saved[p.name] = SavedEdit(p.rot, prev?.snap ?: p.snap, p.framing, p.versions, p.filmLab, stamp)
+                r.updatedAt = max(r.updatedAt, stamp)
+                touched.add(r)
                 redrawThumb(p)
             }
         }
+        for (r in touched) { writeLocalMetadata(r); pushRollToServer(r) }
         gpuRedrawTick++
     }
 
@@ -1257,6 +1306,9 @@ class NegativesAppState(val context: Context) {
         }
     }
 
+    private fun hasPendingEdit(p: PhotoModel): Boolean =
+        changedPhotos.contains(p) || (editingFilm && (currentPhoto === p || convertSet.contains(p)))
+
     private fun applyMergedRoll(r: RollModel, remote: JSONObject) {
         if (r.gone) return
         var changed = false
@@ -1278,7 +1330,7 @@ class NegativesAppState(val context: Context) {
             val ts = v.optLong("updatedAt", 0L)
             val mine = r.saved[k]
             val loadedPhoto = loaded[k]
-            if (loadedPhoto != null && changedPhotos.contains(loadedPhoto)) continue
+            if (loadedPhoto != null && hasPendingEdit(loadedPhoto)) continue
             if (v.optLong("deletedAt", 0L) > 0L) {
                 if (ts > max(mine?.updatedAt ?: 0L, r.removed[k] ?: 0L)) {
                     if (loadedPhoto != null) discardPhotoLocal(loadedPhoto)
@@ -1302,12 +1354,29 @@ class NegativesAppState(val context: Context) {
             changed = true
             if (loadedPhoto != null) {
                 val oldRot = loadedPhoto.rot
+                val prevFilmLab = loadedPhoto.filmLab
                 loadedPhoto.rot = rot; loadedPhoto.framing = framing; loadedPhoto.versions = versions; loadedPhoto.filmLab = filmLab
+                if (filmLab != null && (filmLab != prevFilmLab || snap == null)) {
+                    val dev = FilmLab.developSettings(filmLab)
+                    if (dev.length() > 0) {
+                        val next = JSONObject(loadedPhoto.settings.toString())
+                        for (dk in dev.keys()) next.put(dk, dev.opt(dk))
+                        val print = FilmPrint.parse(filmLab.print)
+                        if (print != null) print.write(next) else if (next.has(FilmPrint.KEY)) next.put(FilmPrint.KEY, "")
+                        loadedPhoto.settings = next
+                        loadedPhoto.version++
+                        loadedPhoto.cachedPlan = null
+                        loadedPhoto.done = isConvertedCurve(flatCurve(next.optJSONArray("ToneCurvePV2012Red")))
+                    }
+                }
                 if (snap != null && (snap != loadedPhoto.snap || rot != oldRot)) {
                     loadedPhoto.snap = snap
                     loadedPhoto.done = isConvertedSnap(snap)
                     if (loadedPhoto.eid != null) reloadList.add(Triple(loadedPhoto, snap, rot))
-                } else redrawThumb(loadedPhoto)
+                } else {
+                    redrawThumb(loadedPhoto)
+                    if (currentPhoto === loadedPhoto) gpuRedrawTick++
+                }
             }
         }
         r.cloud.clear(); newCloud.forEach { r.cloud[it] = true }
@@ -1317,12 +1386,118 @@ class NegativesAppState(val context: Context) {
             scope.launch {
                 for ((p, snap, rot) in reloadList) {
                     val id = p.eid ?: continue
-                    if (p.snap != snap || changedPhotos.contains(p)) continue
+                    if (p.snap != snap || hasPendingEdit(p)) continue
                     runCatching { engine?.restoreEdit(id, snap, rot) }
                     redrawThumb(p)
                     if (currentPhoto === p) gpuRedrawTick++
                 }
             }
+        }
+    }
+
+    /** Real-time Server-Sent Events live sync from Mini PC (/sync/events). */
+    fun startLiveSync() {
+        if (!canSync || liveSyncJob?.isActive == true) return
+        val base = serverAddress
+        if (!base.startsWith("http://") && !base.startsWith("https://")) return
+        liveSyncJob = scope.launch {
+            var backoff = 1500L
+            while (canSync && serverAddress == base) {
+                try {
+                    SyncClient.streamEvents(
+                        onConnected = { ok ->
+                            scope.launch {
+                                liveSyncConnected = ok
+                                if (ok) backoff = 1500L
+                            }
+                        },
+                        onEvent = { evt ->
+                            withContext(Dispatchers.Main) {
+                                when (evt.optString("type")) {
+                                    "roll" -> {
+                                        val id = evt.optString("id", "")
+                                        if (id.isNotEmpty() && id != "selftest" && id != "synctest") pullSingleRoll(id)
+                                    }
+                                    "preferences" -> syncPreferences()
+                                    "analyze" -> {
+                                        if (evt.optString("status") == "done") {
+                                            val sum = evt.optString("summary", "")
+                                            if (sum.isNotEmpty()) say(sum.take(120))
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    )
+                } catch (e: kotlinx.coroutines.CancellationException) {
+                    throw e
+                } catch (_: Throwable) {
+                }
+                liveSyncConnected = false
+                delay(backoff)
+                backoff = (backoff * 2L).coerceAtMost(15000L)
+            }
+            liveSyncConnected = false
+        }
+    }
+
+    fun stopLiveSync() {
+        liveSyncJob?.cancel()
+        liveSyncJob = null
+        liveSyncConnected = false
+    }
+
+    suspend fun pullSingleRoll(id: String) {
+        if (!canSync) return
+        val (code, data) = runCatching { SyncClient.request("GET", "/sync/roll?id=${urlEnc(id)}") }.getOrNull() ?: return
+        if (code != 200) return
+        val remote = runCatching { JSONObject(String(data, Charsets.UTF_8)) }.getOrNull() ?: return
+        if (remote.optString("id") != id) return
+        val local = rolls.firstOrNull { it.id == id }
+        if (local != null) {
+            applyMergedRoll(local, remote)
+        } else {
+            val r = RollModel(id, remote.optString("name", id))
+            applyMergedRoll(r, remote)
+            rolls.add(r)
+            writeLocalMetadata(r)
+            sortRolls()
+        }
+    }
+
+    /** Per-roll native sensor/dust calibration or optional Neon/Astra/Opus CLI analysis on Mini PC. */
+    fun runRollAnalysis(r: RollModel, engineName: String) {
+        if (!canSync) { say("Connect to your mini PC first"); return }
+        scope.launch {
+            runCatching {
+                val (code, data) = SyncClient.request("POST", "/sync/analyze?id=${urlEnc(r.id)}&engine=${urlEnc(engineName)}", ByteArray(0))
+                if (code == 202 || code == 200) {
+                    say(if (engineName == "native") "Running native sensor calibration for ${r.name}…" else "Queued ${engineName.uppercase()} analysis for ${r.name}…")
+                } else {
+                    val err = runCatching { JSONObject(String(data, Charsets.UTF_8)).optString("error", "Error $code") }.getOrDefault("Error $code")
+                    say(err)
+                }
+            }.onFailure { say(it.message ?: "Analysis request failed") }
+        }
+    }
+
+    fun checkRollAnalysis(r: RollModel) {
+        if (!canSync) { say("Connect to your mini PC first"); return }
+        scope.launch {
+            runCatching {
+                val (code, data) = SyncClient.request("GET", "/sync/analyze?id=${urlEnc(r.id)}")
+                if (code != 200) { say("No analysis run for ${r.name} yet"); return@launch }
+                val j = JSONObject(String(data, Charsets.UTF_8))
+                val st = j.optString("status", "unknown")
+                val eng = j.optString("engine", "native").uppercase()
+                val sum = j.optString("summary", "")
+                val err = j.optString("error", "")
+                when {
+                    st == "done" && sum.isNotEmpty() -> say(sum.take(160))
+                    st == "error" && err.isNotEmpty() -> say("$eng error: $err")
+                    else -> say("$eng analysis for ${r.name}: $st…")
+                }
+            }.onFailure { say(it.message ?: "Status check failed") }
         }
     }
 

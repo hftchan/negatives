@@ -286,6 +286,7 @@ private func swiftFileDownload(_ urlPtr: UnsafePointer<CChar>?, _ toPtr: UnsafeP
 }
 
 enum SyncClient {
+  static let clientId = UUID().uuidString
   private static var installed = false
   static func installTransport() {
     guard !installed else { return }
@@ -323,6 +324,7 @@ enum SyncClient {
     var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
     req.httpMethod = method
     req.httpBody = body
+    req.setValue(clientId, forHTTPHeaderField: "X-Client-Id")
     if body != nil { req.setValue("application/json", forHTTPHeaderField: "Content-Type") }
     let (data, response) = try await syncSession.data(for: req)
     return ((response as? HTTPURLResponse)?.statusCode ?? 0, data)
@@ -677,16 +679,28 @@ extension Model {
       changedAny = true
       if let p = loaded[name] {
         let before = p.rot
+        let prevFilmLab = p.filmLab
         p.rot = rot
         p.framing = framing
         p.versions = versions
         p.filmLab = filmLab
+        if let fl = filmLab, (fl != prevFilmLab || snap == nil) {
+          let dev = FilmLab.developSettings(for: fl)
+          if !dev.keys.isEmpty {
+            var merged = p.s
+            merged.merge(dev)
+            if let q = fl.print.flatMap(FilmPrint.init(text:)) { q.write(to: &merged) } else if merged[FilmPrint.key] != nil { merged[FilmPrint.key] = "" }
+            p.s = merged
+            p.done = Model.converted(flat(merged["ToneCurvePV2012Red"] ?? .null))
+          }
+        }
         if let snap, snap != p.snap || rot != before {
           p.snap = snap
           p.done = Model.converted(snap)
           if p.eid != nil { needsReload.append((p, snap, rot)) }
         } else {
           redraw(p)
+          if current === p { NotificationCenter.default.post(name: .redraw, object: p) }
         }
       }
     }
@@ -944,6 +958,99 @@ extension Model {
       if !isBackground { say(trouble) }
     }
     return trouble == nil && !r.gone
+  }
+
+  /// Real-time Server-Sent Events listener for instant (<200ms) mid-edit sync between iPad, iPhone & Android.
+  func startLiveSync() {
+    guard canSync, !Model.testing, liveSyncTask == nil else { return }
+    let base = server
+    guard (base.hasPrefix("http://") || base.hasPrefix("https://")), let url = URL(string: base + "/sync/events") else { return }
+    liveSyncTask = Task { @MainActor [weak self] in
+      var backoff: UInt64 = 1_500_000_000
+      while !Task.isCancelled {
+        guard let self, self.canSync, !self.isBackground, self.server == base else { break }
+        do {
+          var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3600)
+          req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+          req.setValue(SyncClient.clientId, forHTTPHeaderField: "X-Client-Id")
+          let (bytes, response) = try await transferSession.bytes(for: req)
+          guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw Fail("SSE unavailable") }
+          self.liveSyncConnected = true
+          backoff = 1_500_000_000
+          for try await line in bytes.lines {
+            if Task.isCancelled { break }
+            guard line.hasPrefix("data: ") else { continue }
+            let jsonText = String(line.dropFirst(6))
+            guard let evt = try? J(parse: jsonText) else { continue }
+            if evt["sender"].string == SyncClient.clientId { continue }
+            switch evt["type"].string {
+            case "roll":
+              if let id = evt["id"].string, self.syncable(id) { await self.pullSingleRoll(id) }
+            case "preferences":
+              _ = try? await PreferenceSync.sync()
+            case "analyze":
+              if evt["status"].string == "done", let s = evt["summary"].string, !s.isEmpty {
+                self.say(String(s.prefix(120)))
+              }
+            default: break
+            }
+          }
+        } catch {}
+        self.liveSyncConnected = false
+        try? await Task.sleep(nanoseconds: backoff)
+        backoff = min(backoff * 2, 15_000_000_000)
+      }
+      self?.liveSyncConnected = false
+      self?.liveSyncTask = nil
+    }
+  }
+  func stopLiveSync() {
+    liveSyncTask?.cancel()
+    liveSyncTask = nil
+    liveSyncConnected = false
+  }
+  @MainActor func pullSingleRoll(_ id: String) async {
+    guard canSync, syncable(id), let (code, data) = try? await SyncClient.request(path: "/sync/roll?id=" + enc(id), timeout: 15),
+          code == 200, let merged = try? J(parse: data), merged["id"].string == id else { return }
+    if let r = rolls.first(where: { $0.id == id }) {
+      applyMergedRoll(r, remote: merged)
+    } else {
+      let r = Roll(id, merged["name"].string ?? id)
+      applyMergedRoll(r, remote: merged)
+      rolls.append(r)
+      writeLocalMetadata(r)
+      sortRolls()
+    }
+  }
+  /// Runs per-roll native sensor/dust calibration or optional Neon/Astra/Opus CLI analysis on the Mini PC.
+  func runRollAnalysis(_ r: Roll, engine: String) {
+    guard canSync, syncable(r.id) else { say("Connect to your mini PC first"); return }
+    Task { @MainActor in
+      do {
+        let (code, data) = try await SyncClient.request(method: "POST", path: "/sync/analyze?id=\(enc(r.id))&engine=\(enc(engine))", body: Data(), timeout: 20)
+        if code == 202 || code == 200 {
+          say(engine == "native" ? "Running native sensor calibration for \(r.name)…" : "Queued \(engine.uppercased()) analysis for \(r.name)…")
+        } else {
+          let err = (try? J(parse: data))?["error"].string ?? "Error \(code)"
+          say(err)
+        }
+      } catch {
+        say(error.localizedDescription)
+      }
+    }
+  }
+  func checkRollAnalysis(_ r: Roll) {
+    guard canSync, syncable(r.id) else { say("Connect to your mini PC first"); return }
+    Task { @MainActor in
+      do {
+        let (code, data) = try await SyncClient.request(path: "/sync/analyze?id=" + enc(r.id), timeout: 15)
+        guard code == 200, let j = try? J(parse: data) else { say("No analysis run for \(r.name) yet"); return }
+        let st = j["status"].string ?? "unknown", eng = (j["engine"].string ?? "native").uppercased()
+        if st == "done", let sum = j["summary"].string, !sum.isEmpty { say(String(sum.prefix(160))) }
+        else if st == "error", let err = j["error"].string { say("\(eng) error: \(err)") }
+        else { say("\(eng) analysis for \(r.name): \(st)…") }
+      } catch { say(error.localizedDescription) }
+    }
   }
 
   // MARK: deleting

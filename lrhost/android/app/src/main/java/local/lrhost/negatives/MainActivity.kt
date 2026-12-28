@@ -192,7 +192,13 @@ class MainActivity : ComponentActivity() {
         super.onResume()
         if (state.canSync && state.phase is local.lrhost.negatives.state.AppPhase.Ready) {
             state.syncNow()
+            state.startLiveSync()
         }
+    }
+
+    override fun onStop() {
+        super.onStop()
+        state.stopLiveSync()
     }
 
     override fun onTrimMemory(level: Int) {
