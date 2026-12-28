@@ -4,6 +4,8 @@
 #include "libraw/libraw.h"
 #include <algorithm>
 #include <atomic>
+#include <climits>
+#include <new>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -13,7 +15,14 @@
 #include <vector>
 extern "C" int lj_image(const uint16_t *src, int pitch, int w, int h, int tw, int th, uint8_t *out, int cap, uint32_t *sizes);
 struct Raw : LibRaw { const ushort *area() { for (unsigned i = 0; i < libraw_internal_data.identify_data.tiff_nifds; i++) { auto &g = tiff_ifd[i].dng_levels.default_crop; if (g[2] && g[3] && tiff_ifd[i].t_width == imgdata.sizes.raw_width) return g; } return 0; } };
-struct NRRaw { Raw R; uint16_t *full = 0; int full_best = -1; ~NRRaw() { free(full); } };
+struct NRRaw {
+  Raw R;
+  uint16_t *full = nullptr;
+  int full_best = -1;
+  struct Original { int x, y; uint16_t value; };
+  std::vector<Original> originals;
+  ~NRRaw() { free(full); }
+};
 static std::string js(const char *s) { std::string o; for (; *s; s++) { unsigned char c = *s; if (c == '"' || c == '\\') { o += '\\'; o += c; } else if (c >= 32 && c < 127) o += c; } return o; }
 static void pattern(Raw &R, int &P, unsigned char col[6][6], unsigned blk[6][6]) { auto &p = R.imgdata.idata; auto &c = R.imgdata.color; P = p.filters == 9 ? 6 : 2; unsigned bw = c.cblack[5], bh = c.cblack[4]; for (int y = 0; y < P; y++) for (int x = 0; x < P; x++) { int f = P == 6 ? p.xtrans[y][x] : R.COLOR(y, x); col[y][x] = f == 3 ? 1 : f; blk[y][x] = c.black + c.cblack[f] + (bw && bh ? c.cblack[6 + (y % bh) * bw + x % bw] : 0); } }
 static void inset_crop(Raw &R, int in[4]) { auto &s = R.imgdata.sizes; auto &p = R.imgdata.idata; auto &q = s.raw_inset_crops[0]; const ushort *g = p.dng_version ? R.area() : 0; in[0] = q.cleft - s.left_margin; in[1] = q.ctop - s.top_margin; in[2] = q.cwidth; in[3] = q.cheight; if (g) for (int i = 0; i < 4; i++) in[i] = g[i]; if (!(in[0] >= 0 && in[1] >= 0 && in[2] > 0 && in[3] > 0 && in[0] + in[2] <= s.width && in[1] + in[3] <= s.height)) { in[0] = in[1] = 0; in[2] = s.width; in[3] = s.height; } }
@@ -21,7 +30,28 @@ static void inset_crop(Raw &R, int in[4]) { auto &s = R.imgdata.sizes; auto &p =
 static std::mutex cal_lock; static std::string cal_dir;
 void nr_cal_dir(const char *dir) { std::lock_guard<std::mutex> l(cal_lock); cal_dir = dir ? dir : ""; }
 static std::string slurp(const std::string &f) { std::string t; if (FILE *i = fopen(f.c_str(), "rb")) { char b[8192]; size_t n; while (t.size() < (1u << 20) && (n = fread(b, 1, sizeof b, i)) > 0) t.append(b, n); fclose(i); } return t; }
-int nr_raw_calibrate(NRRaw *H, const char *text, int *spots, int *pixels) { NRSensor S; return nr_raw_sensor(H, &S) && nr_cal_apply(&S, const_cast<uint16_t *>(S.raw), text, spots, pixels); }
+int nr_raw_calibrate(NRRaw *H, const char *text, int *spots, int *pixels) {
+  NRSensor s;
+  if (!nr_raw_sensor(H, &s)) return 0;
+  auto *raw = const_cast<uint16_t *>(s.raw);
+  auto remember = [](void *ctx, int x, int y, uint16_t original) -> int {
+    auto &samples = static_cast<NRRaw *>(ctx)->originals;
+    try { samples.push_back({x, y, original}); }
+    catch (const std::bad_alloc &) { return 0; }
+    return 1;
+  };
+  size_t first = H->originals.size();
+  if (!nr_cal_record(&s, raw, text, spots, pixels, remember, H)) {
+    while (H->originals.size() > first) {
+      const auto &v = H->originals.back();
+      raw[(size_t)v.y * s.pitch + v.x] = v.value;
+      H->originals.pop_back();
+    }
+    return 0;
+  }
+  if (H->originals.size() != first) H->full_best = -1;
+  return 1;
+}
 static void calibrate(NRRaw *H, const std::string &path) {
   std::string dir; { std::lock_guard<std::mutex> l(cal_lock); dir = cal_dir; } if (dir.empty()) return;
   size_t b = path.find_last_of("/\\"); if (b == std::string::npos || !b) return; size_t a = path.find_last_of("/\\", b - 1); a = a == std::string::npos ? 0 : a + 1;
@@ -168,9 +198,64 @@ uint16_t *nr_raw_shrink(NRRaw *H, const int cr[4], int maxlong, int *ow, int *oh
   return out; }
 
 uint8_t *nr_raw_pack(NRRaw *H, int tw, int th, uint32_t **tiles, int *nt, size_t *size) {
-  Raw &R = H->R; auto &s = R.imgdata.sizes; int across = (s.width + tw - 1) / tw, rows = (s.height + th - 1) / th, pitch = s.raw_pitch / 2, cap = (s.width + tw) * th * 2 + 65536; std::vector<std::vector<uint8_t>> part(rows); *nt = across * rows; auto *t = *tiles = (uint32_t *)calloc(*nt, 4); std::atomic<bool> bad{false};
-  auto job = [&](int r) { std::unique_ptr<uint8_t[]> b(new (std::nothrow) uint8_t[cap]); if (!b) { bad = true; return; } int y = r * th, z = lj_image(R.imgdata.rawdata.raw_image + (size_t)(s.top_margin + y) * pitch + s.left_margin, pitch, s.width, std::min(th, s.height - y), tw, th, b.get(), cap, t + r * across); if (z <= 0) bad = true; else part[r].assign(b.get(), b.get() + z); };
-  nr_parallel(rows, [](void *f, int i, int) { (*(decltype(job) *)f)(i); }, &job); size_t n = 0; for (auto &p : part) n += p.size(); auto *o = bad ? 0 : (uint8_t *)malloc(n); if (!o) { free(t); *tiles = 0; return 0; } *size = 0; for (auto &p : part) { memcpy(o + *size, p.data(), p.size()); *size += p.size(); } return o; }
+  if (!tiles || !nt || !size) return nullptr;
+  *tiles = nullptr; *nt = 0; *size = 0;
+  if (!H || tw < 2 || (tw & 1) || tw > 65534 || th < 1 || th > 65535) return nullptr;
+  const auto &s = H->R.imgdata.sizes;
+  const int w = s.width, h = s.height, pitch = s.raw_pitch / 2;
+  const uint16_t *base = H->R.imgdata.rawdata.raw_image;
+  if (!base || !w || !h || pitch < w + s.left_margin || s.raw_height < h + s.top_margin ||
+      w + tw > (INT_MAX - 65536) / th / 2) return nullptr;
+  const int across = (w + tw - 1) / tw, rows = (h + th - 1) / th;
+  if (rows > INT_MAX / across) return nullptr;
+  const int cap = (w + tw) * th * 2 + 65536;
+  struct Row { std::unique_ptr<uint8_t[]> data; int bytes = 0; };
+  std::unique_ptr<Row[]> part(new (std::nothrow) Row[rows]);
+  auto *counts = (uint32_t *)calloc((size_t)across * rows, sizeof(uint32_t));
+  if (!part || !counts) { free(counts); return nullptr; }
+  std::atomic<bool> bad{false};
+  auto job = [&](int r) {
+    if (bad) return;
+    int y = r * th, height = std::min(th, h - y);
+    const uint16_t *src = base + (size_t)(s.top_margin + y) * pitch + s.left_margin;
+    // Work on a private stripe only when a correction intersects it. A
+    // preview can keep using the calibrated sensor throughout the export.
+    std::unique_ptr<uint16_t[]> original;
+    for (auto it = H->originals.rbegin(); it != H->originals.rend(); ++it) {
+      if (it->y < y || it->y >= y + height) continue;
+      if (!original) {
+        original.reset(new (std::nothrow) uint16_t[(size_t)w * height]);
+        if (!original) { bad = true; return; }
+        for (int k = 0; k < height; k++)
+          memcpy(original.get() + (size_t)k * w, src + (size_t)k * pitch, (size_t)w * 2);
+      }
+      // Reverse order preserves the first value even for overlapping spots.
+      original[(size_t)(it->y - y) * w + it->x] = it->value;
+    }
+    auto &row = part[r];
+    row.data.reset(new (std::nothrow) uint8_t[cap]);
+    if (!row.data) { bad = true; return; }
+    row.bytes = lj_image(original ? original.get() : src, original ? w : pitch,
+                         w, height, tw, th, row.data.get(), cap, counts + r * across);
+    if (row.bytes <= 0) bad = true;
+  };
+  nr_parallel(rows, [](void *f, int i, int) { (*(decltype(job) *)f)(i); }, &job);
+  if (bad) { free(counts); return nullptr; }
+  size_t total = 0;
+  for (int i = 0; i < rows; i++) {
+    if ((size_t)part[i].bytes > SIZE_MAX - total) { free(counts); return nullptr; }
+    total += part[i].bytes;
+  }
+  auto *out = (uint8_t *)malloc(total);
+  if (!out) { free(counts); return nullptr; }
+  for (int i = 0; i < rows; i++) {
+    memcpy(out + *size, part[i].data.get(), part[i].bytes);
+    *size += part[i].bytes;
+    part[i].data.reset();
+  }
+  *tiles = counts; *nt = across * rows;
+  return out;
+}
 
 /* Multi-threaded edge-aware Malvar-He-Cutler (5x5 gradient-corrected) Bayer demosaic in C — 10x+ faster than single-threaded LibRaw AHD */
 static inline float bcl(float v) { return v < 0.f ? 0.f : v > 65535.f ? 65535.f : v; }

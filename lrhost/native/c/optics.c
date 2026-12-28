@@ -1549,6 +1549,11 @@ static float cal_seen(const NRSensor *s, int x, int y, int w, int h, const float
 }
 
 int nr_cal_apply(const NRSensor *s, uint16_t *raw, const char *text, int *spots, int *pixels) {
+  return nr_cal_record(s, raw, text, spots, pixels, NULL, NULL);
+}
+
+int nr_cal_record(const NRSensor *s, uint16_t *raw, const char *text, int *spots, int *pixels,
+                  NRRememberSample remember, void *context) {
   int v = 0, w = 0, h = 0, used = 0, S = 0, H = 0;
   if (spots) *spots = 0;
   if (pixels) *pixels = 0;
@@ -1564,9 +1569,12 @@ int nr_cal_apply(const NRSensor *s, uint16_t *raw, const char *text, int *spots,
       size_t at = (size_t)y * s->pitch + x, up = (size_t)6 * s->pitch;
       float q[4] = {raw[at - 6], raw[at + 6], raw[at - up], raw[at + up]};
       float lo = fminf(fminf(q[0], q[1]), fminf(q[2], q[3])), hi = fmaxf(fmaxf(q[0], q[1]), fmaxf(q[2], q[3])), mid = .5f * (q[0] + q[1] + q[2] + q[3] - lo - hi);
-      if (a > 0 ? raw[at] > hi : raw[at] < lo) { raw[at] = (uint16_t)(int)(mid + .5f); H++; } /* only when it stands out here too */
+      if (a > 0 ? raw[at] > hi : raw[at] < lo) {
+        if (remember && !remember(context, x, y, raw[at])) { free(t); return 0; }
+        raw[at] = (uint16_t)(int)(mid + .5f); H++;
+      }
     } else if ((*p == 'S' || *p == 'M') && sscanf(p + 1, "%d %d %d %d%n", &x, &y, &a, &b, &used) == 4) {
-      if (a < 3 || b < 3 || a * b > CAL_CELLS || x < 0 || y < 0 || (x + a) * 6 > w || (y + b) * 6 > h) continue;
+      if (a < 3 || b < 3 || a > CAL_CELLS / b || x < 0 || y < 0 || x > w / 6 - a || y > h / 6 - b) continue;
       const char *c = p + 1 + used; int ok = 1;
       for (int i = 0; i < a * b && ok; i++) { char *e; long q = strtol(c, &e, 10); ok = e != c && q >= 0 && q <= 3000; t[i] = (float)q / 1e4f; c = e; }
       if (!ok) continue;
@@ -1581,7 +1589,11 @@ int nr_cal_apply(const NRSensor *s, uint16_t *raw, const char *text, int *spots,
         if (k < 1e-4f) continue;
         uint16_t *o = raw + (size_t)Y * s->pitch + X; float bl = (float)s->black[Y % s->period][X % s->period], d = (float)*o - bl;
         if (d <= 0 || *o >= s->white) continue;
-        d = bl + d * expf(k * seen); *o = (uint16_t)(int)(opt_cl(d, 0, (float)s->white - 1) + .5f);
+        d = bl + d * expf(k * seen);
+        uint16_t corrected = (uint16_t)(int)(opt_cl(d, 0, (float)s->white - 1) + .5f);
+        if (corrected == *o) continue;
+        if (remember && !remember(context, X, Y, *o)) { free(t); return 0; }
+        *o = corrected;
       }
       S++;
     }

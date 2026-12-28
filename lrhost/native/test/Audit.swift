@@ -346,4 +346,37 @@ func filmDetail(_ path: String) throws {
   for k in 0..<3 { precondition(abs(after[k] / mean[k] - 1) < 0.002, "clean-up changed colour \(k): \(after[k] / mean[k])") }
   guard let again = nr_raw_full(r, NR_FILM + 70, &a, &b, &sc) else { throw Fail("film") }; var back = 0.0; for i in 0..<n { back += Double(again[4 * i + 1]) }; precondition(back == mean[1], "plain picture after a clean one")
   print(String(format: "PASS clean-up of finished files: average within 0.2%%, %.1f s with colour", t3.timeIntervalSince(t2)))
+  try checkDngCalibration(r, q)
+}
+
+// Exercise the real native compressor on a calibrated sensor. A local
+// maximum acts as a reproducible hot pixel. No source file is modified.
+private func checkDngCalibration(_ r: OpaquePointer, _ sensor: NRSensor) throws {
+  let width = Int(sensor.w), height = Int(sensor.h), pitch = Int(sensor.pitch)
+  guard let samples = sensor.raw, width > 12, height > 12 else { throw Fail("missing sensor") }
+  func pack() throws -> ([UInt32], Data) {
+    var tiles: UnsafeMutablePointer<UInt32>?, count: Int32 = 0, size = 0
+    guard let data = nr_raw_pack(r, 512, 512, &tiles, &count, &size), let tiles else { throw Fail("DNG packing") }
+    defer { free(tiles) }
+    let sizes = Array(UnsafeBufferPointer(start: tiles, count: Int(count)))
+    precondition(sizes.reduce(0) { $0 + Int($1) } == size)
+    return (sizes, Data(bytesNoCopy: data, count: size, deallocator: .free))
+  }
+  for y in 6..<(height - 6) {
+    for x in 6..<(width - 6) {
+      let i = y * pitch + x, v = samples[i]
+      if v <= samples[i-6] || v <= samples[i+6] || v <= samples[i-6*pitch] || v <= samples[i+6*pitch] { continue }
+      let original = try pack()
+      var hits: Int32 = 0
+      let cal = "NRCAL 2 \(width) \(height)\nH \(x) \(y) 1\n"
+      precondition(nr_raw_calibrate(r, cal, nil, &hits) == 1 && hits == 1 && samples[i] != v)
+      let fixed = samples[i], after = try pack()
+      precondition(original.0 == after.0 && original.1 == after.1, "calibration leaked into the DNG")
+      precondition(samples[i] == fixed, "DNG export modified the editor's sensor")
+      print("PASS DNG preserves original sensor tiles while the preview retains the correction")
+      return
+    }
+  }
+  throw Fail("no local maximum to test sensor calibration")
+
 }

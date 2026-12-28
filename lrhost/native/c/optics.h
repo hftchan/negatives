@@ -96,6 +96,11 @@ int nr_xfilm_adaptive(const NRSensor *s, float detail, int halo_guard, uint16_t 
 /* 6. Dust on the sensor and faulty pixels known from the roll (sensorcal text of the mini PC). raw: the same
    pixels as s->raw, writable. spots, pixels (may be 0): how many were corrected. 0 = not for this sensor. */
 int nr_cal_apply(const NRSensor *s, uint16_t *raw, const char *text, int *spots, int *pixels);
+/* Called before changing each sample. Returning zero stops calibration so the
+   owner can undo the changes recorded so far. Used to keep DNGs lossless. */
+typedef int (*NRRememberSample)(void *context, int x, int y, uint16_t original);
+int nr_cal_record(const NRSensor *s, uint16_t *raw, const char *text, int *spots, int *pixels,
+                  NRRememberSample remember, void *context);
 
 #ifdef __cplusplus
 }

@@ -357,21 +357,25 @@ JNIEXPORT jobjectArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_n
     int ntiles = 0;
     size_t sz = 0;
     uint8_t *buf = nr_raw_pack(reinterpret_cast<NRRaw *>(handle), tw, th, &tiles, &ntiles, &sz);
-    if (!buf || !tiles) { free(buf); free(tiles); return nullptr; }
+    std::unique_ptr<uint8_t, decltype(&free)> dataOwner(buf, free);
+    std::unique_ptr<uint32_t, decltype(&free)> tileOwner(tiles, free);
+    if (!buf || !tiles || sz > INT32_MAX) return nullptr;
 
     jclass objCls = env->FindClass("java/lang/Object");
+    if (!objCls) return nullptr;
     jobjectArray out = env->NewObjectArray(2, objCls, nullptr);
+    if (!out) return nullptr;
     jbyteArray jData = env->NewByteArray(static_cast<jsize>(sz));
+    if (!jData) return nullptr;
     env->SetByteArrayRegion(jData, 0, static_cast<jsize>(sz), reinterpret_cast<const jbyte *>(buf));
+    dataOwner.reset();
+    if (env->ExceptionCheck()) return nullptr;
     jintArray jTiles = env->NewIntArray(ntiles);
+    if (!jTiles) return nullptr;
     env->SetIntArrayRegion(jTiles, 0, ntiles, reinterpret_cast<const jint *>(tiles));
+    if (env->ExceptionCheck()) return nullptr;
     env->SetObjectArrayElement(out, 0, jData);
     env->SetObjectArrayElement(out, 1, jTiles);
-    env->DeleteLocalRef(jData);
-    env->DeleteLocalRef(jTiles);
-    env->DeleteLocalRef(objCls);
-    free(buf);
-    free(tiles);
     return out;
 }
 
