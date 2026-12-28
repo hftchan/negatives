@@ -9,14 +9,17 @@ on:
       san:
         description: 'thread or address: run the self-test with that sanitizer instead of the normal jobs'
         default: ''
+      ipad:
+        description: 'macos-26: run only the iPad self-test, on that Mac (for when no macos-15 is free)'
+        default: ''
 permissions:
   contents: read
 concurrency:
-  group: native-${{ github.ref }}-${{ inputs.san }}
+  group: native-${{ github.ref }}-${{ inputs.san }}${{ inputs.ipad }}
   cancel-in-progress: true
 jobs:
   sync:
-    if: ${{ !inputs.san }}
+    if: ${{ !inputs.san && !inputs.ipad }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -28,7 +31,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include: ${{ fromJSON(inputs.san && '[{"mac":"macos-26","device":"iPhone 15 Pro","way":"tailnet"}]' || '[{"mac":"macos-26","device":"iPhone 15 Pro","way":"tailnet"},{"mac":"macos-15","device":"iPad Pro 11-inch (M4)","way":"public"}]') }}
+        include: ${{ fromJSON(inputs.ipad && format('[{{"mac":"{0}","device":"iPad Pro 11-inch (M4)","way":"public"}}]', inputs.ipad) || inputs.san && '[{"mac":"macos-26","device":"iPhone 15 Pro","way":"tailnet"}]' || '[{"mac":"macos-26","device":"iPhone 15 Pro","way":"tailnet"},{"mac":"macos-15","device":"iPad Pro 11-inch (M4)","way":"public"}]') }}
     runs-on: ${{ matrix.mac }}
     timeout-minutes: 60
     env:
@@ -80,7 +83,7 @@ jobs:
           name: native-${{ matrix.mac }}
           path: out
   ipa:
-    if: ${{ !inputs.san }}
+    if: ${{ !inputs.san && !inputs.ipad }}
     # GitHub often has no Mac free and then cancels: two kinds are asked, either file is good
     strategy:
       fail-fast: false

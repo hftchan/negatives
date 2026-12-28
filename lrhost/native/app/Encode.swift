@@ -12,10 +12,10 @@ enum Format: String, CaseIterable, Codable, Identifiable { case jpeg = "JPEG", h
   var symbol: String { ["JPEG": "photo", "HEIC": "photo.badge.checkmark", "PNG": "square.on.square.dashed", "TIFF": "printer", "JPEG XL": "sparkles", "AVIF": "globe", "DNG": "camera.aperture"][rawValue]! }
   var depths: [Int] { self == .heic ? [8, 10] : [.png, .tiff, .jxl].contains(self) ? [8, 16] : [8] }; var lossy: Bool { [.jpeg, .heic, .jxl, .avif].contains(self) }
   static let available: [Format] = { let t = CGImageDestinationCopyTypeIdentifiers() as? [String] ?? []; return allCases.filter { $0 != .avif || t.contains("public.avif") } }() }
-struct ExportOptions: Codable, Equatable { var format = Format.jpeg, quality = 0.92, lossless = false, depth: [String: Int] = [:], space = Space.p3, long = 0, sharpen = 0.5, facts = true, compress = false, mask = false, naming = 0
+struct ExportOptions: Codable, Equatable { var format = Format.jpeg, quality = 0.92, lossless = false, depth: [String: Int] = [:], space = Space.p3, long = 0, sharpen = 0.5, facts = true, compress = true, mask = false, naming = 0
   var asScanned: Bool? // absent in options saved by older versions
   var clean: Bool { get { asScanned != true } set { asScanned = !newValue } }
-  var bits: Int { depth[format.rawValue] ?? format.depths.last! }
+  var bits: Int { depth[format.rawValue] ?? (format == .png ? 8 : format.depths.last!) }
   static func load() -> ExportOptions { UserDefaults.standard.data(forKey: "export").flatMap { try? JSONDecoder().decode(ExportOptions.self, from: $0) } ?? ExportOptions() }; func store() { UserDefaults.standard.set(try? JSONEncoder().encode(self), forKey: "export") }
   func size(_ p: Photo) -> (Int, Int) { let (w, h) = p.pixels, m = max(w, h); if format == .dng || long == 0 || m <= long || m == 0 { return (w, h) }; let f = Double(long) / Double(m); return (Int((Double(w) * f).rounded()), Int((Double(h) * f).rounded())) } }
 extension Space { var cg: CGColorSpace { CGColorSpace(name: [.sRGB: CGColorSpace.sRGB, .p3: CGColorSpace.displayP3, .adobe: CGColorSpace.adobeRGB1998, .proPhoto: CGColorSpace.rommrgb][self]!)! }; var title: String { [.sRGB: "sRGB", .p3: "Display P3", .adobe: "Adobe RGB", .proPhoto: "ProPhoto RGB"][self]! } }

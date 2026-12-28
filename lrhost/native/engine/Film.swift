@@ -28,7 +28,7 @@ struct FilmPrint: Equatable {
   /// what the film turned out to be
   var film: String { ["Colour film", "Kodak film", "Fujifilm (Japan)"][Int(v[12]) % 3] }
   /// another photo's sliders and look on this photo's own film, light and exposure
-  mutating func copyLook(from o: FilmPrint) { if !o.old { renew() }; let light = v[10...11]; v.replaceSubrange(13...15, with: o.v[13...15]); v.replaceSubrange(18...35, with: o.v[18...35]); v.replaceSubrange(10...11, with: light) }
+  mutating func copyLook(from o: FilmPrint) { var src = o; if !src.old { renew() } else if !old { src.renew() }; let light = v[10...11]; v.replaceSubrange(13...15, with: src.v[13...15]); v.replaceSubrange(18...35, with: src.v[18...35]); v.replaceSubrange(10...11, with: light) }
   mutating func reset() { let keep = bw; v[13] = 0; v[15] = 0; for i in 18...35 { v[i] = 0 }; self[.light] = old ? 0.5 : Slider.light.normal; bw = keep }
   /// made with an earlier version, so it keeps the colours it had
   var old: Bool { v[0] < Double(NF_VERSION) }

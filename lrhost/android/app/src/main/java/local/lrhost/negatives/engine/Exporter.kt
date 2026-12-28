@@ -243,6 +243,8 @@ object Exporter {
                 var bm = Bitmap.createBitmap(bmp.w, bmp.h, Bitmap.Config.ARGB_8888, true, cs)
                 bm.copyPixelsFromBuffer(ByteBuffer.wrap(bmp.data))
                 if (!framing.isIdentity) bm = applyFraming(bm, framing)
+                // Drop unused alpha channel so PNG/WebP/JPEG encoders write compact 3-channel RGB (~25% smaller PNGs)
+                bm.setHasAlpha(false)
                 val q = (options.quality * 100).toInt().coerceIn(30, 100)
                 val cf = when (options.format) {
                     ExportFormat.PNG -> Bitmap.CompressFormat.PNG

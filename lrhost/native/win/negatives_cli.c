@@ -57,7 +57,10 @@ static int write_tiff(const char *path, const void *rgb, int w, int h, int bits)
   TIFFSetField(tif, TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT);
   TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
   TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB);
-  TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_LZW);
+  TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_ADOBE_DEFLATE);
+  TIFFSetField(tif, TIFFTAG_PREDICTOR, PREDICTOR_HORIZONTAL);
+  TIFFSetField(tif, TIFFTAG_ZIPQUALITY, 6);
+  TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, TIFFDefaultStripSize(tif, (uint32_t)(w * 3 * (bits / 8))));
   TIFFSetField(tif, TIFFTAG_SOFTWARE, "Negatives Film Lab 2.3");
   size_t stride = (size_t)w * 3 * (bits / 8);
   const uint8_t *p = (const uint8_t *)rgb;
@@ -397,7 +400,7 @@ int main(int argc, char **argv) {
     printf("Negatives Film Lab 2.3 Native CLI (16-thread AVX2/FMA)\n"
            "Usage:\n"
            "  negatives-cli --self-test\n"
-           "  negatives-cli develop <in.raf> <out.tif|out.ppm> [--look accurate|kodak|fuji] [--style 0..6]\n"
+           "  negatives-cli develop <in.raf> <out.tif|out.ppm> [--look accurate|kodak|fuji] [--style 0..9]\n"
            "                        [--detail 0..100] [--ca] [--flat] [--dust 0..1] [--bw] [--exposure EV] [--contrast -1..1] [--bits 8|16]\n");
     return 0;
   }

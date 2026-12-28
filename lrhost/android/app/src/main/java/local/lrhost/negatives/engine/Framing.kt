@@ -182,7 +182,7 @@ data class ExportOptions(
     val longEdge: Int = 0,
     val sharpen: Double = 0.5,
     val facts: Boolean = true,
-    val compress: Boolean = false,
+    val compress: Boolean = true,
     val mask: Boolean = false,
     val naming: Int = 0,
     val clean: Boolean = true
@@ -227,7 +227,7 @@ data class ExportOptions(
                 longEdge = j.optInt("long", 0),
                 sharpen = j.optDouble("sharpen", 0.5),
                 facts = j.optBoolean("facts", true),
-                compress = j.optBoolean("compress", false),
+                compress = j.optBoolean("compress", true),
                 mask = j.optBoolean("mask", false),
                 naming = j.optInt("naming", 0),
                 clean = j.optBoolean("clean", true)

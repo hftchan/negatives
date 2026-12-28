@@ -61,7 +61,10 @@ class FilmPrint private constructor(private val v: DoubleArray) {
     }
 
     /** Another photo's sliders and look on this photo's own film, light and range. */
-    fun withLookOf(o: FilmPrint) = (if (o.old) this else renewed()).edit { n -> for (i in 13..15) n[i] = o.v[i]; for (i in 18 until VALUES) n[i] = o.v[i] }
+    fun withLookOf(o: FilmPrint): FilmPrint {
+        val src = if (o.old && !old) o.renewed() else o
+        return (if (src.old) this else renewed()).edit { n -> for (i in 13..15) n[i] = src.v[i]; for (i in 18 until VALUES) n[i] = src.v[i] }
+    }
     fun reset() = edit { n -> n[13] = 0.0; n[15] = 0.0; for (i in 18 until VALUES) n[i] = 0.0; n[Slider.LIGHT.at] = if (old) 0.5 else Slider.LIGHT.normal }
 
     /** Made with an earlier version, so it keeps the colours it had. */

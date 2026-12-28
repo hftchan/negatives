@@ -560,7 +560,7 @@ async function handle(q, s, isPublic) {
         s.setHeader('Referrer-Policy', 'no-referrer');
         return streamFile(q, s, f, 'text/html; charset=utf-8', null);
       }
-      const inlineTypes = { md: 'text/markdown; charset=utf-8', txt: 'text/plain; charset=utf-8', json: 'application/json; charset=utf-8', csv: 'text/csv; charset=utf-8', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg' };
+      const inlineTypes = { md: 'text/markdown; charset=utf-8', txt: 'text/plain; charset=utf-8', json: 'application/json; charset=utf-8', csv: 'text/csv; charset=utf-8', png: 'image/png', jpg: 'image/jpeg', jpeg: 'image/jpeg', mp4: 'video/mp4' };
       if (Object.hasOwn(inlineTypes, ext)) return streamFile(q, s, f, inlineTypes[ext], null);
       const mime = ext === 'apk' ? 'application/vnd.android.package-archive' : 'application/octet-stream';
       return streamFile(q, s, f, mime, `attachment; filename="${m[1]}"`);
