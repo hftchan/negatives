@@ -138,6 +138,12 @@ struct FilmLabPanel: View {
   @ViewBuilder private var filmTab2: some View {
     if let q = print {
       method
+      if q.old {
+        VStack(alignment: .leading, spacing: 6) {
+          Button { m.renewFilmLab() } label: { Label("Use New Colours", systemImage: "sparkles").frame(maxWidth: .infinity) }.buttonStyle(.borderedProminent).foregroundStyle(.black)
+          Text("Converted with an earlier version. The new one has truer dark colours, whiter whites and less colour cast. Your sliders stay.").font(.caption).foregroundStyle(.secondary)
+        }
+      }
       filmType
       if !isBW {
         VStack(alignment: .leading, spacing: 6) {

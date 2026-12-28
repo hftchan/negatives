@@ -1,5 +1,5 @@
 /*
- * negatives_cli.c — Native multi-threaded Film Lab 2.2 + Optics/Dust CLI Studio
+ * negatives_cli.c — Native multi-threaded Film Lab 2.3 + Optics/Dust CLI Studio
  * Optimized for Windows 11 x64 (Ryzen 7 8845HS 8C/16T AVX2/FMA, 32 GB RAM) & Linux/macOS.
  * Shares the exact same C/C++ engine (film.c, xfilm.c, optics.c, render.c, xtrans.c, raw.cpp)
  * as iOS, iPadOS, Android 17, and WebAssembly.
@@ -58,7 +58,7 @@ static int write_tiff(const char *path, const void *rgb, int w, int h, int bits)
   TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
   TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB);
   TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_LZW);
-  TIFFSetField(tif, TIFFTAG_SOFTWARE, "Negatives Film Lab 2.2");
+  TIFFSetField(tif, TIFFTAG_SOFTWARE, "Negatives Film Lab 2.3");
   size_t stride = (size_t)w * 3 * (bits / 8);
   const uint8_t *p = (const uint8_t *)rgb;
   int ok = 1;
@@ -101,14 +101,14 @@ static int dust_test(void) {
 }
 
 static int run_self_test(void) {
-  printf("=== Negatives Film Lab 2.2 Native Engine Self-Test ===\n");
-  /* 1. Film Lab 2.2 ABI, save/load, NaN resilience, styles, and LUT parity */
+  printf("=== Negatives Film Lab 2.3 Native Engine Self-Test ===\n");
+  /* 1. Film Lab 2.3 ABI, save/load, NaN resilience, styles, and LUT parity */
   NFPhoto p;
   memset(&p, 0, sizeof(p));
   p.rim[0] = 0.80f; p.rim[1] = 0.45f; p.rim[2] = 0.24f;
   p.axis[0] = 0.f; p.axis[1] = 1.18f; p.axis[2] = 0.f;
   p.axis[3] = 0.f; p.axis[4] = 0.88f; p.axis[5] = 0.f;
-  p.model = 4; p.range = 1.0f; p.pivot = 0.48f; p.lightAmount = 0.5f;
+  p.model = 4; p.range = 1.0f; p.pivot = 0.48f; p.lightAmount = 0.75f;
 
   double vals[NF_VALUES];
   nf_save(&p, vals);
@@ -150,7 +150,7 @@ static int run_self_test(void) {
     fprintf(stderr, "FAIL: nightBlack out of range: %.2f\n", nb);
     return 1;
   }
-  printf("PASS Film Lab 2.2 ABI, Cinema style, NaN fuzz, nightBlack=%.2f/255\n", nb);
+  printf("PASS Film Lab 2.3 ABI, Cinema style, NaN fuzz, nightBlack=%.2f/255\n", nb);
 
   /* 2. Bake 33^3 LUT for all 3 looks & check speed + finiteness */
   float gain[3], curve[NR_T];
@@ -394,7 +394,7 @@ static int develop_one(const char *in_path, const char *out_path, int look, int 
 
 int main(int argc, char **argv) {
   if (argc < 2 || !strcmp(argv[1], "--help") || !strcmp(argv[1], "-h")) {
-    printf("Negatives Film Lab 2.2 Native CLI (16-thread AVX2/FMA)\n"
+    printf("Negatives Film Lab 2.3 Native CLI (16-thread AVX2/FMA)\n"
            "Usage:\n"
            "  negatives-cli --self-test\n"
            "  negatives-cli develop <in.raf> <out.tif|out.ppm> [--look accurate|kodak|fuji] [--style 0..6]\n"

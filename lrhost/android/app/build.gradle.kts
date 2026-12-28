@@ -13,8 +13,8 @@ val minipcAddress = providers.gradleProperty("NEGATIVES_MINIPC")
 
 val appVersionCode = providers.gradleProperty("NEGATIVES_VERSION_CODE")
     .orElse(providers.environmentVariable("NEGATIVES_VERSION_CODE"))
-    .map { it.toIntOrNull() ?: 3400 }
-    .orElse(3400)
+    .map { it.toIntOrNull() ?: 3500 }
+    .orElse(3500)
 
 android {
     namespace = "local.lrhost.negatives"
@@ -29,7 +29,7 @@ android {
         minSdk = 31
         targetSdk = 37
         versionCode = appVersionCode.get()
-        versionName = "3.4"
+        versionName = "3.5"
 
         buildConfigField("String", "DEFAULT_MINIPC", "\"${minipcAddress.get().replace("\"", "\\\"")}\"")
 

@@ -90,6 +90,12 @@ fun FilmLabPanelView(photo: PhotoModel, state: NegativesAppState, modifier: Modi
                     }
                 }
             }
+            if (print?.old == true && tab == LabTab.FILM) {
+                Button(onClick = { state.renewFilmLab() }, enabled = !analyzing, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Default.AutoAwesome, null, modifier = Modifier.size(16.dp)); Spacer(Modifier.width(6.dp)); Text("Use New Colours")
+                }
+                Text("Converted with an earlier version. The new one has truer dark colours, whiter whites and less colour cast. Your sliders stay.", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
             if (print != null) FilmLab2Tab(tab, print, isBW, analyzing, state.greyPick, ::change,
                 filmType = { ft -> mutate { r -> r.copy(filmType = ft, print = FilmPrint.parse(r.print)?.withBw(ft == FilmLab.FilmType.BW)?.text) } },
                 pickGrey = { state.greyPick = !state.greyPick },

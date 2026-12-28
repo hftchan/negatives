@@ -888,6 +888,18 @@ class NegativesAppState(val context: Context) {
         say("Synced Film Lab look to ${session.photos.size} photos")
     }
 
+    /** Photos converted with an earlier version move to the new colours: all that are open in Film Lab, sliders kept. */
+    fun renewFilmLab() {
+        val session = filmLabSession ?: return
+        var n = 0
+        for (p in session.photos) {
+            val r = p.filmLab ?: continue
+            val q = FilmPrint.parse(r.print)?.takeIf { it.old } ?: continue
+            updateFilmLab(p, r.copy(print = q.renewed().text)); n++
+        }
+        say(if (n == 1) "New colours" else "New colours for $n photos")
+    }
+
     /** Print this photo like the one before (-1) or after (1) it on the roll. */
     fun matchFilmLab(p: PhotoModel, step: Int) {
         val r = p.filmLab ?: return

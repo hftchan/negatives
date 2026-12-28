@@ -15,7 +15,7 @@ class FilmPrint private constructor(private val v: DoubleArray) {
 
     /** Places in the row; see nf_save in film.c. All run from -1 to 1 except EXPOSURE (stops) and LIGHT (0 to 1). */
     enum class Slider(val at: Int, val normal: Double = 0.0) {
-        EXPOSURE(15), CONTRAST(18), HIGHLIGHTS(19), SHADOWS(20), BLACKS(21), WARMTH(22), TINT(23), LIGHT(24, 0.5),
+        EXPOSURE(15), CONTRAST(18), HIGHLIGHTS(19), SHADOWS(20), BLACKS(21), WARMTH(22), TINT(23), LIGHT(24, 0.75),
         SHADOW_WARMTH(25), HIGHLIGHT_WARMTH(26), SATURATION(27), SKIES(28), STONE(29), LEAVES(30),
         LOOK_LESS(31), WHITES(32), SHADOW_TINT(33), HIGHLIGHT_TINT(34), DETAIL(35)
     }
@@ -61,8 +61,13 @@ class FilmPrint private constructor(private val v: DoubleArray) {
     }
 
     /** Another photo's sliders and look on this photo's own film, light and range. */
-    fun withLookOf(o: FilmPrint) = edit { n -> for (i in 13..15) n[i] = o.v[i]; for (i in 18 until VALUES) n[i] = o.v[i] }
-    fun reset() = edit { n -> n[13] = 0.0; n[15] = 0.0; for (i in 18 until VALUES) n[i] = 0.0; n[Slider.LIGHT.at] = Slider.LIGHT.normal }
+    fun withLookOf(o: FilmPrint) = (if (o.old) this else renewed()).edit { n -> for (i in 13..15) n[i] = o.v[i]; for (i in 18 until VALUES) n[i] = o.v[i] }
+    fun reset() = edit { n -> n[13] = 0.0; n[15] = 0.0; for (i in 18 until VALUES) n[i] = 0.0; n[Slider.LIGHT.at] = if (old) 0.5 else Slider.LIGHT.normal }
+
+    /** Made with an earlier version, so it keeps the colours it had. */
+    val old: Boolean get() = v[0] < VERSION
+    /** This version's colours, with the same sliders. */
+    fun renewed(): FilmPrint = if (!old) this else NativeBridge.nativeFilmRenew(v)?.let(::FilmPrint) ?: this
 
     /** The user tapped something grey; c: its camera colour. */
     fun withGrey(c: DoubleArray): FilmPrint {
@@ -83,6 +88,8 @@ class FilmPrint private constructor(private val v: DoubleArray) {
     companion object {
         const val KEY = "NegativesFilm"
         const val VALUES = 36
+        /** NF_VERSION in film.h */
+        const val VERSION = 3
 
         const val USUAL_DETAIL = 70.0
 
@@ -114,7 +121,7 @@ class FilmPrint private constructor(private val v: DoubleArray) {
         fun parse(text: String?): FilmPrint? {
             if (text.isNullOrEmpty()) return null
             val a = text.split(' ').filter { it.isNotEmpty() }.map { it.toDoubleOrNull() ?: return null }
-            if ((a.size != VALUES && a.size != FIRST) || (a[0] != 1.0 && a[0] != 2.0) || a.any { !it.isFinite() || kotlin.math.abs(it) >= 1e6 }) return null
+            if ((a.size != VALUES && a.size != FIRST) || a[0] !in 1.0..VERSION.toDouble() || a[0] % 1.0 != 0.0 || a.any { !it.isFinite() || kotlin.math.abs(it) >= 1e6 }) return null
             // Match nf_load so corrupt synced prints fall back to the same curves on both platforms.
             if ((1..3).any { a[it].toFloat() <= 0f } ||
                 a[12] !in 0.0..5.0 || a[12] % 1.0 != 0.0 ||

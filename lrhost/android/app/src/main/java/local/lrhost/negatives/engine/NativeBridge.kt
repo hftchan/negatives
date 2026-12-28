@@ -194,6 +194,7 @@ object NativeBridge {
     @JvmStatic external fun nativeFilmGrey(values: DoubleArray, density: FloatArray): DoubleArray?
     @JvmStatic external fun nativeFilmStyles(bw: Boolean): Array<String>?
     @JvmStatic external fun nativeFilmStyle(values: DoubleArray, i: Int): DoubleArray?
+    @JvmStatic external fun nativeFilmRenew(values: DoubleArray): DoubleArray?
     @JvmStatic external fun nativeFilmMatch(values: DoubleArray, from: DoubleArray): DoubleArray?
 
     @JvmStatic external fun nativeInflate(data: ByteArray): ByteArray?

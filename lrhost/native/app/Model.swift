@@ -274,6 +274,12 @@ final class FilmLabSession {
     }
     say("Synced Film Lab look to \(session.photos.count) photos")
   }
+  /// photos converted with an earlier version move to the new colours: all that are open in Film Lab, sliders kept
+  func renewFilmLab() {
+    guard let session = filmLabSession else { return }; var n = 0
+    for p in session.photos { guard var r = p.filmLab, var q = r.print.flatMap(FilmPrint.init(text:)), q.old else { continue }; q.renew(); r.print = q.text; updateFilmLab(p, recipe: r); n += 1 }
+    say(n == 1 ? "New colours" : "New colours for \(n) photos")
+  }
   /// print this photo like the one before (-1) or after (1) it on the roll
   func matchFilmLab(_ p: Photo, _ step: Int) {
     guard var r = p.filmLab, var q = r.print.flatMap(FilmPrint.init(text:)), let i = p.roll.photos.firstIndex(where: { $0 === p }) else { return }; let l = p.roll.photos

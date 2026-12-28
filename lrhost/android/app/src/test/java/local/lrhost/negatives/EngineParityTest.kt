@@ -178,9 +178,13 @@ class EngineParityTest {
         assertNull(FilmPrint.of(JSONObject(s.toString()).put("ToneCurvePV2012Red", arr(0.0, 255.0, 255.0, 0.0))))
         assertNull(FilmPrint.of(JSONObject(s.toString()).put(FilmPrint.KEY, "")))
         assertNull(FilmPrint.parse("1 2 3"))
-        val current = "2" + sharedPrint.drop(1)
-        assertEquals(current, FilmPrint.parse(current)!!.text)
-        assertNull(FilmPrint.parse("3" + sharedPrint.drop(1)))
+        for (version in listOf("2", "3")) {
+            val current = version + sharedPrint.drop(1)
+            assertEquals(current, FilmPrint.parse(current)!!.text)
+            assertEquals(version != "3", FilmPrint.parse(current)!!.old)
+        }
+        assertNull(FilmPrint.parse("4" + sharedPrint.drop(1)))
+        assertNull(FilmPrint.parse("2.5" + sharedPrint.drop(1)))
         for ((index, bad) in listOf(1 to "0", 12 to "-1", 12 to "6", 13 to "0.5", 14 to "2", 15 to "20", 17 to "0", 18 to "NaN")) {
             val fields = sharedPrint.split(' ').toMutableList()
             fields[index] = bad
@@ -217,6 +221,7 @@ class EngineParityTest {
         assertEquals(mine.value(1), copied.value(1), 1e-9)
         assertEquals(mine.value(16), copied.value(16), 1e-9)
         assertEquals(0.5, other.reset()[FilmPrint.Slider.LIGHT], 0.0)
+        assertEquals(0.75, FilmPrint.parse("3" + sharedPrint.drop(1))!!.reset()[FilmPrint.Slider.LIGHT], 0.0)
         assertEquals(0.0, other.reset()[FilmPrint.Slider.SKIES], 0.0)
         assertEquals(mine.text, FilmLab.Recipe.fromJson(JSONObject(recipe.toJson().toString()))!!.print)
         assertNull(FilmLab.Recipe.fromJson(FilmLab.Recipe().toJson())!!.print)

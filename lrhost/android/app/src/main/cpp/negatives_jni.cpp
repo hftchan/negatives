@@ -1029,6 +1029,13 @@ JNIEXPORT jdoubleArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_n
     return saveFilm(env, p);
 }
 
+JNIEXPORT jdoubleArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeFilmRenew(JNIEnv *env, jclass, jdoubleArray jValues) {
+    NFPhoto p;
+    if (!loadFilm(env, jValues, p)) return nullptr;
+    nf_renew(&p);
+    return saveFilm(env, p);
+}
+
 JNIEXPORT jdoubleArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeFilmMatch(JNIEnv *env, jclass, jdoubleArray jValues, jdoubleArray jFrom) {
     NFPhoto p, q;
     if (!loadFilm(env, jValues, p) || !loadFilm(env, jFrom, q)) return nullptr;

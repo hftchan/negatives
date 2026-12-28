@@ -9,7 +9,7 @@ struct FilmPrint: Equatable {
     var title: String { ["Accurate", "Kodak paper", "Fuji paper"][rawValue] } }
   /// places in the row; see nf_save in c/film.c. All run from -1 to 1 except exposure (stops) and light (0 to 1)
   enum Slider: Int { case exposure = 15, contrast = 18, highlights, shadows, blacks, warmth, tint, light, shadowWarmth, highlightWarmth, saturation, skies, stone, leaves, lookLess, whites, shadowTint, highlightTint, detail
-    var normal: Double { self == .light ? 0.5 : 0 } }
+    var normal: Double { self == .light ? 0.75 : 0 } }
   static let key = "NegativesFilm"
   private(set) var v: [Double]
   init(_ p: NFPhoto) { var p = p; v = [Double](repeating: 0, count: Int(NF_VALUES)); nf_save(&p, &v) }
@@ -28,8 +28,12 @@ struct FilmPrint: Equatable {
   /// what the film turned out to be
   var film: String { ["Colour film", "Kodak film", "Fujifilm (Japan)"][Int(v[12]) % 3] }
   /// another photo's sliders and look on this photo's own film, light and exposure
-  mutating func copyLook(from o: FilmPrint) { let light = v[10...11]; v.replaceSubrange(13...15, with: o.v[13...15]); v.replaceSubrange(18...35, with: o.v[18...35]); v.replaceSubrange(10...11, with: light) }
-  mutating func reset() { let keep = bw; v[13] = 0; v[15] = 0; for i in 18...35 { v[i] = 0 }; self[.light] = 0.5; bw = keep }
+  mutating func copyLook(from o: FilmPrint) { if !o.old { renew() }; let light = v[10...11]; v.replaceSubrange(13...15, with: o.v[13...15]); v.replaceSubrange(18...35, with: o.v[18...35]); v.replaceSubrange(10...11, with: light) }
+  mutating func reset() { let keep = bw; v[13] = 0; v[15] = 0; for i in 18...35 { v[i] = 0 }; self[.light] = old ? 0.5 : Slider.light.normal; bw = keep }
+  /// made with an earlier version, so it keeps the colours it had
+  var old: Bool { v[0] < Double(NF_VERSION) }
+  /// this version's colours, with the same sliders
+  mutating func renew() { guard old, var p = photo else { return }; nf_renew(&p); v = FilmPrint(p).v }
   /// how much of the lens blur is taken out of full-size pictures, in percent; stored so that 0 means the usual 70
   static let usualDetail = 70.0
   var detail: Double { get { min(max((1 + self[.detail]) * Self.usualDetail, 0), 100) } set { self[.detail] = newValue / Self.usualDetail - 1 } }

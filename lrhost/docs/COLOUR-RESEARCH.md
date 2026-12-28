@@ -1,6 +1,6 @@
 # Film Lab colour research
 
-Status: 28 December 2026. Built into the iPhone, iPad and Android apps as "Film Lab 2" (version 3.4, engine 2.2). The older conversion stays available as "Classic".
+Status: 28 December 2026. Built into the iPhone, iPad and Android apps as "Film Lab 2" (version 3.5, engine 2.3). The older conversion stays available as "Classic". The newest results are under "Film Lab 2.3"; the sections before it are the history and keep their old numbers.
 Everything below was measured unless it is marked **opinion** or **open**.
 
 ## Short version
@@ -181,6 +181,57 @@ After testing Film Lab 2 on real scans across masked C-41, unmasked experimental
    - **Android 17 (`negatives_jni.cpp`, `HardwareProfile.kt`):** Upgraded 3D LUT uploads to 16-bit unorm (`GL_RGBA16_EXT`) when supported and balanced native threads × export lanes for asymmetric big.LITTLE SoCs while keeping 16 KB ELF page alignment.
    - **Windows 11 / Web (`lrhost/web/`, `lrhost/native/win/negatives_cli.c`):** Added WebGL2 `RGB32F` 3D LUTs, scaled desktop VRAM/RAM caches and reusable WASM worker lanes, plus a native AVX2/FMA multi-threaded CLI (`NegativesCLI-win64.exe`).
 6. **Pale yellows close to white:** blue dropped sharply (0.85 to 0.73 and back) along the one line where red equals green. The colour limit now also counts the channels below the brightness. Worst table error for files on 39 London scans: 2.9 before, 0.8 after; on the scan that failed the full check, 99 colours in 100 went from 3.7 to 0.7. Colour scores did not change (5.44 and 5.46).
+
+## Film Lab 2.3: what was wrong with the colours
+
+A user looked at 2.2 prints and said the reds were not red and the tones felt bent. That was right. The scores had missed it, because every test chart was well lit.
+
+**Faults found and fixed**
+
+1. **Dark colours.** The foot of a film's curve squeezes dark colours together. 2.2 treated them as if they were on the straight part, so dark reds went brown and dark blues became up to 78 % too strong. The engine now first works out how much light each layer saw, with a correction fitted to simulated film, and then turns that into colour.
+2. **Flat print.** Whites stopped near L* 87. The print curve is steeper and reaches white.
+3. **Colour cast.** Only half of a photo's own light was taken out by default, now three quarters.
+4. **Strong bright colours** were limited too early and turned pale, reds towards peach.
+5. **Strong yellows** were darkened twice (mustard daffodils).
+6. **Opaque film holders** were measured as picture. 6 of 12 public sample scans came out deep blue or far too bright. The holder is now recognised as a flat area much darker than film can be. None of 413 scans made without such a holder changed.
+
+**Error by how dark the colour is** (ten colours, Gold 200, UltraMax 400, Portra 400, simulated, ΔE2000)
+
+| Stops under normal | 4 | 3 | 2 | 1 | 0 |
+|---|---|---|---|---|---|
+| 2.2 | 0.82 | 1.86 | 2.51 | 2.64 | 2.75 |
+| 2.3 | 0.21 | 0.76 | 1.41 | 2.28 | 2.70 |
+
+**The controlled test again** (48 simulated negatives, unmodified plug-in at its best standard model)
+
+| | Brightness matched | Greys corrected too | Grey steps |
+|---|---|---|---|
+| Film Lab 2.3 | **4.79** | **4.61** | **4.12** |
+| Film Lab 2.2 | 5.46 | 5.43 | 4.61 |
+| Negative Lab Pro, Noritsu | 9.95 | 9.94 | 7.42 |
+| Negative Lab Pro, best of 339 settings (12 of the negatives; 2.3 scores 4.89 there) | 8.92 | | |
+
+What did not get better: against one fixed brightness curve 2.3 scores 8.27 and 2.2 scored 7.41, because 2.3 has more contrast on purpose. A medium red in normal light went from 1.9 to 3.4. Some flower and cyan hues stay off, because film records them differently from the eye. The home advantage described under "Against Negative Lab Pro" still applies.
+
+**How the plug-in prints, measured from its pictures only.** Nothing in Film Lab was tuned to them.
+
+| | Contrast (L* per stop) | Colour strength | Darks | Lights |
+|---|---|---|---|---|
+| Plug-in, standard | 21.2 | 1.23 | bluish (b* −5) | yellowish (b* +6) |
+| Film Lab Natural | 21.8 | 0.98 | neutral | neutral |
+| Film Lab Film | 22.8 | 1.16 | neutral | b* +4 |
+| Film Lab Rich | 24.1 | 1.24 | neutral | b* +3 |
+
+So a true print looks quieter beside the plug-in's. That is taste, and the Film and Rich styles are there for it.
+
+**Old edits.** The first number of a saved print is the engine version. Versions 1 and 2 keep their look exactly (no difference over 96,000 colours). "Use New Colours" moves a photo to version 3. Apps before 3.5 cannot read version 3.
+
+**Lessons for the next change**
+
+- Test dark, bright and very strong colours, not only a chart in good light.
+- Look at films and holders other than your own.
+- A better average can hide one badly wrong colour, so look at pictures after every change.
+- Check the screen as well. Wide-colour laptops often show ordinary photos too strong.
 
 ## Limits on what we may claim or ship
 
