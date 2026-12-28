@@ -296,6 +296,9 @@ func filmDetail(_ path: String) throws {
     var out = [UInt16](repeating: 0, count: W * H * 4); let ok = raw.withUnsafeBufferPointer { p -> Int32 in s.raw = p.baseAddress; return nr_xfilm(&s, 1, &out) }
     precondition(ok == 1, "the pattern is known"); for i in 0..<(W * H) { for k in 0..<3 { precondition(abs(Float(out[4 * i + k]) - level[k]) <= 1, "flat colour, place \(i) colour \(k): \(out[4 * i + k])") } }; made += 1
   }
+  // a night photo: film that got no light must print dark, but not as a hole
+  var night = [Float](repeating: 0.01, count: Int(NF_GRID) * 3); for i in 0..<(Int(NF_GRID) / 8 * 3) { night[i] = 0.6 }; var p = NFPhoto(); p.rim = (1, 1, 1); p.axis = (0, 1, 0, 0, 1, 0); p.model = 3; p.range = 1; nf_expose(&night, &p); var zero: [Float] = [0, 0, 0], ink = zero; nf_colour(&p, &zero, &ink); let black = 255 * (1.055 * pow(ink[1], 1 / 2.4) - 0.055)
+  precondition(black > 8 && black < 42, "clear film in a night photo prints at \(black) of 255")
   // greens that stand alone read 1.5 % high, as on a real sensor
   var s = NRSensor(); let w = 1200, h = 900; s.pitch = Int32(w); s.w = Int32(w); s.h = Int32(h); s.period = 6; s.white = 16383; s.mul = (1, 1, 1); withUnsafeMutableBytes(of: &s.cfa) { for i in 0..<36 { $0[i] = base[i / 6][i % 6] } }
   var raw = [UInt16](repeating: 0, count: w * h), seed: UInt32 = 7; for y in 0..<h { for x in 0..<w { seed = seed &* 1664525 &+ 1013904223; let k = base[y % 6][x % 6], alone = k == 1 && base[y % 6][(x + 1) % 6] != 1 && base[y % 6][(x + 5) % 6] != 1 && base[(y + 1) % 6][x % 6] != 1 && base[(y + 5) % 6][x % 6] != 1; raw[y * w + x] = UInt16(level[Int(k)] * (alone ? 1.015 : 1) * (1 + 0.06 * (Float(seed >> 16) / 65536 - 0.5))) } }

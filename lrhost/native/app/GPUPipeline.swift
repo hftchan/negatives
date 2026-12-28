@@ -135,7 +135,7 @@ static inline int xt_hex(constant XTP &p, int r3, int c3, int k) {
 }
 
 /* Camera-scanned film: one weighted sum of 7 x 7 sensor pixels per place (c/xfilm.c, the same numbers) */
-struct XFP { int pitch, w, h; float mix; float black[36]; float gain[144]; };
+struct XFP { int pitch, w, h; float mix, green; float black[36]; float gain[144]; };
 kernel void xfilm_k(
   device const ushort *raw [[buffer(0)]],
   constant XFP &p [[buffer(1)]],
@@ -157,8 +157,11 @@ kernel void xfilm_k(
       a += v * float3(A[e * 7 + d]); b += v * float3(B[e * 7 + d]);
     }
   }
+  // less where the difference is no bigger than noise and grain
+  float d = b.g - a.g, low = p.mix * (.2f + .5f * min(max(a.g, 0.f) / (1100.f * p.green), 1.f)), top = p.mix <= .7f ? p.mix * 1.42f : .994f + .02f * (p.mix - .7f);
+  float much = low + (top - low) * d * d / (d * d + 4.f * p.green * max(a.g, 0.f) + 300.f * p.green * p.green);
   a = max(a, 0.f);
-  float3 f = clamp(a + p.mix * (b - a), .4f * a, 2.5f * a);
+  float3 f = clamp(a + much * (b - a), .4f * a, 2.5f * a);
   dst.write(float4(min(f / 65535.f, 1.f), 0), gid);
 }
 
@@ -772,7 +775,7 @@ private struct BayerParams {
 }
 
 private struct XFParams {
-  var pitch: Int32 = 0, w: Int32 = 0, h: Int32 = 0, mix: Float = 0
+  var pitch: Int32 = 0, w: Int32 = 0, h: Int32 = 0, mix: Float = 0, green: Float = 1
 }
 
 private struct XTParams {
@@ -959,7 +962,7 @@ final class GPUPipeline {
     if quality >= NR_FILM {
       var weights = [Float](repeating: 0, count: 10584), gain = [Float](repeating: 0, count: 144), sensor = s
       if nr_xfilm_setup(&sensor, &weights, &gain) != 0 {
-        let head = XFParams(pitch: s.pitch, w: s.w, h: s.h, mix: Float(quality - NR_FILM) / 100)
+        let head = XFParams(pitch: s.pitch, w: s.w, h: s.h, mix: Float(quality - NR_FILM) / 100, green: s.mul.1)
         var bytes = withUnsafeBytes(of: head) { Data($0) }
         for x in copyCFA(s).1.map(Float.init) + gain { withUnsafeBytes(of: x) { bytes.append(contentsOf: $0) } }
         guard let wBuf = dev.makeBuffer(bytes: weights, length: weights.count * 4, options: .storageModeShared), let cmd = queue.makeCommandBuffer(), let enc = cmd.makeComputeCommandEncoder() else { return nil }

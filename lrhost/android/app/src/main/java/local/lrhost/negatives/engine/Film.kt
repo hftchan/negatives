@@ -70,7 +70,7 @@ class FilmPrint private constructor(private val v: DoubleArray) {
         return NativeBridge.nativeFilmGrey(v, d)?.let(::FilmPrint) ?: this
     }
 
-    /** Colour table for the renderers. n: steps, 33 while editing and 49 for files. */
+    /** Colour table for the renderers. n: steps, 33 while editing and 97 for files. */
     fun bake(n: Int): Pair<FloatArray, FloatArray>? {
         if (!NativeBridge.loaded) return null
         val gain = FloatArray(3)

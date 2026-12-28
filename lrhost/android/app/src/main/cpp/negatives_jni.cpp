@@ -1015,7 +1015,7 @@ JNIEXPORT jdoubleArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_n
 
 JNIEXPORT jfloatArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeFilmBake(JNIEnv *env, jclass, jdoubleArray jValues, jint n, jfloatArray jGain) {
     NFPhoto p;
-    if (n < 2 || n > 64 || !loadFilm(env, jValues, p)) return nullptr;
+    if (n < 2 || n > 128 || !loadFilm(env, jValues, p)) return nullptr;
     float gain[3];
     std::vector<float> lut(3 * static_cast<size_t>(n) * n * n);
     nf_bake(&p, n, gain, nullptr, lut.data());

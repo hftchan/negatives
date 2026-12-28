@@ -563,7 +563,7 @@ class DevelopPlan(val prof: CameraProfile, neutral: DoubleArray, settings: JSONO
     val jniInts: IntArray
 
     init {
-        val steps = if (fine) 49 else 33
+        val steps = if (fine) 97 else 33
         val print = FilmPrint.of(settings)?.bake(steps)
         plain = print != null
         if (print != null) {

@@ -56,7 +56,7 @@ struct FilmPrint: Equatable {
   // MARK: tables for the renderers
   /// camera colour -> density: the same for every photo
   static let curve = Table(raw: { nf_bake(nil, 0, nil, $0, nil) })
-  /// n: steps of the colour table. 33 while editing, 49 for files
+  /// n: steps of the colour table. 33 while editing, 97 for files
   func bake(_ n: Int) -> (gain: [Double], lut: [Float])? { guard var p = photo else { return nil }; var g = [Float](repeating: 0, count: 3), l = [Float](repeating: 0, count: 3 * n * n * n); nf_bake(&p, Int32(n), &g, nil, &l); return (g.map(Double.init), l) }
 }
 /// which way full-size colour is made (nr_raw_full): the scanned-film way for Film Lab 2, else the usual one

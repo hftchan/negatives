@@ -43,14 +43,14 @@ final class GPU { static let shared = GPU(); let dev: MTLDevice, queue: MTLComma
 
   private init?() { guard let d = MTLCreateSystemDefaultDevice(), let q = d.makeCommandQueue() else { return nil }; dev = d; budget = DeviceBudget(conservative: !d.supportsFamily(.apple7)); queue = q; format = .bgr10a2Unorm; do { let l = try d.makeLibrary(source: shader, options: nil); func pipe(_ f: MTLPixelFormat) throws -> MTLRenderPipelineState { let p = MTLRenderPipelineDescriptor(); p.vertexFunction = l.makeFunction(name: "vs"); p.fragmentFunction = l.makeFunction(name: "fs"); p.colorAttachments[0].pixelFormat = f; return try d.makeRenderPipelineState(descriptor: p) }; screen = try pipe(format); memory = try pipe(.rgba8Unorm) } catch { NSLog("Negatives: \(error)"); return nil }; none = cube([0, 0, 0], 1, 1, 1) }
 
-  private func cube(_ f: UnsafeBufferPointer<Float>, _ w: Int, _ h: Int, _ d: Int) -> MTLTexture? { let k = MTLTextureDescriptor(); k.textureType = .type3D; k.pixelFormat = .rgba16Float; k.width = w; k.height = h; k.depth = d; guard let t = dev.makeTexture(descriptor: k) else { return nil }; var a = [Float16](repeating: 1, count: w * h * d * 4); for i in 0..<(w * h * d) { for c in 0..<3 { a[4 * i + c] = Float16(f[3 * i + c]) } }; t.replace(region: MTLRegionMake3D(0, 0, 0, w, h, d), mipmapLevel: 0, slice: 0, withBytes: a, bytesPerRow: w * 8, bytesPerImage: w * h * 8); return t }
+  private func cube(_ f: UnsafeBufferPointer<Float>, _ w: Int, _ h: Int, _ d: Int) -> MTLTexture? { let k = MTLTextureDescriptor(); k.textureType = .type3D; let whole = !f.contains { !($0 >= 0 && $0 <= 1) }; k.pixelFormat = whole ? .rgba16Unorm : .rgba16Float; /* half floats have only 2048 steps between a half and one */ k.width = w; k.height = h; k.depth = d; guard let t = dev.makeTexture(descriptor: k) else { return nil }; var a = [UInt16](repeating: whole ? 65535 : Float16(1).bitPattern, count: w * h * d * 4); for i in 0..<(w * h * d) { for c in 0..<3 { let v = f[3 * i + c]; a[4 * i + c] = whole ? UInt16(v * 65535 + 0.5) : Float16(v).bitPattern } }; t.replace(region: MTLRegionMake3D(0, 0, 0, w, h, d), mipmapLevel: 0, slice: 0, withBytes: a, bytesPerRow: w * 8, bytesPerImage: w * h * 8); return t }
   private func cube(_ a: [Float], _ w: Int, _ h: Int, _ d: Int) -> MTLTexture? { a.withUnsafeBufferPointer { cube($0, w, h, d) } }
   private func cached(_ o: Cube, _ w: Int, _ h: Int, _ d: Int) -> MTLTexture {
     lock.lock(); defer { lock.unlock() }
     let k = ObjectIdentifier(o)
     if let c = cubes.first(where: { $0.id == k }) { return c.t }
     let t = cube(UnsafeBufferPointer(start: o.p, count: o.n), w, h, d) ?? none!
-    cubes.append((k, t, o)); if cubes.count > 16 { cubes.removeFirst() }
+    cubes.append((k, t, o)); while cubes.count > 16 || cubes.count > 1 && cubes.reduce(0, { $0 + $1.t.width * $1.t.height * $1.t.depth }) > 1_200_000 { cubes.removeFirst() } // the tables for files are large: only the last one stays
     return t }
 
   /// Shared 3D LUT textures for both screen renderer and GPUPipeline compute shaders

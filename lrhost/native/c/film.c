@@ -13,7 +13,7 @@ _Static_assert(sizeof(NFPhoto) == (NF_VALUES - 1) * 4, "nf_load and nf_save walk
 #define D_LOW -.0969100130f                                   // -log10(HEAD)
 #define D_HIGH 3.1f
 #define OPAQUE 2.45f                                          // denser than any negative: the film holder
-static const float G0[3] = {.25f, .62f, .13f}, LUMA[3] = {.2126f, .7152f, .0722f};
+static const float LUMA[3] = {.2126f, .7152f, .0722f};
 static inline float cl(float x, float a, float b) { return x < a ? a : x > b ? b : x; }
 static int up(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return (x > y) - (x < y); }
 static float pct(float *v, int n, float q) { if (n < 1) return 0; qsort(v, (size_t)n, sizeof *v, up); float p = q * (n - 1); int i = (int)p; return i + 1 < n ? v[i] + (v[i + 1] - v[i]) * (p - i) : v[n - 1]; }
@@ -153,10 +153,10 @@ static void straight(const NFPhoto *p, const float *d, float *X) { float s = p->
 void nf_grey(NFPhoto *p, const float d[3]) { // the user says: this is grey. That settles the light of the photo
   for (int c = 0; c < 2; c++) p->light[c] = cl((d[1] - bend(p->axis + 3 * c, d[2 * c], 0)) / fmaxf(sat1(d[2 * c]), .05f), -.6f, .6f); p->lightAmount = 1; p->warmth = p->tint = 0; }
 static const NDModel *model(const NFPhoto *p) { int m = p->model < 0 || p->model > 5 ? 0 : p->model; return &ND_MODEL[m / 3][m % 3]; }
-void nf_expose(const float *g, NFPhoto *p) { float v[NF_GRID]; int n = 0; for (int i = 0; i < NF_GRID; i++) { float X[3]; if (g[3 * i + 1] > OPAQUE) continue; if (p->bw) X[0] = X[1] = X[2] = g[3 * i + 1]; else straight(p, g + 3 * i, X); v[n++] = G0[0] * X[0] + G0[1] * X[1] + G0[2] * X[2]; }
+void nf_expose(const float *g, NFPhoto *p) { float v[NF_GRID]; int n = 0; for (int i = 0; i < NF_GRID; i++) { float X[3]; if (g[3 * i + 1] > OPAQUE) continue; if (p->bw) X[0] = X[1] = X[2] = g[3 * i + 1]; else straight(p, g + 3 * i, X); v[n++] = (X[0] + X[1] + X[2]) / 3; }
   if (!n) { p->pivot = .6f; p->range = 1; return; }
   float hi = pct(v, n, .985f), md = pct(v, n, .5f), lo = pct(v, n, .015f), r = fmaxf(hi - lo, .12f), f = cl(.95f / r, .72f, 1.25f); if (f > 1) f = 1 + (f - 1) * .6f; p->range = f; p->pivot = .6f * md + .4f * (hi - .33f / f) - .06f / f;
-  float dark = fmaxf(lo, 0) + .27f / f, room = hi - .24f / f; if (dark > room) dark = room; if (p->pivot < dark) p->pivot = dark; } // a thin negative must not be printed so light that its shadows turn grey
+  float dark = fmaxf(lo, 0) + (.27f + .07f * cl(1.25f - lo / .16f, 0, 1)) / f, room = hi - .24f / f; if (dark > room) dark = room; if (p->pivot < dark) p->pivot = dark; } // a thin negative must not be printed so light that its shadows turn grey, least of all where the film got no light
 static float soft(float x, float n) { static const float A = .82f / .18f; x = x > 0 ? x : 0; float q = powf(x, n), k = powf(.18f, n) * A; return q / (q + k); }
 static void gamut(float *o) { float Y = fmaxf(o[0] * LUMA[0] + o[1] * LUMA[1] + o[2] * LUMA[2], 1e-6f), m = fminf(o[0], fminf(o[1], o[2])); if (m < 0) { float f = Y / fmaxf(Y - m, 1e-6f); for (int c = 0; c < 3; c++) o[c] = Y + (o[c] - Y) * f; } }
 static float bump(float h, float c, float w) { float d = fabsf(h - c); if (d > (float)M_PI) d = 2 * (float)M_PI - d; d /= w; return d >= 1 ? 0 : (1 - d * d) * (1 - d * d); }
@@ -173,7 +173,7 @@ static void natural(const NFPhoto *p, float *o) {
 static float exp10_(float x) { return expf(2.302585093f * x); }
 void nf_colour(const NFPhoto *p, const float d[3], float o[3]) {
   const NDModel *M = model(p); float X[3]; if (p->bw) { float g = .3f * d[0] + .6f * d[1] + .1f * d[2]; X[0] = X[1] = X[2] = g; } else straight(p, d, X);
-  float I = G0[0] * X[0] + G0[1] * X[1] + G0[2] * X[2], u = p->range * (I - p->pivot), z;    // u: brightness around the middle of the print, in density
+  float I = (X[0] + X[1] + X[2]) / 3, u = p->range * (I - p->pivot), z;    // u: brightness around the middle of the print, in density. The plain average of the layers: the tables were made for that
   z = tanhf(u / .35f); u += .11f * p->contrast * z * (1 - .25f * z * z) + .10f * p->highlights * fmaxf(z, 0) * fmaxf(z, 0) + .12f * p->shadows * fmaxf(-z, 0) * fmaxf(-z, 0) * (1 + .5f * fmaxf(-z, 0)) ;
   float dark = cl(.5f - .5f * z, 0, 1), lite = 1 - dark, wr = p->warmth + 1.2f * p->shadowWarmth * dark * dark + 1.2f * p->highlightWarmth * lite * lite, tint = p->tint + 1.2f * p->shadowTint * dark * dark + 1.2f * p->highlightTint * lite * lite, g = M->y[ND_TAB - 1] > 0 ? .602f / 1.9f : .3f; u += p->exposure * g * .5f;
   /* warmth and tint are filters in the enlarger: they add density, so greys shift evenly at every brightness */
@@ -271,7 +271,7 @@ static float encd(float x) { return x <= .0031308f ? 12.92f * x : 1.055f * powf(
 static double decd(double x) { return x <= .04045 ? x / 12.92 : pow((x + .055) / 1.055, 2.4); }
 /* density <-> place in the table. Nearly all of a negative lies under D_KNEE, so most of the table is spent there */
 #define D_KNEE 1.8f
-#define T_KNEE .9375f                                     // 15/16: lands on a table point for N = 17, 33 and 49, so the bend costs nothing
+#define T_KNEE .9375f                                     // 15/16: lands on a table point for N = 17, 33, 49 and 97, so the bend costs nothing
 static float place(double d) { return cl((float)(d < D_KNEE ? (d - D_LOW) / (D_KNEE - D_LOW) * T_KNEE : T_KNEE + (d - D_KNEE) / (D_HIGH - D_KNEE) * (1 - T_KNEE)), 0, 1); }
 static float unplace(float t) { return t < T_KNEE ? D_LOW + t / T_KNEE * (D_KNEE - D_LOW) : D_KNEE + (t - T_KNEE) / (1 - T_KNEE) * (D_HIGH - D_KNEE); }
 typedef struct { const NFPhoto *p; int N; float *lut; } Bake;
