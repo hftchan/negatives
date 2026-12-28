@@ -23,6 +23,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -342,6 +343,8 @@ class NegativesAppState(val context: Context) {
     private var toastJob: Job? = null
     private var liveSyncJob: Job? = null
     private var midEditJob: Job? = null
+    /** rolls whose analysis was started here */
+    private val analysing = HashSet<String>()
     private var started = false
     private var convertSet: List<PhotoModel> = emptyList()
 
@@ -367,6 +370,7 @@ class NegativesAppState(val context: Context) {
         File(dataDir).mkdirs()
         if (NativeBridge.loaded) {
             NativeBridge.nativeNetStart(dataDir, readBundledMiniPc(), 0)
+            NativeBridge.nativeCalDir("$dataDir/d/cal")
             if (offlineMode) NativeBridge.nativeNetOffline(1)
             serverAddress = NativeBridge.nativeNetServer()
         }
@@ -577,6 +581,7 @@ class NegativesAppState(val context: Context) {
     fun openRoll(r: RollModel) {
         if (phase != AppPhase.Ready) return
         r.opened = true
+        fetchCalibration(r)
         if (!r.paused && missingBytes(r) < 1_600_000_000L && missingCloudNames(r).isNotEmpty()) {
             fetchOriginals(r)
         }
@@ -855,7 +860,7 @@ class NegativesAppState(val context: Context) {
         }
     }
 
-    fun updateFilmLab(p: PhotoModel, recipe: FilmLab.Recipe, sync: Boolean = true) {
+    fun updateFilmLab(p: PhotoModel, recipe: FilmLab.Recipe) {
         p.filmLab = recipe
         val dev = FilmLab.developSettings(recipe)
         if (dev.length() == 0) return
@@ -870,24 +875,51 @@ class NegativesAppState(val context: Context) {
         p.done = isConvertedCurve(flatCurve(next.optJSONArray("ToneCurvePV2012Red")))
         redrawThumb(p)
         if (currentPhoto === p) gpuRedrawTick++
-        if (sync) scheduleMidEditSync(p)
+        sendSoon(p)
     }
 
-    /** Debounced (~650 ms) mid-edit sync off the 120 Hz GL thread so switching Android <-> iPad/iPhone stays live. */
-    private fun scheduleMidEditSync(p: PhotoModel) {
-        if (!canSync || p.roll.gone || p.roll.id == "selftest" || p.roll.id == "synctest") return
+    // Edits on the way: the other devices see a photo change before Apply
+    private val unsent = LinkedHashSet<PhotoModel>()
+    /** How a photo was before the first unfinished edit was sent, for Cancel. */
+    private val original = HashMap<String, String>()
+
+    /** Waits until the sliders rest, so nothing extra happens while a finger moves. */
+    private fun sendSoon(p: PhotoModel) {
+        if (filmLabSession == null || !canSync || p.roll.gone || p.roll.id == "selftest" || p.roll.id == "synctest") return
+        unsent.add(p)
         midEditJob?.cancel()
         midEditJob = scope.launch {
             delay(650L)
-            if (p.roll.gone) return@launch
-            val r = p.roll
-            val prev = r.saved[p.name]
-            val stamp = max(System.currentTimeMillis(), (prev?.updatedAt ?: 0L) + 1L)
-            r.saved[p.name] = SavedEdit(p.rot, prev?.snap ?: p.snap, p.framing, p.versions, p.filmLab, stamp)
-            r.updatedAt = max(r.updatedAt, stamp)
-            writeLocalMetadata(r)
-            pushRollToServer(r)
+            midEditJob = null // from here on it finishes, also when the next edit arrives
+            sendUnfinished()
         }
+    }
+
+    private suspend fun sendUnfinished() {
+        val session = filmLabSession ?: return
+        val eng = engine ?: return
+        val list = unsent.filter { it.eid != null && !it.roll.gone && session.backups.containsKey(it.id) }
+        unsent.clear()
+        // the engine gets the settings too, so what is sent is the whole edit and an export there looks the same
+        val before = eng.snap(list.filter { it.id !in original }.mapNotNull { it.eid })
+        if (filmLabSession !== session) return
+        for (p in list) if (p.id !in original) before[p.eid]?.let { original[p.id] = it }
+        val ready = list.filter { it.id in original }
+        for (p in ready) p.eid?.let { eng.prepare(listOf(it), p.settings) }
+        val after = eng.snap(ready.mapNotNull { it.eid })
+        if (filmLabSession !== session) return
+        val touched = LinkedHashMap<RollModel, MutableList<String>>()
+        for (p in ready) {
+            val r = p.roll
+            val snap = after[p.eid] ?: continue
+            if (r.gone) continue
+            val stamp = max(System.currentTimeMillis(), (r.saved[p.name]?.updatedAt ?: 0L) + 1L)
+            p.snap = snap
+            r.saved[p.name] = SavedEdit(p.rot, snap, p.framing, p.versions, p.filmLab, stamp)
+            r.updatedAt = max(r.updatedAt, stamp)
+            touched.getOrPut(r) { mutableListOf() }.add(p.name)
+        }
+        for ((r, names) in touched) { writeLocalMetadata(r); pushPhotos(r, names) }
     }
 
     fun copyCurrentFilmLook(p: PhotoModel) {
@@ -900,7 +932,7 @@ class NegativesAppState(val context: Context) {
         val src = copiedFilmLook ?: run { say("Copy a Film Lab look first"); return }
         val r = (p.filmLab ?: FilmLab.Recipe()).withLookFrom(src)
         updateFilmLab(p, r)
-        if (filmLabSession == null) keepPhoto(p)
+        if (filmLabSession == null) { p.eid?.let { engine?.prepare(listOf(it), p.settings) }; keepPhoto(p) }
         say("Pasted Film Lab look")
     }
 
@@ -953,7 +985,7 @@ class NegativesAppState(val context: Context) {
 
     fun commitFilmLab() {
         val session = filmLabSession ?: return
-        midEditJob?.cancel()
+        midEditJob?.cancel(); unsent.clear(); original.clear()
         filmLabSession = null
         greyPick = false
         for (p in session.photos) {
@@ -965,10 +997,10 @@ class NegativesAppState(val context: Context) {
 
     fun cancelFilmLab() {
         val session = filmLabSession ?: return
-        midEditJob?.cancel()
+        midEditJob?.cancel(); unsent.clear()
+        val sent = HashMap(original); original.clear()
         filmLabSession = null
         greyPick = false
-        val touched = LinkedHashSet<RollModel>()
         for (p in session.photos) {
             session.backups[p.id]?.let { (sJson, rec, wasDone) ->
                 p.settings = JSONObject(sJson)
@@ -976,16 +1008,12 @@ class NegativesAppState(val context: Context) {
                 p.done = wasDone
                 p.version++
                 p.cachedPlan = null
-                val r = p.roll
-                val prev = r.saved[p.name]
-                val stamp = max(System.currentTimeMillis(), (prev?.updatedAt ?: 0L) + 1L)
-                r.saved[p.name] = SavedEdit(p.rot, prev?.snap ?: p.snap, p.framing, p.versions, p.filmLab, stamp)
-                r.updatedAt = max(r.updatedAt, stamp)
-                touched.add(r)
                 redrawThumb(p)
+                // the other devices already have the unfinished edit: put the engine back and send that
+                val id = p.eid; val snap = sent[p.id]
+                if (id != null && snap != null) scope.launch { runCatching { engine?.restoreEdit(id, snap, p.rot) }; keepPhoto(p) }
             }
         }
-        for (r in touched) { writeLocalMetadata(r); pushRollToServer(r) }
         gpuRedrawTick++
     }
 
@@ -1214,9 +1242,20 @@ class NegativesAppState(val context: Context) {
         }
     }
 
-    private fun buildRollSyncPayload(r: RollModel): JSONObject {
+    /** Just these photos, for edits that are still going on: small and quick, also on a long roll. What fails goes with the next full push. */
+    private suspend fun pushPhotos(r: RollModel, names: List<String>) {
+        if (!canSync || r.gone || names.isEmpty()) return
+        val to = serverAddress
+        runCatching {
+            val (code, data) = SyncClient.request("POST", "/sync/roll?id=${urlEnc(r.id)}&part=1", buildRollSyncPayload(r, names).toString().toByteArray(Charsets.UTF_8))
+            // a mini PC from before 3.6 answers with the whole roll, which is fine too
+            if (code == 200 && !r.gone && serverAddress == to) applyMergedRoll(r, JSONObject(String(data, Charsets.UTF_8)))
+        }
+    }
+
+    private fun buildRollSyncPayload(r: RollModel, only: List<String>? = null): JSONObject {
         val po = JSONObject()
-        val names = (r.saved.keys + r.photos.map { it.name }).sorted()
+        val names = only ?: (r.saved.keys + r.photos.map { it.name }).sorted()
         for (name in names) {
             val v = r.saved[name]
             val e = JSONObject().apply {
@@ -1230,7 +1269,7 @@ class NegativesAppState(val context: Context) {
             }
             po.put(name, e)
         }
-        for ((name, t) in r.removed) po.put(name, JSONObject().put("deletedAt", t).put("updatedAt", t))
+        if (only == null) for ((name, t) in r.removed) po.put(name, JSONObject().put("deletedAt", t).put("updatedAt", t))
         return JSONObject().apply {
             put("id", r.id); put("name", r.name)
             put("updatedAt", max(r.updatedAt, 1L)); put("nameUpdatedAt", r.nameUpdatedAt)
@@ -1354,21 +1393,7 @@ class NegativesAppState(val context: Context) {
             changed = true
             if (loadedPhoto != null) {
                 val oldRot = loadedPhoto.rot
-                val prevFilmLab = loadedPhoto.filmLab
                 loadedPhoto.rot = rot; loadedPhoto.framing = framing; loadedPhoto.versions = versions; loadedPhoto.filmLab = filmLab
-                if (filmLab != null && (filmLab != prevFilmLab || snap == null)) {
-                    val dev = FilmLab.developSettings(filmLab)
-                    if (dev.length() > 0) {
-                        val next = JSONObject(loadedPhoto.settings.toString())
-                        for (dk in dev.keys()) next.put(dk, dev.opt(dk))
-                        val print = FilmPrint.parse(filmLab.print)
-                        if (print != null) print.write(next) else if (next.has(FilmPrint.KEY)) next.put(FilmPrint.KEY, "")
-                        loadedPhoto.settings = next
-                        loadedPhoto.version++
-                        loadedPhoto.cachedPlan = null
-                        loadedPhoto.done = isConvertedCurve(flatCurve(next.optJSONArray("ToneCurvePV2012Red")))
-                    }
-                }
                 if (snap != null && (snap != loadedPhoto.snap || rot != oldRot)) {
                     loadedPhoto.snap = snap
                     loadedPhoto.done = isConvertedSnap(snap)
@@ -1379,7 +1404,8 @@ class NegativesAppState(val context: Context) {
                 }
             }
         }
-        r.cloud.clear(); newCloud.forEach { r.cloud[it] = true }
+        if (!remote.optBoolean("partial")) r.cloud.clear() // otherwise only some photos were asked for
+        newCloud.forEach { r.cloud[it] = true }
         tallyGhosts(r)
         if (changed) writeLocalMetadata(r)
         if (reloadList.isNotEmpty()) {
@@ -1395,49 +1421,36 @@ class NegativesAppState(val context: Context) {
         }
     }
 
-    /** Real-time Server-Sent Events live sync from Mini PC (/sync/events). */
+    /** The mini PC tells us at once when another device changed something. */
     fun startLiveSync() {
         if (!canSync || liveSyncJob?.isActive == true) return
         val base = serverAddress
         if (!base.startsWith("http://") && !base.startsWith("https://")) return
         liveSyncJob = scope.launch {
-            var backoff = 1500L
+            var wait = 1000L
+            var first = true
             while (canSync && serverAddress == base) {
-                try {
+                val supported = try {
                     SyncClient.streamEvents(
-                        onConnected = { ok ->
-                            scope.launch {
-                                liveSyncConnected = ok
-                                if (ok) backoff = 1500L
+                        onConnected = {
+                            withContext(Dispatchers.Main) {
+                                liveSyncConnected = true
+                                wait = 1000L
+                                if (!first) syncNow() // what happened while the link was down
+                                first = false
                             }
                         },
-                        onEvent = { evt ->
-                            withContext(Dispatchers.Main) {
-                                when (evt.optString("type")) {
-                                    "roll" -> {
-                                        val id = evt.optString("id", "")
-                                        if (id.isNotEmpty() && id != "selftest" && id != "synctest") pullSingleRoll(id)
-                                    }
-                                    "preferences" -> syncPreferences()
-                                    "analyze" -> {
-                                        if (evt.optString("status") == "done") {
-                                            val sum = evt.optString("summary", "")
-                                            if (sum.isNotEmpty()) say(sum.take(120))
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        onEvent = { withContext(Dispatchers.Main) { heard(it) } }
                     )
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
-                } catch (_: Throwable) {
-                }
+                } catch (_: Throwable) { true }
+                ensureActive() // a newer link may already be up
                 liveSyncConnected = false
-                delay(backoff)
-                backoff = (backoff * 2L).coerceAtMost(15000L)
+                if (!supported) return@launch // a mini PC from before 3.6: the usual sync still works
+                delay(wait)
+                wait = (wait * 2L).coerceAtMost(30000L)
             }
-            liveSyncConnected = false
         }
     }
 
@@ -1447,57 +1460,81 @@ class NegativesAppState(val context: Context) {
         liveSyncConnected = false
     }
 
-    suspend fun pullSingleRoll(id: String) {
-        if (!canSync) return
-        val (code, data) = runCatching { SyncClient.request("GET", "/sync/roll?id=${urlEnc(id)}") }.getOrNull() ?: return
-        if (code != 200) return
-        val remote = runCatching { JSONObject(String(data, Charsets.UTF_8)) }.getOrNull() ?: return
-        if (remote.optString("id") != id) return
-        val local = rolls.firstOrNull { it.id == id }
-        if (local != null) {
-            applyMergedRoll(local, remote)
-        } else {
-            val r = RollModel(id, remote.optString("name", id))
-            applyMergedRoll(r, remote)
-            rolls.add(r)
-            writeLocalMetadata(r)
-            sortRolls()
+    private suspend fun heard(e: JSONObject) {
+        val type = e.optString("type")
+        if (type == "preferences") { runCatching { syncPreferences() }; return }
+        val id = e.optString("id")
+        if (id.isEmpty() || id == "selftest" || id == "synctest") return
+        val r = rolls.firstOrNull { it.id == id }
+        when (type) {
+            "roll" -> pullRoll(id, e.optJSONArray("photos")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList())
+            "sensorcal" -> if (r != null) fetchCalibration(r)
+            "analyze" -> if (r != null && e.optString("status") != "running" && analysing.remove(id)) showAnalysis(r)
         }
     }
 
-    /** Per-roll native sensor/dust calibration or optional Neon/Astra/Opus CLI analysis on Mini PC. */
+    /** photos: only these, when the mini PC says which ones changed. */
+    private suspend fun pullRoll(id: String, photos: List<String>) {
+        if (!canSync) return
+        val known = rolls.firstOrNull { it.id == id }
+        val some = if (known == null) "" else photos.joinToString("") { "&photo=" + urlEnc(it) }
+        val (code, data) = runCatching { SyncClient.request("GET", "/sync/roll?id=${urlEnc(id)}$some") }.getOrNull() ?: return
+        if (code != 200) return
+        val remote = runCatching { JSONObject(String(data, Charsets.UTF_8)) }.getOrNull() ?: return
+        if (remote.optString("id") != id) return
+        // new and deleted rolls: the full sync knows what to do
+        if (known == null || remote.optLong("deletedAt", 0L) > 0L) syncAll() else applyMergedRoll(known, remote)
+    }
+
+    // Measurements of a roll
+    /** Sensor dust and faulty pixels the mini PC measured. Raw files read from now on are corrected, also without a connection. */
+    fun fetchCalibration(r: RollModel) {
+        if (!canSync || r.id == "selftest" || r.id == "synctest") return
+        scope.launch {
+            runCatching {
+                val (code, data) = SyncClient.request("GET", "/sync/sensorcal?id=${urlEnc(r.id)}")
+                if (code != 200 || !String(data, 0, minOf(8, data.size), Charsets.UTF_8).startsWith("NRCAL 2 ")) return@launch
+                val caches = r.photos.map { it.src.cache }
+                withContext(Dispatchers.IO) {
+                    val f = File("$dataDir/d/cal/${r.id}.cal")
+                    if (f.exists() && f.readBytes().contentEquals(data)) return@withContext
+                    f.parentFile?.mkdirs()
+                    val tmp = File("${f.path}.tmp"); tmp.writeBytes(data); tmp.renameTo(f)
+                    // small pictures made before are read again the next time the roll is loaded
+                    for (c in caches) for (e in listOf(".json", ".s", ".t")) File(c + e).delete()
+                }
+            }
+        }
+    }
+
+    /** native: our own measurements. The others also ask Neon, Astra or Opus on the mini PC what they make of the numbers. */
     fun runRollAnalysis(r: RollModel, engineName: String) {
         if (!canSync) { say("Connect to your mini PC first"); return }
         scope.launch {
             runCatching {
-                val (code, data) = SyncClient.request("POST", "/sync/analyze?id=${urlEnc(r.id)}&engine=${urlEnc(engineName)}", ByteArray(0))
-                if (code == 202 || code == 200) {
-                    say(if (engineName == "native") "Running native sensor calibration for ${r.name}…" else "Queued ${engineName.uppercase()} analysis for ${r.name}…")
-                } else {
-                    val err = runCatching { JSONObject(String(data, Charsets.UTF_8)).optString("error", "Error $code") }.getOrDefault("Error $code")
-                    say(err)
-                }
-            }.onFailure { say(it.message ?: "Analysis request failed") }
+                val (code, data) = SyncClient.request("POST", "/sync/analyze?id=${urlEnc(r.id)}&engine=$engineName", ByteArray(0))
+                if (code == 202) {
+                    analysing.add(r.id)
+                    say("Analysing ${r.name} on the mini PC. The result appears here when it is ready.")
+                } else say(runCatching { JSONObject(String(data, Charsets.UTF_8)).getString("error") }.getOrDefault("The mini PC could not start it ($code)"))
+            }.onFailure { say(it.message ?: "The mini PC cannot be reached") }
         }
     }
 
-    fun checkRollAnalysis(r: RollModel) {
+    fun showAnalysis(r: RollModel) {
         if (!canSync) { say("Connect to your mini PC first"); return }
         scope.launch {
             runCatching {
                 val (code, data) = SyncClient.request("GET", "/sync/analyze?id=${urlEnc(r.id)}")
-                if (code != 200) { say("No analysis run for ${r.name} yet"); return@launch }
+                if (code != 200) { say("${r.name} was not analysed yet"); return@launch }
                 val j = JSONObject(String(data, Charsets.UTF_8))
-                val st = j.optString("status", "unknown")
-                val eng = j.optString("engine", "native").uppercase()
                 val sum = j.optString("summary", "")
-                val err = j.optString("error", "")
-                when {
-                    st == "done" && sum.isNotEmpty() -> say(sum.take(160))
-                    st == "error" && err.isNotEmpty() -> say("$eng error: $err")
-                    else -> say("$eng analysis for ${r.name}: $st…")
+                when (j.optString("status")) {
+                    "running" -> { analysing.add(r.id); say("Still working on ${r.name}…") }
+                    "done" -> askDialog = AskDialog("", r.name, sum, listOf("OK" to "ok"))
+                    else -> askDialog = AskDialog("", "Analysis did not finish", listOf(sum, j.optString("error", "")).filter { it.isNotEmpty() && it != "null" }.joinToString("\n\n"), listOf("OK" to "ok"))
                 }
-            }.onFailure { say(it.message ?: "Status check failed") }
+            }.onFailure { say(it.message ?: "The mini PC cannot be reached") }
         }
     }
 
@@ -1999,6 +2036,8 @@ class NegativesAppState(val context: Context) {
             is EngineEvent.OpenUrl -> say("Open link: ${e.url}")
             is EngineEvent.Settings -> {
                 val p = byId[e.id]
+                // our own unfinished edit coming back; the sliders may have moved on
+                if (p != null && filmLabSession?.backups?.containsKey(p.id) == true) return
                 if (p != null) {
                     applySettingsFromPlugin(p, e.settings)
                     keepPhoto(p)

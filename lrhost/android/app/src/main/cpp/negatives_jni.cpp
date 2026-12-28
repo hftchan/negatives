@@ -854,6 +854,7 @@ JNIEXPORT jint JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeNet
     return r;
 }
 
+JNIEXPORT void JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeCalDir(JNIEnv *env, jclass, jstring dir) { const char *d = env->GetStringUTFChars(dir, nullptr); if (d) { nr_cal_dir(d); env->ReleaseStringUTFChars(dir, d); } }
 JNIEXPORT void JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeNetOffline(JNIEnv *, jclass, jint on) { nr_net_offline(on); }
 JNIEXPORT jint JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeNetIsOffline(JNIEnv *, jclass) { return nr_net_is_offline(); }
 

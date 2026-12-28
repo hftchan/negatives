@@ -1019,8 +1019,8 @@ final class GPUPipeline {
     }
 
     guard s.period == 6 else { return nil }
-    let best = quality & (NR_CLEAN - 1)
-    if best >= NR_FILM {
+    let film = quality & (NR_CLEAN - 1)
+    if film >= NR_FILM {
       var weights = [Float](repeating: 0, count: 10584), gain = [Float](repeating: 0, count: 144), sensor = s
       if nr_xfilm_setup(&sensor, &weights, &gain) != 0 {
         // faulty pixels, as in c/xfilm.c. The buffer is our own copy
@@ -1032,7 +1032,7 @@ final class GPUPipeline {
           let pos = Int(at[i])
           cells[pos / w * Int(s.pitch) + pos % w] = good[i]
         }
-        let head = XFParams(pitch: s.pitch, w: s.w, h: s.h, mix: Float(best - NR_FILM) / 100, green: s.mul.1)
+        let head = XFParams(pitch: s.pitch, w: s.w, h: s.h, mix: Float(film - NR_FILM) / 100, green: s.mul.1)
         var bytes = withUnsafeBytes(of: head) { Data($0) }
         // Explicit Float($0): [UInt32].map(Float.init) resolves to Float.init(bitPattern: UInt32)!
         for x in copyCFA(s).1.map({ Float($0) }) + gain { withUnsafeBytes(of: x) { bytes.append(contentsOf: $0) } }

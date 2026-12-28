@@ -24,6 +24,15 @@ private let transferSession: URLSession = {
   return URLSession(configuration: cfg)
 }()
 
+/// The live link to the mini PC. It stays open, so it has its own connection and never takes one from the downloads.
+private let liveSession: URLSession = {
+  let cfg = URLSessionConfiguration.ephemeral
+  cfg.timeoutIntervalForRequest = 60 // the mini PC says something every 20 seconds
+  cfg.timeoutIntervalForResource = 7 * 86400
+  cfg.waitsForConnectivity = true
+  return URLSession(configuration: cfg)
+}()
+
 /// Real iOS background URLSession delegate so large RAW transfers continue inside `nsurlsessiond`
 /// when the user leaves the roll screen, switches apps, or locks the device.
 /// Automatically detects environments where `com.apple.nsurlsessiond` XPC is unavailable (e.g. LiveContainer / simulator)
@@ -478,9 +487,9 @@ extension Model {
   static var stamp: Int64 { Int64(Date().timeIntervalSince1970 * 1000) }
 
   /// Everything the mini PC keeps about one roll, except its originals.
-  func rollSyncPayload(_ r: Roll) -> Obj {
+  func rollSyncPayload(_ r: Roll, only: [String]? = nil) -> Obj {
     var photos = Obj()
-    for name in Set(r.saved.keys).union(r.photos.map(\.name)).sorted() {
+    for name in only ?? Set(r.saved.keys).union(r.photos.map(\.name)).sorted() {
       let v = r.saved[name]
       var entry: Obj = [
         "versions": .null, "filmLab": .null,
@@ -498,7 +507,7 @@ extension Model {
       }
       photos[name] = .obj(entry)
     }
-    for (name, t) in r.removed { photos[name] = .obj(["deletedAt": .num(Double(t)), "updatedAt": .num(Double(t))]) }
+    for (name, t) in r.removed where only == nil { photos[name] = .obj(["deletedAt": .num(Double(t)), "updatedAt": .num(Double(t))]) }
     return [
       "id": .str(r.id),
       "name": .str(r.name),
@@ -509,6 +518,16 @@ extension Model {
   }
 
   /// Quietly sends one roll's edits, and any originals the mini PC does not have yet.
+  /// Just these photos, for edits that are still going on: small and quick, also on a long roll. What fails goes with the next full push.
+  @MainActor func pushPhotos(_ r: Roll, _ names: [String]) async {
+    guard canSync, !r.gone, syncable(r.id), !names.isEmpty else { return }
+    let destination = server, body = Data(J.obj(rollSyncPayload(r, only: names)).text.utf8)
+    guard let (code, data) = try? await SyncClient.request(method: "POST", path: "/sync/roll?id=" + enc(r.id) + "&part=1", body: body, timeout: 15),
+          code == 200, server == destination, !r.gone, let merged = try? J(parse: data), merged["id"].string == r.id else { return }
+    // a mini PC from before 3.6 answers with the whole roll, which is fine too
+    applyMergedRoll(r, remote: merged)
+  }
+
   @discardableResult func pushRollToServer(_ r: Roll) -> Task<Bool, Never>? {
     guard canSync, !r.gone, syncable(r.id) else { return nil }
     if let active = r.upload {
@@ -679,21 +698,10 @@ extension Model {
       changedAny = true
       if let p = loaded[name] {
         let before = p.rot
-        let prevFilmLab = p.filmLab
         p.rot = rot
         p.framing = framing
         p.versions = versions
         p.filmLab = filmLab
-        if let fl = filmLab, (fl != prevFilmLab || snap == nil) {
-          let dev = FilmLab.developSettings(for: fl)
-          if !dev.keys.isEmpty {
-            var merged = p.s
-            merged.merge(dev)
-            if let q = fl.print.flatMap(FilmPrint.init(text:)) { q.write(to: &merged) } else if merged[FilmPrint.key] != nil { merged[FilmPrint.key] = "" }
-            p.s = merged
-            p.done = Model.converted(flat(merged["ToneCurvePV2012Red"] ?? .null))
-          }
-        }
         if let snap, snap != p.snap || rot != before {
           p.snap = snap
           p.done = Model.converted(snap)
@@ -704,6 +712,7 @@ extension Model {
         }
       }
     }
+    if remote["partial"].bool == true { cloud.formUnion(r.cloud) } // only some photos were asked for
     if r.cloud != cloud { r.cloud = cloud }
     tally(r)
     if changedAny { writeLocalMetadata(r) }
@@ -960,48 +969,38 @@ extension Model {
     return trouble == nil && !r.gone
   }
 
-  /// Real-time Server-Sent Events listener for instant (<200ms) mid-edit sync between iPad, iPhone & Android.
+  // MARK: live link
+  /// The mini PC tells us at once when another device changed something.
   func startLiveSync() {
-    guard canSync, !Model.testing, liveSyncTask == nil else { return }
+    guard canSync, !Model.testing, !isBackground, liveSyncTask == nil else { return }
     let base = server
-    guard (base.hasPrefix("http://") || base.hasPrefix("https://")), let url = URL(string: base + "/sync/events") else { return }
+    guard let url = URL(string: base + "/sync/events"), url.scheme == "http" || url.scheme == "https" else { return }
     liveSyncTask = Task { @MainActor [weak self] in
-      var backoff: UInt64 = 1_500_000_000
+      var wait: UInt64 = 1, first = true
       while !Task.isCancelled {
-        guard let self, self.canSync, !self.isBackground, self.server == base else { break }
+        guard let self, self.canSync, self.server == base else { return }
         do {
-          var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 3600)
+          var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData)
           req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
           req.setValue(SyncClient.clientId, forHTTPHeaderField: "X-Client-Id")
-          let (bytes, response) = try await transferSession.bytes(for: req)
-          guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw Fail("SSE unavailable") }
+          let (bytes, response) = try await liveSession.bytes(for: req)
+          let code = (response as? HTTPURLResponse)?.statusCode ?? 0
+          if code == 404 { return } // a mini PC from before 3.6: the usual sync still works
+          guard code == 200, !Task.isCancelled else { throw Fail("no live link") }
           self.liveSyncConnected = true
-          backoff = 1_500_000_000
+          wait = 1
+          if !first { self.syncNow() } // what happened while the link was down
+          first = false
           for try await line in bytes.lines {
-            if Task.isCancelled { break }
-            guard line.hasPrefix("data: ") else { continue }
-            let jsonText = String(line.dropFirst(6))
-            guard let evt = try? J(parse: jsonText) else { continue }
-            if evt["sender"].string == SyncClient.clientId { continue }
-            switch evt["type"].string {
-            case "roll":
-              if let id = evt["id"].string, self.syncable(id) { await self.pullSingleRoll(id) }
-            case "preferences":
-              _ = try? await PreferenceSync.sync()
-            case "analyze":
-              if evt["status"].string == "done", let s = evt["summary"].string, !s.isEmpty {
-                self.say(String(s.prefix(120)))
-              }
-            default: break
-            }
+            if Task.isCancelled { return }
+            if line.hasPrefix("data: "), let e = try? J(parse: Data(line.dropFirst(6).utf8)), e["sender"].string != SyncClient.clientId { await self.heard(e) }
           }
         } catch {}
+        if Task.isCancelled { return }
         self.liveSyncConnected = false
-        try? await Task.sleep(nanoseconds: backoff)
-        backoff = min(backoff * 2, 15_000_000_000)
+        try? await Task.sleep(nanoseconds: wait * 1_000_000_000)
+        wait = min(wait * 2, 30)
       }
-      self?.liveSyncConnected = false
-      self?.liveSyncTask = nil
     }
   }
   func stopLiveSync() {
@@ -1009,47 +1008,63 @@ extension Model {
     liveSyncTask = nil
     liveSyncConnected = false
   }
-  @MainActor func pullSingleRoll(_ id: String) async {
-    guard canSync, syncable(id), let (code, data) = try? await SyncClient.request(path: "/sync/roll?id=" + enc(id), timeout: 15),
-          code == 200, let merged = try? J(parse: data), merged["id"].string == id else { return }
-    if let r = rolls.first(where: { $0.id == id }) {
-      applyMergedRoll(r, remote: merged)
-    } else {
-      let r = Roll(id, merged["name"].string ?? id)
-      applyMergedRoll(r, remote: merged)
-      rolls.append(r)
-      writeLocalMetadata(r)
-      sortRolls()
+  @MainActor private func heard(_ e: J) async {
+    guard let type = e["type"].string else { return }
+    if type == "preferences" { _ = try? await PreferenceSync.sync(); return }
+    guard let id = e["id"].string, syncable(id) else { return }
+    switch type {
+    case "roll": await pullRoll(id, photos: (e["photos"].array ?? []).compactMap(\.string))
+    case "sensorcal": if let r = rolls.first(where: { $0.id == id }) { fetchCalibration(r) }
+    case "analyze": if analysing.contains(id), e["status"].string != "running", let r = rolls.first(where: { $0.id == id }) { analysing.remove(id); showAnalysis(r) }
+    default: break
     }
   }
-  /// Runs per-roll native sensor/dust calibration or optional Neon/Astra/Opus CLI analysis on the Mini PC.
+  /// photos: only these, when the mini PC says which ones changed
+  @MainActor func pullRoll(_ id: String, photos: [String] = []) async {
+    let known = rolls.first { $0.id == id }
+    let some = known == nil ? "" : photos.map { "&photo=" + enc($0) }.joined()
+    guard canSync, let (code, data) = try? await SyncClient.request(path: "/sync/roll?id=" + enc(id) + some, timeout: 20),
+          code == 200, let merged = try? J(parse: data), merged["id"].string == id else { return }
+    if known == nil || merged["deletedAt"].number != nil { await syncAll(); return } // new and deleted rolls: the full sync knows what to do
+    if let known { applyMergedRoll(known, remote: merged) }
+  }
+
+  // MARK: measurements of a roll
+  /// Sensor dust and faulty pixels the mini PC measured. Raw files read from now on are corrected (nr_cal_dir), also without a connection.
+  func fetchCalibration(_ r: Roll) {
+    guard canSync, !Model.testing, syncable(r.id) else { return }
+    Task { @MainActor in
+      guard let (code, data) = try? await SyncClient.request(path: "/sync/sensorcal?id=" + enc(r.id), timeout: 15), code == 200, data.starts(with: Data("NRCAL 2 ".utf8)) else { return }
+      let file = URL(fileURLWithPath: Model.dir("d/cal/" + r.id + ".cal"))
+      guard (try? Data(contentsOf: file)) != data else { return }
+      try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+      guard (try? data.write(to: file, options: .atomic)) != nil else { return }
+      // small pictures made before are read again the next time the roll is loaded
+      for p in r.photos { for e in [".json", ".s", ".t"] { try? FileManager.default.removeItem(atPath: p.src.cache + e) } }
+    }
+  }
+  /// native: our own measurements. The others also ask Neon, Astra or Opus on the mini PC what they make of the numbers.
   func runRollAnalysis(_ r: Roll, engine: String) {
     guard canSync, syncable(r.id) else { say("Connect to your mini PC first"); return }
     Task { @MainActor in
       do {
-        let (code, data) = try await SyncClient.request(method: "POST", path: "/sync/analyze?id=\(enc(r.id))&engine=\(enc(engine))", body: Data(), timeout: 20)
-        if code == 202 || code == 200 {
-          say(engine == "native" ? "Running native sensor calibration for \(r.name)…" : "Queued \(engine.uppercased()) analysis for \(r.name)…")
-        } else {
-          let err = (try? J(parse: data))?["error"].string ?? "Error \(code)"
-          say(err)
-        }
-      } catch {
-        say(error.localizedDescription)
-      }
+        let (code, data) = try await SyncClient.request(method: "POST", path: "/sync/analyze?id=\(enc(r.id))&engine=\(engine)", body: Data(), timeout: 20)
+        guard code == 202 else { say((try? J(parse: data))?["error"].string ?? "The mini PC could not start it (\(code))"); return }
+        analysing.insert(r.id)
+        say("Analysing \(r.name) on the mini PC. The result appears here when it is ready.")
+      } catch { say(error.localizedDescription) }
     }
   }
-  func checkRollAnalysis(_ r: Roll) {
+  func showAnalysis(_ r: Roll) {
     guard canSync, syncable(r.id) else { say("Connect to your mini PC first"); return }
     Task { @MainActor in
-      do {
-        let (code, data) = try await SyncClient.request(path: "/sync/analyze?id=" + enc(r.id), timeout: 15)
-        guard code == 200, let j = try? J(parse: data) else { say("No analysis run for \(r.name) yet"); return }
-        let st = j["status"].string ?? "unknown", eng = (j["engine"].string ?? "native").uppercased()
-        if st == "done", let sum = j["summary"].string, !sum.isEmpty { say(String(sum.prefix(160))) }
-        else if st == "error", let err = j["error"].string { say("\(eng) error: \(err)") }
-        else { say("\(eng) analysis for \(r.name): \(st)…") }
-      } catch { say(error.localizedDescription) }
+      guard let (code, data) = try? await SyncClient.request(path: "/sync/analyze?id=" + enc(r.id), timeout: 15) else { say("The mini PC cannot be reached"); return }
+      guard code == 200, let j = try? J(parse: data) else { say("\(r.name) was not analysed yet"); return }
+      switch j["status"].string {
+      case "running": analysing.insert(r.id); say("Still working on \(r.name)…")
+      case "done": ask(r.name, j["summary"].string ?? "", [("OK", false, {})])
+      default: ask("Analysis did not finish", [j["summary"].string, j["error"].string].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n"), [("OK", false, {})])
+      }
     }
   }
 

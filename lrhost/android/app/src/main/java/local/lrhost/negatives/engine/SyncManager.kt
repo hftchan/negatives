@@ -1,15 +1,14 @@
 package local.lrhost.negatives.engine
 
-import java.io.BufferedReader
 import java.io.File
 import java.io.FileOutputStream
-import java.io.InputStreamReader
 import java.util.Base64
 import java.util.UUID
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.Job
-import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -52,38 +51,30 @@ object SyncClient {
             }
         }
 
-    /** Real-time Server-Sent Events stream from Mini PC (/sync/events) with immediate cancellation support. */
-    suspend fun streamEvents(onConnected: (Boolean) -> Unit, onEvent: suspend (JSONObject) -> Unit) =
+    /** The live link to the mini PC. Returns when it closes; false when this mini PC does not have one. */
+    suspend fun streamEvents(onConnected: suspend () -> Unit, onEvent: suspend (JSONObject) -> Unit): Boolean =
         withContext(Dispatchers.IO) {
-            val base = baseUrl()
-            if (!base.startsWith("http://") && !base.startsWith("https://")) return@withContext
-            val req = Request.Builder()
-                .url("$base/sync/events")
-                .header("Accept", "text/event-stream")
-                .header("Cache-Control", "no-cache")
-                .header("X-Client-Id", clientId)
-                .get()
-                .build()
+            val req = Request.Builder().url(baseUrl() + "/sync/events").header("Accept", "text/event-stream")
+                .header("Cache-Control", "no-cache").header("X-Client-Id", clientId).get().build()
             val call = NativeBridge.sseClient.newCall(req)
-            val handle = currentCoroutineContext()[Job]?.invokeOnCompletion { call.cancel() }
-            try {
-                call.execute().use { resp ->
-                    if (resp.code != 200) error("SSE HTTP ${resp.code}")
-                    val stream = resp.body?.byteStream() ?: error("Empty SSE stream")
-                    onConnected(true)
-                    BufferedReader(InputStreamReader(stream, Charsets.UTF_8)).use { reader ->
-                        while (currentCoroutineContext().isActive) {
-                            val line = reader.readLine() ?: break
+            coroutineScope {
+                // reading blocks its thread: closing the connection is what ends it when we are told to stop
+                val stop = launch { try { awaitCancellation() } finally { call.cancel() } }
+                try {
+                    call.execute().use { resp ->
+                        if (resp.code == 404) return@coroutineScope false
+                        if (resp.code != 200) error("HTTP ${resp.code}")
+                        val lines = resp.body?.source() ?: error("No live link")
+                        onConnected()
+                        while (isActive) {
+                            val line = lines.readUtf8Line() ?: break
                             if (!line.startsWith("data: ")) continue
-                            val evt = runCatching { JSONObject(line.substring(6)) }.getOrNull() ?: continue
-                            if (evt.optString("sender") == clientId) continue
-                            onEvent(evt)
+                            val e = runCatching { JSONObject(line.substring(6)) }.getOrNull() ?: continue
+                            if (e.optString("sender") != clientId) onEvent(e)
                         }
                     }
-                }
-            } finally {
-                handle?.dispose()
-                onConnected(false)
+                    true
+                } finally { stop.cancel() }
             }
         }
 

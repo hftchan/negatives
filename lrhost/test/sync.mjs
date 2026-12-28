@@ -192,6 +192,30 @@ test('previews, deleted photos and the trash', { timeout: 15000 }, async t => {
   });
   assert.equal(postRes.status, 200);
   gotSyncEvt = await readUntil(o => o.type === 'roll' && o.id === 'live1');
+  // an edit that is still going on: only its photo travels, both ways
+  const send = (body, q = '') => fetch(at + 'roll?id=live1' + q, { method: 'POST', headers: { 'X-Client-Id': 'phone-1' }, body: JSON.stringify({ id: 'live1', ...body }) }).then(r => r.json());
+  await send({ updatedAt: 101, photos: { 'B.RAF': { updatedAt: 101, snap: 'b' } } });
+  buf = '';
+  const answer = await send({ updatedAt: 102, photos: { 'A.RAF': { updatedAt: 102, snap: 'mid' } } }, '&part=1');
+  assert.equal(answer.partial, true);
+  assert.deepEqual(Object.keys(answer.photos), ['A.RAF']);
+  const news = await readUntil(o => o.type === 'roll' && o.updatedAt === 102);
+  assert.deepEqual(news.photos, ['A.RAF']);
+  const some = await get('roll?id=live1&photo=A.RAF&photo=none');
+  assert.equal(some.partial, true);
+  assert.deepEqual(Object.keys(some.photos), ['A.RAF']);
+  assert.equal(some.photos['A.RAF'].snap, 'mid');
+  // the same again is not news, and an older edit changes nothing
+  buf = '';
+  await send({ updatedAt: 102, photos: { 'A.RAF': { updatedAt: 102, snap: 'mid' } } });
+  await send({ updatedAt: 90, photos: { 'A.RAF': { updatedAt: 90, snap: 'late' } } });
+  await send({ updatedAt: 103, photos: { 'B.RAF': { updatedAt: 103, snap: 'c' } } });
+  assert.deepEqual((await readUntil(o => o.type === 'roll')).photos, ['B.RAF']);
+  assert.equal((await get('roll?id=live1')).photos['A.RAF'].snap, 'mid');
+  // analysis: refuses what it does not know, and says so when there is nothing to measure
+  assert.equal((await fetch(at + 'analyze?id=live1&engine=rm', { method: 'POST' })).status, 400);
+  assert.equal((await fetch(at + 'analyze?id=live1', { method: 'POST' })).status, 404);
+  assert.equal((await fetch(at + 'sensorcal?id=live1')).status, 404);
   ac.abort();
   assert.equal(gotSyncEvt?.sender, 'phone-1');
   const single = await get('roll?id=live1');

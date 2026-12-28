@@ -1,5 +1,6 @@
 @echo off
 rem Drag RAF scans onto this file. Each becomes a 16-bit TIFF next to the original, which is not changed.
+rem A file roll.cal from the mini PC in the same folder also takes out the dust on the sensor.
 if "%~1"=="" (
   echo Drag one or more RAF files onto this file to develop them.
   pause
@@ -8,7 +9,9 @@ if "%~1"=="" (
 :next
 if "%~1"=="" goto done
 echo Developing %~nx1
-"%~dp0NegativesCLI-win64.exe" develop "%~f1" "%~dpn1.tif" --ca --dust 0.7
+set "SENSOR="
+if exist "%~dp1roll.cal" set SENSOR=--sensor "%~dp1roll.cal"
+"%~dp0NegativesCLI-win64.exe" develop "%~f1" "%~dpn1.tif" --ca --dust 0.7 %SENSOR%
 shift
 goto next
 :done

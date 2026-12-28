@@ -234,30 +234,16 @@ static int run_self_test(void) {
     fprintf(stderr, "FAIL: nr_hot_roll expected 1 at %d got %d (%d)\n", 40 * W + 60, hn, hn > 0 ? hat[0] : -1);
     return 1;
   }
-  /* Per-roll stationary sensor dust & persistent hot-pixel calibration test */
-  NRSensorRoll *sr = nr_sensor_roll_begin(W, H);
-  for (int k = 0; k < 4; k++) nr_sensor_roll_add(sr, &S);
-  NRSensorCal cal;
-  if (!nr_sensor_roll_finish(sr, &cal)) {
-    nr_sensor_roll_free(sr);
-    fprintf(stderr, "FAIL: nr_sensor_roll_finish\n");
-    return 1;
-  }
-  nr_sensor_roll_free(sr);
-  if (cal.hot_n != 1 || cal.hot_at[0] != 40 * W + 60 || !nr_sensor_cal_apply(&S, &cal, raw)) {
-    nr_sensor_cal_free(&cal);
-    fprintf(stderr, "FAIL: nr_sensor_cal expected 1 hot pixel at %d got %d\n", 40 * W + 60, cal.hot_n);
-    return 1;
-  }
-  float want_hot = 1022.f + lv[base[40 % 6][60 % 6]];
-  if (fabsf((float)raw[40 * W + 60] - want_hot) > 3.f) {
-    nr_sensor_cal_free(&cal);
-    fprintf(stderr, "FAIL: nr_sensor_cal_apply hot pixel not fixed: got %u want %.0f\n", raw[40 * W + 60], want_hot);
-    return 1;
-  }
-  nr_sensor_cal_free(&cal);
+  /* Dust and faulty pixels measured from the roll (sensorcal text) */
+  char text[400]; int spots = 0, pixels = 0, n = snprintf(text, sizeof text, "NRCAL 2 %d %d\nH 60 40 1\nS 4 3 5 5", W, H);
+  for (int k = 0; k < 25; k++) n += snprintf(text + n, sizeof text - n, " %d", k % 5 % 4 && k / 5 % 4 ? 500 : 0);
+  snprintf(text + n, sizeof text - n, "\n");
+  for (int y = 24; y < 42; y++) for (int x = 30; x < 48; x++) { int i = y * W + x; raw[i] = (uint16_t)(1022.f + (raw[i] - 1022.f) * expf(-.05f)); }
+  if (!nr_cal_apply(&S, raw, text, &spots, &pixels) || pixels != 1 || spots != 1) { fprintf(stderr, "FAIL: nr_cal_apply %d spots %d pixels\n", spots, pixels); return 1; }
+  if (fabsf((float)raw[40 * W + 60] - 1022.f - lv[base[40 % 6][60 % 6]]) > 3.f || fabsf((float)raw[30 * W + 38] - 1022.f - lv[base[0][38 % 6]]) > .02f * lv[base[0][38 % 6]]) {
+    fprintf(stderr, "FAIL: nr_cal_apply left %u and %u\n", raw[40 * W + 60], raw[30 * W + 38]); return 1; }
   free(raw); free(dem);
-  printf("PASS X-Trans adaptive HaloGuard, nr_chroma_guided, nr_hot_roll, nr_sensor_roll, nr_dust_repair\n");
+  printf("PASS X-Trans adaptive HaloGuard, nr_chroma_guided, nr_hot_roll, nr_cal_apply, nr_dust_repair\n");
 
   double bw = nr_bench_memcpy(32u << 20, 8);
   printf("PASS Hardware check: nr_cores=%d, memcpy=%.1f GB/s\n", nr_cores, bw);
@@ -286,6 +272,7 @@ static float number(const char *arg, float lo, float hi, int integer) {
   return x;
 }
 
+static char *sensor_cal; /* measurements of the roll (sensorcal text), or none */
 static int develop_one(const char *in_path, const char *out_path, int look, int style,
                        float detail, int do_ca, int do_flat, float dust_str, int force_bw,
                        int has_exp, float exposure, int has_con, float contrast, int bits) {
@@ -293,6 +280,11 @@ static int develop_one(const char *in_path, const char *out_path, int look, int 
   double t0 = now_ms();
   NRRaw *raw = nr_raw_open(in_path, jbuf, sizeof(jbuf));
   if (!raw) { fprintf(stderr, "Error opening %s: %s\n", in_path, jbuf); return 1; }
+  if (sensor_cal) {
+    int spots, pixels;
+    if (nr_raw_calibrate(raw, sensor_cal, &spots, &pixels)) printf("Sensor: %d dust spots and %d faulty pixels corrected\n", spots, pixels);
+    else fprintf(stderr, "The sensor measurements do not fit this camera and were not used.\n");
+  }
 
   NRSensor S;
   int w = 0, h = 0;
@@ -435,7 +427,8 @@ int main(int argc, char **argv) {
            "Usage:\n"
            "  negatives-cli --self-test\n"
            "  negatives-cli develop <in.raf> <out.tif|out.ppm> [--look accurate|kodak|fuji] [--style 0..9]\n"
-           "                        [--detail 0..100] [--ca] [--flat] [--dust 0..1] [--bw] [--exposure EV] [--contrast -1..1] [--bits 8|16]\n");
+           "                        [--detail 0..100] [--ca] [--flat] [--dust 0..1] [--bw] [--exposure EV] [--contrast -1..1] [--bits 8|16]\n"
+           "                        [--sensor roll.cal]   sensor dust and faulty pixels the mini PC measured for this roll\n");
     return 0;
   }
   if (!strcmp(argv[1], "--self-test")) return run_self_test();
@@ -458,6 +451,11 @@ int main(int argc, char **argv) {
       else if (!strcmp(argv[i], "--flat")) do_flat = 1;
       else if (!strcmp(argv[i], "--dust") && i + 1 < argc) dust = number(argv[++i], 0, 1, 0);
       else if (!strcmp(argv[i], "--bw")) force_bw = 1;
+      else if (!strcmp(argv[i], "--sensor") && i + 1 < argc) {
+        FILE *f = fopen(argv[++i], "rb"); size_t n = 0;
+        if (!f || !(sensor_cal = (char *)calloc(1, 1u << 20)) || !(n = fread(sensor_cal, 1, (1u << 20) - 1, f))) { fprintf(stderr, "Cannot read %s\n", argv[i]); return 2; }
+        fclose(f);
+      }
       else if (!strcmp(argv[i], "--exposure") && i + 1 < argc) { exposure = number(argv[++i], -2, 2, 0); has_exp = 1; }
       else if (!strcmp(argv[i], "--contrast") && i + 1 < argc) { contrast = number(argv[++i], -1, 1, 0); has_con = 1; }
       else if (!strcmp(argv[i], "--bits") && i + 1 < argc) {

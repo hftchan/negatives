@@ -93,11 +93,11 @@ fun RollScreen(
                                 DropdownMenuItem(text = { Text("Rotate All") }, leadingIcon = { Icon(Icons.Default.RotateRight, null) }, onClick = { showMore = false; state.rotatePhotos(roll.photos.toList()) })
                                 if (state.canSync) {
                                     HorizontalDivider()
-                                    DropdownMenuItem(text = { Text("Native Sensor & Dust Cal") }, leadingIcon = { Icon(Icons.Default.Memory, null) }, onClick = { showMore = false; state.runRollAnalysis(roll, "native") })
-                                    DropdownMenuItem(text = { Text("Deep Review · Neon CLI") }, leadingIcon = { Icon(Icons.Default.AutoAwesome, null) }, onClick = { showMore = false; state.runRollAnalysis(roll, "neon") })
-                                    DropdownMenuItem(text = { Text("Deep Review · Astra") }, leadingIcon = { Icon(Icons.Default.AutoAwesome, null) }, onClick = { showMore = false; state.runRollAnalysis(roll, "astra") })
-                                    DropdownMenuItem(text = { Text("Deep Review · Opus") }, leadingIcon = { Icon(Icons.Default.AutoAwesome, null) }, onClick = { showMore = false; state.runRollAnalysis(roll, "opus") })
-                                    DropdownMenuItem(text = { Text("Check Analysis Status") }, leadingIcon = { Icon(Icons.Default.Info, null) }, onClick = { showMore = false; state.checkRollAnalysis(roll) })
+                                    DropdownMenuItem(text = { Text("Sensor Dust and Exposure") }, leadingIcon = { Icon(Icons.Default.Memory, null) }, onClick = { showMore = false; state.runRollAnalysis(roll, "native") })
+                                    DropdownMenuItem(text = { Text("Ask Neon") }, leadingIcon = { Icon(Icons.Default.AutoAwesome, null) }, onClick = { showMore = false; state.runRollAnalysis(roll, "neon") })
+                                    DropdownMenuItem(text = { Text("Ask Astra") }, leadingIcon = { Icon(Icons.Default.AutoAwesome, null) }, onClick = { showMore = false; state.runRollAnalysis(roll, "astra") })
+                                    DropdownMenuItem(text = { Text("Ask Opus") }, leadingIcon = { Icon(Icons.Default.AutoAwesome, null) }, onClick = { showMore = false; state.runRollAnalysis(roll, "opus") })
+                                    DropdownMenuItem(text = { Text("Show Analysis") }, leadingIcon = { Icon(Icons.Default.Info, null) }, onClick = { showMore = false; state.showAnalysis(roll) })
                                     HorizontalDivider()
                                 }
                                 if (roll.photos.isNotEmpty() && roll.cloud.isNotEmpty()) {

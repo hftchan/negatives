@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 extern "C" int lj_image(const uint16_t *src, int pitch, int w, int h, int tw, int th, uint8_t *out, int cap, uint32_t *sizes);
@@ -16,6 +17,16 @@ struct NRRaw { Raw R; uint16_t *full = 0; int full_best = -1; ~NRRaw() { free(fu
 static std::string js(const char *s) { std::string o; for (; *s; s++) { unsigned char c = *s; if (c == '"' || c == '\\') { o += '\\'; o += c; } else if (c >= 32 && c < 127) o += c; } return o; }
 static void pattern(Raw &R, int &P, unsigned char col[6][6], unsigned blk[6][6]) { auto &p = R.imgdata.idata; auto &c = R.imgdata.color; P = p.filters == 9 ? 6 : 2; unsigned bw = c.cblack[5], bh = c.cblack[4]; for (int y = 0; y < P; y++) for (int x = 0; x < P; x++) { int f = P == 6 ? p.xtrans[y][x] : R.COLOR(y, x); col[y][x] = f == 3 ? 1 : f; blk[y][x] = c.black + c.cblack[f] + (bw && bh ? c.cblack[6 + (y % bh) * bw + x % bw] : 0); } }
 static void inset_crop(Raw &R, int in[4]) { auto &s = R.imgdata.sizes; auto &p = R.imgdata.idata; auto &q = s.raw_inset_crops[0]; const ushort *g = p.dng_version ? R.area() : 0; in[0] = q.cleft - s.left_margin; in[1] = q.ctop - s.top_margin; in[2] = q.cwidth; in[3] = q.cheight; if (g) for (int i = 0; i < 4; i++) in[i] = g[i]; if (!(in[0] >= 0 && in[1] >= 0 && in[2] > 0 && in[3] > 0 && in[0] + in[2] <= s.width && in[1] + in[3] <= s.height)) { in[0] = in[1] = 0; in[2] = s.width; in[3] = s.height; } }
+/** Where the measurements of the rolls are kept: <dir>/<roll>.cal, the roll being the folder the photo is in. */
+static std::mutex cal_lock; static std::string cal_dir;
+void nr_cal_dir(const char *dir) { std::lock_guard<std::mutex> l(cal_lock); cal_dir = dir ? dir : ""; }
+static std::string slurp(const std::string &f) { std::string t; if (FILE *i = fopen(f.c_str(), "rb")) { char b[8192]; size_t n; while (t.size() < (1u << 20) && (n = fread(b, 1, sizeof b, i)) > 0) t.append(b, n); fclose(i); } return t; }
+int nr_raw_calibrate(NRRaw *H, const char *text, int *spots, int *pixels) { NRSensor S; return nr_raw_sensor(H, &S) && nr_cal_apply(&S, const_cast<uint16_t *>(S.raw), text, spots, pixels); }
+static void calibrate(NRRaw *H, const std::string &path) {
+  std::string dir; { std::lock_guard<std::mutex> l(cal_lock); dir = cal_dir; } if (dir.empty()) return;
+  size_t b = path.find_last_of("/\\"); if (b == std::string::npos || !b) return; size_t a = path.find_last_of("/\\", b - 1); a = a == std::string::npos ? 0 : a + 1;
+  std::string t = slurp(dir + "/" + path.substr(a, b - a) + ".cal"); if (!t.empty()) nr_raw_calibrate(H, t.c_str(), 0, 0); }
+
 NRRaw *nr_raw_open(const char *path, char *json, int cap) {
   auto h = std::make_unique<NRRaw>(); Raw &R = h->R; int e = R.open_file(path); if (!e) e = R.unpack(); if (e) { snprintf(json, cap, "{\"error\":\"%s\"}", libraw_strerror(e)); return 0; }
   auto &s = R.imgdata.sizes; auto &c = R.imgdata.color; auto &p = R.imgdata.idata; auto &o = R.imgdata.other; if (!R.imgdata.rawdata.raw_image) { snprintf(json, cap, "{\"error\":\"This is a processed raw (such as ProRAW). Use a plain Bayer raw file\"}"); return 0; }
@@ -25,6 +36,7 @@ NRRaw *nr_raw_open(const char *path, char *json, int cap) {
   std::string cm; char tb[64]; for (int i = 0; i < 3; i++) for (int j = 0; j < 3; j++) { snprintf(tb, sizeof tb, "%.6g", c.cam_xyz[i][j]); cm += (cm.empty() ? "" : ",") + std::string(tb); }
   snprintf(json, cap, "{\"make\":\"%s\",\"model\":\"%s\",\"width\":%d,\"height\":%d,\"left\":%d,\"top\":%d,\"pitch\":%d,\"period\":%d,\"cfa\":[%s],\"black\":[%s],\"white\":%u,\"wb\":[%.9g,%.9g,%.9g],\"cam_xyz\":[%s],\"flip\":%d,\"crop\":[%d,%d,%d,%d],\"iso\":%g,\"shutter\":%.9g,\"aperture\":%g,\"focal\":%g,\"time\":%lld,\"lens\":\"%s\"}",
     js(p.make).c_str(), js(p.model).c_str(), s.width, s.height, s.left_margin, s.top_margin, s.raw_pitch / 2, P, a.c_str(), b.c_str(), c.maximum, c.cam_mul[0], c.cam_mul[1], c.cam_mul[2], cm.c_str(), s.flip, in[0], in[1], in[2], in[3], o.iso_speed, o.shutter, o.aperture, o.focal_len, (long long)o.timestamp, js(R.imgdata.lens.Lens).c_str());
+  calibrate(h.get(), path);
   return h.release(); }
 
 int nr_raw_sensor(NRRaw *H, NRSensor *out) {

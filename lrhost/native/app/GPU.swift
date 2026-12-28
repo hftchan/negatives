@@ -167,6 +167,8 @@ final class GPU { static let shared = GPU(); let dev: MTLDevice, queue: MTLComma
 
 /// Zoom and position of the picture on the screen. z & o are @ObservationIgnored so 120 Hz pinch/pan NEVER invalidates SwiftUI view trees!
 @Observable final class Viewport { static let shared = Viewport(); var sharp = 0; @ObservationIgnored var z = 1.0; @ObservationIgnored var o = CGPoint.zero; var size = CGSize.zero; var cropping = false; var draft: CGRect?; var adjustment = Framing()
+  /// every picture that shows this part: two when a comparison is linked
+  @ObservationIgnored let canvases = NSHashTable<Canvas>.weakObjects()
   /// the part of the photo that is shown, and where (points)
   func place(_ p: Photo) -> (src: CGRect, at: CGRect) { let src = draft ?? (cropping ? CGRect(x: 0, y: 0, width: 1, height: 1) : p.crop), pad = cropping ? 28.0 : 0; guard let h = p.shot, size.width > 2 * pad, size.height > 2 * pad else { return (src, .zero) }; let w = src.width * Double(h.w), k = src.height * Double(h.h), (iw, ih) = p.rot & 1 == 1 ? (k, w) : (w, k), f = min((size.width - 2 * pad) / iw, (size.height - 2 * pad) / ih) * z; return (src, CGRect(x: (size.width - iw * f) / 2 + o.x, y: (size.height - ih * f) / 2 + o.y, width: iw * f, height: ih * f)) }
   func reset() { z = 1; o = .zero; cropping = false; draft = nil; adjustment = Framing() }
@@ -196,7 +198,10 @@ final class Canvas: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate { priv
     if let ml = layer as? CAMetalLayer { ml.colorspace = CGColorSpace(name: CGColorSpace.displayP3); ml.maximumDrawableCount = 3; ml.presentsWithTransaction = false }
     clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1); isPaused = true; enableSetNeedsDisplay = false; delegate = self; presentsWithTransaction = false; preferredFramesPerSecond = 120; isMultipleTouchEnabled = true; isAccessibilityElement = true; accessibilityIdentifier = "preview"
     let a = UIPinchGestureRecognizer(target: self, action: #selector(pinch)), b = UIPanGestureRecognizer(target: self, action: #selector(drag)), d = UITapGestureRecognizer(target: self, action: #selector(double)), t = UITapGestureRecognizer(target: self, action: #selector(tap)), h = UILongPressGestureRecognizer(target: self, action: #selector(press)); h.minimumPressDuration = 0.35; d.numberOfTapsRequired = 2; t.require(toFail: d); for g in [a, b, d, t, h] { g.delegate = self; addGestureRecognizer(g) }; pan = b
+    v.canvases.add(self)
     NotificationCenter.default.addObserver(self, selector: #selector(redraw), name: .redraw, object: nil) }
+  /// after a zoom or a pan: this picture and the one linked to it
+  private func moved() { drawNow(); for c in port.canvases.allObjects where c !== self { c.drawNow(); c.want() } }
   @objc private func redraw(_ notification: Notification) {
     if let changed = notification.object as? Photo {
       if changed === photo { drawIfNeeded() }
@@ -309,10 +314,10 @@ final class Canvas: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate { priv
 
   func mtkView(_ v: MTKView, drawableSizeWillChange s: CGSize) { drawNow() }
   func draw(in v: MTKView) { guard UIApplication.shared.applicationState != .background, bounds.width > 0 else { return }; let a = port.place(photo), W = bounds.width, H = bounds.height; GPU.shared?.draw(self, photo.id, bare ? photo.shot.map { Plan($0.profile, $0.neutral, photo.s.only(["WhiteBalance", "Temperature", "Tint"]), nil) } : Model.shared.plan(photo), a.src, photo.rot, CGRect(x: a.at.minX / W, y: a.at.minY / H, width: a.at.width / W, height: a.at.height / H), framing: port.framing(photo), aspect: a.at.width / max(1, a.at.height)); if port.z > 1.2 || lastSig?.level == 0 { want() } }
-  @objc private func pinch(_ g: UIPinchGestureRecognizer) { if port.cropping { return }; port.zoom(photo, g.location(in: self), g.scale); g.scale = 1; drawNow() }
-  @objc private func drag(_ g: UIPanGestureRecognizer) { if port.cropping { return }; let t = g.translation(in: self); if port.z > 1 || g.numberOfTouches > 1 { port.o.x += t.x; port.o.y += t.y; g.setTranslation(.zero, in: self); port.clamp(photo); drawNow() } else if g.state == .ended, abs(t.x) > 50, abs(t.x) > 1.5 * abs(t.y) { swiped?(t.x < 0 ? 1 : -1) } }
+  @objc private func pinch(_ g: UIPinchGestureRecognizer) { if port.cropping { return }; port.zoom(photo, g.location(in: self), g.scale); g.scale = 1; moved() }
+  @objc private func drag(_ g: UIPanGestureRecognizer) { if port.cropping { return }; let t = g.translation(in: self); if port.z > 1 || g.numberOfTouches > 1 { port.o.x += t.x; port.o.y += t.y; g.setTranslation(.zero, in: self); port.clamp(photo); moved() } else if g.state == .ended, abs(t.x) > 50, abs(t.x) > 1.5 * abs(t.y) { swiped?(t.x < 0 ? 1 : -1) } }
   @objc private func double(_ g: UITapGestureRecognizer) { if port.cropping || tapped != nil { return }; let at = g.location(in: self), from = port.z, to = from > 1 ? 1 : 3.0; animate(from, to, at) }
-  private func animate(_ a: Double, _ b: Double, _ at: CGPoint) { let t0 = CACurrentMediaTime(); let l = Link { [weak self] in guard let self else { return false }; let k = min(1, (CACurrentMediaTime() - t0) / 0.22), e = 1 - pow(1 - k, 3), z = a + (b - a) * e; port.zoom(photo, at, z / port.z); drawNow(); return k < 1 }; l.start() }
+  private func animate(_ a: Double, _ b: Double, _ at: CGPoint) { let t0 = CACurrentMediaTime(); let l = Link { [weak self] in guard let self else { return false }; let k = min(1, (CACurrentMediaTime() - t0) / 0.22), e = 1 - pow(1 - k, 3), z = a + (b - a) * e; port.zoom(photo, at, z / port.z); moved(); return k < 1 }; l.start() }
   /// hold to see the negative
   @objc private func press(_ g: UILongPressGestureRecognizer) { if port.cropping || tapped != nil { return }; if g.state == .began { hold?(true) } else if g.state == .ended || g.state == .cancelled { hold?(false) } }
   @objc private func tap(_ g: UITapGestureRecognizer) { let q = g.location(in: self), a = port.place(photo).at, u = (q.x - a.minX) / a.width, v = (q.y - a.minY) / a.height; if let f = tapped, a.contains(q) { let c = port.place(photo).src, sample = port.framing(photo).mapping(aspect: a.width / a.height).sample(u, v), s = Viewport.toSensor(sample.0, sample.1, photo.rot); f(CGPoint(x: c.minX + s.x * c.width, y: c.minY + s.y * c.height)) } } }

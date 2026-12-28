@@ -102,7 +102,7 @@ struct EditorView: View {
       layout {
         if let ref = reference, tool == .none {
           Preview(photo: ref, view: syncZoom ? port : referencePort)
-            .id(ObjectIdentifier(ref))
+            .id("\(ObjectIdentifier(ref)) \(syncZoom)") // a picture keeps the part it was made with
             .frame(maxWidth: .infinity, maxHeight: .infinity)
             .clipped()
             .overlay(alignment: .topLeading) { badge("A  ·  " + referenceLabel) }

@@ -14,6 +14,8 @@ import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.layout.*
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -130,11 +132,11 @@ class MainActivity : ComponentActivity() {
                         AlertDialog(
                             onDismissRequest = { state.askDialog = null },
                             title = { Text(ask.title) },
-                            text = { Text(ask.text) },
+                            text = { Text(ask.text, Modifier.verticalScroll(rememberScrollState())) },
                             confirmButton = {
                                 val first = ask.buttons.firstOrNull()
                                 if (first != null) {
-                                    Button(onClick = { state.engine?.answerAsk(ask.id, first.second); state.askDialog = null }) { Text(first.first) }
+                                    Button(onClick = { if (ask.id.isNotEmpty()) state.engine?.answerAsk(ask.id, first.second); state.askDialog = null }) { Text(first.first) }
                                 }
                             },
                             dismissButton = {

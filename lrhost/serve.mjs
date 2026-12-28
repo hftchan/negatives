@@ -2,12 +2,12 @@
 // node serve.mjs config.json : serves your plug-in, camera profiles, film looks, and cross-device roll/edit sync.
 // Private listener binds to cfg.host:cfg.port (Tailnet/localhost).
 // Optional public listener (cfg.publicPort on 127.0.0.1, for Tailscale Funnel) requires a secret /<token>/ path prefix.
+import { analysis, ENGINES } from './analyze.mjs';
 import http from 'node:http';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import zlib from 'node:zlib';
-import { spawn } from 'node:child_process';
 import { randomUUID, randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 import { pack } from './pack.mjs';
 import { positivePreview } from './preview.mjs';
@@ -38,12 +38,13 @@ const syncDir = cfg.sync || path.join(stateDir, 'sync');
 const rollsDir = path.join(syncDir, 'rolls');
 fs.mkdirSync(rollsDir, { recursive: true });
 
-// ---- Real-time SSE Live Sync Bus + Per-Roll Native / AI Analysis Queue ----
+// ---- Live link to the devices (server-sent events) ----
 const sseClients = new Set();
-const activeJobs = new Map(); // rollId -> job status
 function broadcastSync(evt) {
   const line = `event: sync\ndata: ${JSON.stringify(evt)}\n\n`;
   for (const res of sseClients) {
+    // a device that stopped listening without saying so: let it connect again instead of piling up
+    if (res.writableLength > 1e6) { sseClients.delete(res); res.destroy(); continue; }
     try { res.write(line); } catch { sseClients.delete(res); }
   }
 }
@@ -53,89 +54,6 @@ setInterval(() => {
   }
 }, 20000).unref();
 
-const toolsDir = new URL('./tools/', import.meta.url).pathname;
-const cachedPy = path.join(os.homedir(), '.cache', 'lr-work', 'flab', 'v', 'bin', 'python');
-const pyBin = cfg.python || (fs.existsSync(cachedPy) ? cachedPy : 'python3');
-
-function startRollAnalysis(id, engine) {
-  const { dir, rawDir } = rollPaths(id);
-  if (!fs.existsSync(rawDir)) return { ok: false, error: 'Roll has no RAW files on Mini PC yet.' };
-  const cur = activeJobs.get(id);
-  if (cur && cur.status === 'running') return { ok: true, job: cur };
-
-  const jobFile = path.join(dir, 'analysis-job.json');
-  const job = { id, engine, status: 'running', startedAt: Date.now(), finishedAt: null, summary: '', error: null };
-  const saveJob = () => {
-    try {
-      fs.writeFileSync(jobFile + '.tmp', JSON.stringify(job, null, 2), { mode: 0o600 });
-      fs.renameSync(jobFile + '.tmp', jobFile);
-    } catch {}
-  };
-  activeJobs.set(id, job);
-  saveJob();
-  broadcastSync({ type: 'analyze', id, engine, status: 'running', updatedAt: Date.now() });
-
-  // Always run our native C per-roll sensor dust & hot-pixel calibration first (fast, offline, read-only on raw/)
-  const runNative = () => new Promise((resolve, reject) => {
-    const child = spawn(pyBin, [path.join(toolsDir, 'roll_sensor_cal.py'), dir], { stdio: ['ignore', 'pipe', 'pipe'] });
-    let out = '', err = '';
-    child.stdout.on('data', d => { out += d.toString(); });
-    child.stderr.on('data', d => { err += d.toString(); });
-    child.on('error', reject);
-    child.on('close', code => code === 0 ? resolve(out.trim()) : reject(Error(err.trim() || `exit ${code}`)));
-  });
-
-  // Optional escalation to local Neon / Astra / Opus CLI when user explicitly selects an AI engine
-  const AI_CMDS = {
-    neon:  cfg.aiEngines?.neon  || ['agy', 'run'],
-    astra: cfg.aiEngines?.astra || ['codex', 'exec'],
-    opus:  cfg.aiEngines?.opus  || ['claude', '-p'],
-  };
-
-  (async () => {
-    try {
-      const nativeOut = await runNative();
-      let cal = {};
-      try { cal = JSON.parse(nativeOut.split('\n').pop() || '{}'); } catch {}
-      const nativeSummary = `Native sensor cal (${cal.framesSampled || 0} frames): ${cal.hotCount || 0} persistent hot pixels, ${cal.dustCells || 0} stationary dust cells (max ${cal.maxDropPct || 0}% drop).`;
-      broadcastSync({ type: 'sensorcal', id, updatedAt: Date.now(), hotCount: cal.hotCount || 0, dustCells: cal.dustCells || 0, maxDropPct: cal.maxDropPct || 0 });
-
-      if (engine === 'native') {
-        job.status = 'done';
-        job.finishedAt = Date.now();
-        job.summary = nativeSummary;
-        saveJob();
-        broadcastSync({ type: 'analyze', id, engine, status: 'done', summary: job.summary, updatedAt: job.finishedAt });
-        return;
-      }
-
-      const cmdSpec = AI_CMDS[engine];
-      const prompt = `Read-only diagnostic review of film roll "${id}" at ${dir}. Native sensor calibration already completed: ${nativeSummary} Inspect ${path.join(dir, 'sensorcal.json')} and ${path.join(dir, 'meta.json')} (NEVER modify files in raw/) and provide a concise 5-bullet film development & optics recommendation.`;
-      const aiOut = await new Promise((resolve, reject) => {
-        const child = spawn(cmdSpec[0], [...cmdSpec.slice(1), prompt], { cwd: dir, stdio: ['ignore', 'pipe', 'pipe'] });
-        let out = '', err = '';
-        const timer = setTimeout(() => { child.kill('SIGTERM'); reject(Error(`${engine} CLI timed out after 180s`)); }, 180000);
-        child.stdout.on('data', d => { if (out.length < 32000) out += d.toString(); });
-        child.stderr.on('data', d => { if (err.length < 8000) err += d.toString(); });
-        child.on('error', e => { clearTimeout(timer); reject(e); });
-        child.on('close', code => { clearTimeout(timer); code === 0 ? resolve(out.trim()) : reject(Error(err.trim() || `${cmdSpec[0]} exited ${code}`)); });
-      });
-      job.status = 'done';
-      job.finishedAt = Date.now();
-      job.summary = `${nativeSummary}\n\n[${engine.toUpperCase()}]\n${aiOut.slice(0, 6000)}`;
-      saveJob();
-      broadcastSync({ type: 'analyze', id, engine, status: 'done', summary: job.summary, updatedAt: job.finishedAt });
-    } catch (e) {
-      job.status = 'error';
-      job.finishedAt = Date.now();
-      job.error = String(e?.message || e);
-      saveJob();
-      broadcastSync({ type: 'analyze', id, engine, status: 'error', error: job.error, updatedAt: job.finishedAt });
-    }
-  })();
-
-  return { ok: true, job };
-}
 
 const tokenFile = cfg.tokenFile || path.join(stateDir, 'token');
 let publicToken = '';
@@ -301,7 +219,8 @@ function writeRollMeta(id, obj) {
   fs.renameSync(tmp, meta);
 }
 
-function mergeRoll(id, incoming) {
+/** changed: gets the names of the photos that were news */
+function mergeRoll(id, incoming, changed = []) {
   const cur = readRollMeta(id) || { id, name: incoming.name || id, updatedAt: 0, nameUpdatedAt: 0, photos: {} };
   const inNameTs = Number(incoming.nameUpdatedAt ?? incoming.updatedAt ?? 0);
   const curNameTs = Number(cur.nameUpdatedAt ?? cur.updatedAt ?? 0);
@@ -322,6 +241,7 @@ function mergeRoll(id, incoming) {
     const inTs = Number(p.updatedAt ?? incoming.updatedAt ?? 0);
     const prevTs = Number(prev?.updatedAt || 0);
     if (!prev || inTs > prevTs) {
+      changed.push(fname);
       cur.photos[fname] = {
         ...prev,
         rot: Number.isFinite(p.rot) ? (p.rot & 3) : (prev?.rot ?? 0),
@@ -343,6 +263,11 @@ function mergeRoll(id, incoming) {
   return readRollMeta(id);
 }
 
+/** only these photos of a roll. Says so, so nobody takes the others for gone */
+function part(m, names) {
+  return { ...m, partial: true, photos: Object.fromEntries(names.filter(n => Object.hasOwn(m.photos, n)).map(n => [n, m.photos[n]])) };
+}
+
 function listAllRolls() {
   if (!fs.existsSync(rollsDir)) return [];
   const out = [];
@@ -358,6 +283,8 @@ function listAllRolls() {
   out.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
   return out;
 }
+
+const rolls = analysis({ cfg, rollPaths, broadcast: broadcastSync });
 
 // The small picture a Fujifilm raw file carries inside its preview (about 9 KB): shows a roll before its originals are fetched
 const previews = new Map();
@@ -462,41 +389,36 @@ async function handle(q, s, isPublic) {
     if (u.pathname === '/sync/sensorcal') {
       const id = u.searchParams.get('id') || '';
       if (!ROLL_RE.test(id)) return send(400, 'bad roll id');
-      const { dir } = rollPaths(id);
-      const file = path.join(dir, 'sensorcal.json');
-      if (q.method === 'POST') {
-        const res = startRollAnalysis(id, 'native');
-        return send(res.ok ? 202 : 404, JSON.stringify(res), TY.json);
-      }
-      if (!fs.existsSync(file)) return send(404, 'no sensor calibration');
-      return send(200, fs.readFileSync(file), TY.json);
+      const c = rolls.calibration(id);
+      return c ? send(200, c.text, 'text/plain; charset=utf-8') : send(404, 'not measured yet');
     }
     if (u.pathname === '/sync/analyze') {
       const id = u.searchParams.get('id') || '';
       if (!ROLL_RE.test(id)) return send(400, 'bad roll id');
-      const { dir } = rollPaths(id);
-      const jobFile = path.join(dir, 'analysis-job.json');
       if (q.method === 'POST') {
-        const engine = (u.searchParams.get('engine') || 'native').toLowerCase();
-        if (!['native', 'neon', 'astra', 'opus'].includes(engine)) return send(400, 'bad engine (use native|neon|astra|opus)');
-        const res = startRollAnalysis(id, engine);
-        return send(res.ok ? 202 : 404, JSON.stringify(res), TY.json);
+        const engine = u.searchParams.get('engine') || 'native';
+        if (!ENGINES.includes(engine)) return send(400, 'bad engine');
+        const { code, ...r } = rolls.start(id, engine);
+        return send(code, JSON.stringify(r), TY.json);
       }
-      const cur = activeJobs.get(id) || (fs.existsSync(jobFile) ? JSON.parse(fs.readFileSync(jobFile, 'utf8')) : null);
-      return cur ? send(200, JSON.stringify(cur), TY.json) : send(404, 'no analysis job');
+      const j = rolls.status(id);
+      return j ? send(200, JSON.stringify(j), TY.json) : send(404, 'no analysis yet');
     }
-    if (u.pathname === '/sync/ping') return send(200, JSON.stringify({ ok: true, sync: true, sse: true, sensorcal: true, engines: ['native', 'neon', 'astra', 'opus'], rolls: listAllRolls().length }), TY.json);
+    if (u.pathname === '/sync/ping') return send(200, JSON.stringify({ ok: true, sync: true, sse: true, sensorcal: true, engines: ENGINES, rolls: listAllRolls().length }), TY.json);
     if (u.pathname === '/sync/rolls') return send(200, JSON.stringify({ rolls: listAllRolls() }), TY.json);
     if (u.pathname === '/sync/roll') {
       const id = u.searchParams.get('id') || '';
       if (!ROLL_RE.test(id)) return send(400, 'bad roll id');
       if (q.method === 'POST') {
         const incoming = JSON.parse((await body(q, 16e6)).toString('utf8'));
-        const merged = mergeRoll(id, incoming);
-        broadcastSync({ type: 'roll', id, updatedAt: merged.updatedAt || Date.now(), sender: q.headers['x-client-id'] || '' });
-        return send(200, JSON.stringify(merged), TY.json);
+        const before = readRollMeta(id), changed = [], merged = mergeRoll(id, incoming, changed);
+        const whole = !before || before.name !== merged.name || before.deletedAt !== merged.deletedAt;
+        // a retry or an echo is not news for the other devices
+        if (whole || changed.length) broadcastSync({ type: 'roll', id, updatedAt: merged.updatedAt || Date.now(), sender: q.headers['x-client-id'] || '', ...(!whole && changed.length <= 40 && { photos: changed }) });
+        return send(200, JSON.stringify(u.searchParams.get('part') === '1' ? part(merged, Object.keys(incoming.photos || {})) : merged), TY.json);
       }
-      const m = readRollMeta(id);
+      let m = readRollMeta(id);
+      if (m && u.searchParams.has('photo')) m = part(m, u.searchParams.getAll('photo'));
       return m ? send(200, JSON.stringify(m), TY.json) : send(404, 'no roll');
     }
     if (u.pathname === '/sync/previews') {

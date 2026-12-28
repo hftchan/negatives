@@ -138,6 +138,8 @@ object NativeBridge {
     @JvmStatic external fun nativeBenchMemcpy(bytes: Long, iters: Int): Double
     @JvmStatic external fun nativePageSize(): Int
 
+    /** Where the measured dust and faulty pixels of the rolls are; every photo opened after this is corrected. */
+    @JvmStatic external fun nativeCalDir(dir: String)
     @JvmStatic external fun nativeRawOpen(path: String): Array<Any?>
     @JvmStatic external fun nativeRawClose(handle: Long)
     @JvmStatic external fun nativeRawShrink(handle: Long, crop: IntArray, maxLong: Int): LongArray?

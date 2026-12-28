@@ -69,6 +69,8 @@ final class FilmLabSession {
   @ObservationIgnored var syncTesting = false
   @ObservationIgnored var liveSyncTask: Task<Void, Never>?
   @ObservationIgnored var midEditTask: Task<Void, Never>?
+  /// rolls whose analysis was started here
+  @ObservationIgnored var analysing = Set<String>()
   /// rolls deleted here that the mini PC may not know about yet
   @ObservationIgnored var deletedRolls = UserDefaults.standard.dictionary(forKey: "deletedRolls") as? [String: Int64] ?? [:] { didSet { UserDefaults.standard.set(deletedRolls, forKey: "deletedRolls") } }
   @ObservationIgnored private(set) var engine: Engine!; @ObservationIgnored private var byID: [Int: Photo] = [:]; @ObservationIgnored private var early: [Int: Obj] = [:]; @ObservationIgnored private var saving: [String: Task<Void, Never>] = [:]; @ObservationIgnored private var drawing = Workers("thumb", 2, .utility); @ObservationIgnored private var looksCache: [String: Look?] = [:]; @ObservationIgnored private var toastTask: Task<Void, Never>?; @ObservationIgnored private var starting = false
@@ -76,7 +78,7 @@ final class FilmLabSession {
   static let info = Bundle.main.infoDictionary ?? [:], testing = info["SelfTest"] as? Bool ?? false, version = info["CFBundleVersion"] as? String ?? "?"
   var server: String { String(cString: nr_net_server()) }; var window: PlugWindow? { windows.last }
   // MARK: starting
-  func start() { guard !starting else { return }; starting = true; phase = .starting; SyncClient.installTransport(); if engine == nil { try? FileManager.default.createDirectory(atPath: Model.data, withIntermediateDirectories: true); _ = nr_net_start(Model.data, Model.info["MiniPC"] as? String ?? "", Model.testing ? 1 : 0); if !Model.testing && offlineMode { nr_net_offline(1) }; if !Model.testing { try? FileManager.default.removeItem(atPath: Model.dir("d/out")) }; engine = Engine(data: Model.data, cores: ProcessInfo.processInfo.activeProcessorCount, budget: GPU.shared?.budget ?? DeviceBudget(conservative: true)) { [weak self] in self?.on($0) }; restore() }
+  func start() { guard !starting else { return }; starting = true; phase = .starting; SyncClient.installTransport(); nr_cal_dir(Model.dir("d/cal")); if engine == nil { try? FileManager.default.createDirectory(atPath: Model.data, withIntermediateDirectories: true); _ = nr_net_start(Model.data, Model.info["MiniPC"] as? String ?? "", Model.testing ? 1 : 0); if !Model.testing && offlineMode { nr_net_offline(1) }; if !Model.testing { try? FileManager.default.removeItem(atPath: Model.dir("d/out")) }; engine = Engine(data: Model.data, cores: ProcessInfo.processInfo.activeProcessorCount, budget: GPU.shared?.budget ?? DeviceBudget(conservative: true)) { [weak self] in self?.on($0) }; restore() }
     let t = ms(); Task { @MainActor in defer { starting = false }; let f = { try Data(contentsOf: Bundle.main.url(forResource: $0, withExtension: "lua")!) }
       let hasBundle = nr_net_cached("/bundle") != 0
       if server.isEmpty && !hasBundle {
@@ -142,7 +144,7 @@ final class FilmLabSession {
   static func converted(_ snap: String) -> Bool { guard let a = snap.range(of: "ToneCurvePV2012Red\"]={") else { return false }; return converted(snap[a.upperBound...].prefix { $0 != "}" }.split(separator: ",").compactMap { Double($0.split(separator: "=").last ?? "") }) }
   static func converted(_ c: [Double]) -> Bool { c.count > 4 || (c.first ?? 0) > 0 }
   // MARK: photos into the engine
-  func open(_ r: Roll) { guard phase == .ready else { return }; r.opened = true; fetchIfSmall(r); loadLocalPhotos(r) }
+  func open(_ r: Roll) { guard phase == .ready else { return }; r.opened = true; fetchCalibration(r); fetchIfSmall(r); loadLocalPhotos(r) }
   func loadLocalPhotos(_ r: Roll) { let l = r.photos.filter { $0.shot == nil && $0.failed == nil }; for p in l { p.failed = nil; load(p) } }
   @ObservationIgnored private var inFlight = Set<String>(); @ObservationIgnored private var batch = (n: 0, t: 0.0)
   private func load(_ p: Photo) { guard inFlight.insert(p.id).inserted else { return }; if batch.n == 0 { batch.t = ms() }; batch.n += 1; Keeper.shared.work("load", true); p.roll.coming += 1; let fresh = p.snap == nil, before = p.snap, turned = p.rot; Task { @MainActor in do { let s = try await engine.add(p.src, rot: fresh ? nil : p.rot, snap: p.snap); if p.roll.gone || !p.roll.photos.contains(p) /* deleted while it was read */ { engine.remove(s.id) } else {
@@ -246,7 +248,7 @@ final class FilmLabSession {
   /// the user tapped something that should be grey
   func pickGrey(_ p: Photo, _ x: Double, _ y: Double) { guard let id = p.eid, var recipe = p.filmLab, var q = recipe.print.flatMap(FilmPrint.init(text:)) else { return }
     Task { @MainActor in do { q.grey(at: try await engine.filmColour(id, x, y)); recipe.print = q.text; updateFilmLab(p, recipe: recipe); UIImpactFeedbackGenerator(style: .medium).impactOccurred() } catch { say(error.localizedDescription) } } }
-  func updateFilmLab(_ p: Photo, recipe: FilmLab.Recipe, sync: Bool = true) {
+  func updateFilmLab(_ p: Photo, recipe: FilmLab.Recipe) {
     p.filmLab = recipe
     let dev = FilmLab.developSettings(for: recipe)
     guard !dev.keys.isEmpty else { return }
@@ -257,23 +259,44 @@ final class FilmLabSession {
     p.done = Model.converted(flat(merged["ToneCurvePV2012Red"] ?? .null))
     redraw(p)
     if current === p { NotificationCenter.default.post(name: .redraw, object: p) }
-    if sync { scheduleMidEditSync(p) }
+    sendSoon(p)
   }
-  /// Debounced mid-edit sync (~650 ms off the 120 Hz Metal render loop) so switching iPad <-> iPhone stays live without stutter.
-  func scheduleMidEditSync(_ p: Photo) {
-    guard canSync, !Model.testing, !p.roll.gone, syncable(p.roll.id) else { return }
+  // MARK: edits on the way: the other devices see a photo change before Apply
+  @ObservationIgnored private var unsent = Set<Photo>()
+  /// how a photo was before the first unfinished edit was sent, for Cancel
+  @ObservationIgnored private var original: [String: String] = [:]
+  /// Waits until the sliders rest, so nothing extra happens while a finger moves.
+  private func sendSoon(_ p: Photo) {
+    guard filmLabSession != nil, canSync, !Model.testing, !p.roll.gone, syncable(p.roll.id) else { return }
+    unsent.insert(p)
     midEditTask?.cancel()
     midEditTask = Task { @MainActor in
       try? await Task.sleep(nanoseconds: 650_000_000)
-      guard !Task.isCancelled, !p.roll.gone else { return }
-      let r = p.roll
-      let stamp = max(Model.stamp, (r.saved[p.name]?.updatedAt ?? 0) + 1)
-      let prev = r.saved[p.name]
-      r.saved[p.name] = (p.rot, prev?.snap ?? p.snap, p.framing, p.versions, p.filmLab, stamp)
-      r.updatedAt = max(r.updatedAt, stamp)
-      writeLocalMetadata(r)
-      pushRollToServer(r)
+      if !Task.isCancelled { await sendUnfinished() }
     }
+  }
+  @MainActor private func sendUnfinished() async {
+    guard let session = filmLabSession else { return }
+    let list = unsent.filter { $0.eid != nil && !$0.roll.gone && session.backups[$0.id] != nil }
+    unsent.removeAll()
+    // the engine gets the settings too, so what is sent is the whole edit and an export there looks the same
+    let before = await engine.snap(list.filter { original[$0.id] == nil }.compactMap(\.eid))
+    guard filmLabSession === session else { return }
+    for p in list { if let id = p.eid, original[p.id] == nil { original[p.id] = before[id] } }
+    let ready = list.filter { original[$0.id] != nil }
+    for p in ready { if let id = p.eid { engine.prepare([id], p.s) } }
+    let after = await engine.snap(ready.compactMap(\.eid))
+    guard filmLabSession === session else { return }
+    var rolls: [Roll: [String]] = [:]
+    for p in ready where !p.roll.gone {
+      guard let id = p.eid, let snap = after[id] else { continue }
+      let r = p.roll, stamp = max(Model.stamp, (r.saved[p.name]?.updatedAt ?? 0) + 1)
+      p.snap = snap
+      r.saved[p.name] = (p.rot, snap, p.framing, p.versions, p.filmLab, stamp)
+      r.updatedAt = max(r.updatedAt, stamp)
+      rolls[r, default: []].append(p.name)
+    }
+    for (r, names) in rolls { writeLocalMetadata(r); await pushPhotos(r, names) }
   }
   func copyCurrentFilmLook(_ p: Photo) {
     guard let r = p.filmLab else { say("No Film Lab look to copy"); return }
@@ -285,7 +308,7 @@ final class FilmLabSession {
     var r = p.filmLab ?? FilmLab.Recipe()
     r.applyLook(from: src)
     updateFilmLab(p, recipe: r)
-    if filmLabSession == nil { keep(p) }
+    if filmLabSession == nil { if let id = p.eid { engine.prepare([id], p.s) }; keep(p) }
     say("Pasted Film Lab look")
   }
   @MainActor func reanalyzeFilmLab(_ p: Photo) async {
@@ -323,7 +346,7 @@ final class FilmLabSession {
   }
   func commitFilmLab() {
     guard let session = filmLabSession else { return }
-    midEditTask?.cancel()
+    midEditTask?.cancel(); unsent.removeAll(); original.removeAll()
     filmLabSession = nil
     for p in session.photos {
       if let id = p.eid { engine.prepare([id], p.s) }
@@ -333,24 +356,19 @@ final class FilmLabSession {
   }
   func cancelFilmLab() {
     guard let session = filmLabSession else { return }
-    midEditTask?.cancel()
+    midEditTask?.cancel(); unsent.removeAll()
+    let sent = original; original.removeAll()
     filmLabSession = nil
-    var touchedRolls = Set<Roll>()
     for p in session.photos {
       if let b = session.backups[p.id] {
         p.s = b.settings
         p.filmLab = b.recipe
         p.done = b.done
-        let r = p.roll
-        let stamp = max(Model.stamp, (r.saved[p.name]?.updatedAt ?? 0) + 1)
-        let prev = r.saved[p.name]
-        r.saved[p.name] = (p.rot, prev?.snap ?? p.snap, p.framing, p.versions, p.filmLab, stamp)
-        r.updatedAt = max(r.updatedAt, stamp)
-        touchedRolls.insert(r)
         redraw(p)
+        // the other devices already have the unfinished edit: put the engine back and send that
+        if let id = p.eid, let snap = sent[p.id] { Task { @MainActor in try? await engine.restoreEdit(id, snap, rotation: p.rot); keep(p) } }
       }
     }
-    for r in touchedRolls { writeLocalMetadata(r); pushRollToServer(r) }
     if let cur = current { NotificationCenter.default.post(name: .redraw, object: cur) }
   }
   func activate(_ p: Photo) { if let i = p.eid { engine.call("LR.catalog.active=LR.catalog.photos[\(i)]") } }
@@ -424,7 +442,7 @@ final class FilmLabSession {
     case .progress(let t): progress = t; case .busy(let b): plugBusy = b; if !b { progress = ""; if windows.isEmpty { Keeper.shared.work("plug", false) } }
     case .select(let i): if let p = byID[i], current != nil, current != p { current = p }
     case .open(let u): if let l = URL(string: u), l.scheme == "https" { ask("Open a web page?", u, [("Open", false, { UIApplication.shared.open(l) }), ("Cancel", true, {})]) }
-    case .settings(let i, let s): if let p = byID[i] { took(p, s); keep(p); if current === p { NotificationCenter.default.post(name: .redraw, object: p) } } else { early[i] = s }
+    case .settings(let i, let s): if let p = byID[i] { if filmLabSession?.backups[p.id] != nil { return /* our own unfinished edit coming back; the sliders may have moved on */ }; took(p, s); keep(p); if current === p { NotificationCenter.default.post(name: .redraw, object: p) } } else { early[i] = s }
     case .window(let j): let w = PlugWindow(j, engine); if let l = windows.last, l.closed { windows[windows.count - 1] = w } else { windows.append(w) }; progress = ""; case .update(let l): windows.last { !$0.closed }?.update(l)
     /* the plug-in often closes its window only to open it again with new controls: wait a moment, so nothing jumps */
     case .closeWindow: guard let w = windows.last else { return }; w.closed = true; if windows.count > 1 { windows.removeLast() } else { closing(w) }
