@@ -219,9 +219,13 @@ function writeRollMeta(id, obj) {
   fs.renameSync(tmp, meta);
 }
 
-/** changed: gets the names of the photos that were news */
-function mergeRoll(id, incoming, changed = []) {
-  const cur = readRollMeta(id) || { id, name: incoming.name || id, updatedAt: 0, nameUpdatedAt: 0, photos: {} };
+/** Read each original's size once per edit. The merge and write are
+ * synchronous, so this request can return the snapshot it just updated. */
+function mergeRoll(id, incoming) {
+  const before = readRollMeta(id);
+  const cur = before || { id, name: incoming.name || id, updatedAt: 0, nameUpdatedAt: 0, photos: {} };
+  const { name, nameUpdatedAt, deletedAt, updatedAt } = cur;
+  const changed = [];
   const inNameTs = Number(incoming.nameUpdatedAt ?? incoming.updatedAt ?? 0);
   const curNameTs = Number(cur.nameUpdatedAt ?? cur.updatedAt ?? 0);
   if (typeof incoming.name === 'string' && incoming.name.trim() && inNameTs > curNameTs) {
@@ -259,8 +263,12 @@ function mergeRoll(id, incoming, changed = []) {
     if (inTs > maxTs) maxTs = inTs;
   }
   cur.updatedAt = Math.max(maxTs, cur.nameUpdatedAt || 0, Number(incoming.updatedAt || 0), cur.deletedAt || 0);
-  writeRollMeta(id, cur);
-  return readRollMeta(id);
+  const whole = !before || name !== cur.name || deletedAt !== cur.deletedAt;
+  if (whole || changed.length || updatedAt !== cur.updatedAt || nameUpdatedAt !== cur.nameUpdatedAt) {
+    writeRollMeta(id, cur);
+  }
+  // A first POST can adopt originals which predate the metadata file.
+  return { merged: before ? cur : readRollMeta(id), changed, whole };
 }
 
 /** only these photos of a roll. Says so, so nobody takes the others for gone */
@@ -411,8 +419,7 @@ async function handle(q, s, isPublic) {
       if (!ROLL_RE.test(id)) return send(400, 'bad roll id');
       if (q.method === 'POST') {
         const incoming = JSON.parse((await body(q, 16e6)).toString('utf8'));
-        const before = readRollMeta(id), changed = [], merged = mergeRoll(id, incoming, changed);
-        const whole = !before || before.name !== merged.name || before.deletedAt !== merged.deletedAt;
+        const { merged, changed, whole } = mergeRoll(id, incoming);
         // a retry or an echo is not news for the other devices
         if (whole || changed.length) broadcastSync({ type: 'roll', id, updatedAt: merged.updatedAt || Date.now(), sender: q.headers['x-client-id'] || '', ...(!whole && changed.length <= 40 && { photos: changed }) });
         return send(200, JSON.stringify(u.searchParams.get('part') === '1' ? part(merged, Object.keys(incoming.photos || {})) : merged), TY.json);

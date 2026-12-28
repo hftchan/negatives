@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { mkdtempSync, readFileSync, writeFileSync, rmSync, statSync, utimesSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { createServer } from 'node:net';
 import { join } from 'node:path';
@@ -86,8 +86,23 @@ test('phone ↔ tablet roll, edits and RAW handoff', { timeout: 15000 }, async t
   assert.equal(merged.photos[other].rot, 3);
   assert.deepEqual(merged, await tablet.load());
   assert.deepEqual(await phone.download(), raw);
+  const folder = join(dir, 'sync', 'rolls', id);
+  const meta = join(folder, 'meta.json');
+  utimesSync(meta, 10, 10);
   const retry = await tablet.save(merged.photos, merged.updatedAt);
   assert.equal(retry.updatedAt, merged.updatedAt, 'retry must not look like a new edit');
+  assert.equal(statSync(meta).mtimeMs, 10000, 'an identical retry must not rewrite metadata');
+  await phone.save({ [name]: first }, 10);
+  assert.equal(statSync(meta).mtimeMs, 10000, 'a stale edit must not rewrite metadata');
+
+  // A different process can add or remove a RAW between requests.
+  unlinkSync(join(folder, 'raw', name));
+  writeFileSync(join(folder, 'raw', other), raw);
+  const refreshed = await phone.save({ [name]: { updatedAt: 31, angle: -2 } }, 31);
+  assert.equal(refreshed.photos[name].hasRaw, false);
+  assert.equal(refreshed.photos[other].hasRaw, true);
+  assert.equal(refreshed.photos[other].size, raw.length);
+  assert.deepEqual(refreshed, await tablet.load());
 });
 
 /** the parts of a Fujifilm raw file the previews come from: header, JPEG with EXIF, small picture in its second directory */
@@ -212,6 +227,14 @@ test('previews, deleted photos and the trash', { timeout: 15000 }, async t => {
   await send({ updatedAt: 103, photos: { 'B.RAF': { updatedAt: 103, snap: 'c' } } });
   assert.deepEqual((await readUntil(o => o.type === 'roll')).photos, ['B.RAF']);
   assert.equal((await get('roll?id=live1')).photos['A.RAF'].snap, 'mid');
+  // Renaming changes the entire roll even when the list of edited photos is empty.
+  buf = '';
+  const renamed = await send({ name: 'Evening', nameUpdatedAt: 104, updatedAt: 104 });
+  assert.equal(renamed.name, 'Evening');
+  const renameEvent = await readUntil(o => o.type === 'roll' && o.updatedAt === 104);
+  assert.equal(renameEvent.photos, undefined);
+  await send({ name: 'Evening', nameUpdatedAt: 105, updatedAt: 105 });
+  assert.equal((await get('roll?id=live1')).nameUpdatedAt, 105);
   // analysis: refuses what it does not know, and says so when there is nothing to measure
   assert.equal((await fetch(at + 'analyze?id=live1&engine=rm', { method: 'POST' })).status, 400);
   assert.equal((await fetch(at + 'analyze?id=live1', { method: 'POST' })).status, 404);
