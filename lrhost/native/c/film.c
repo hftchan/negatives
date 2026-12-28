@@ -233,6 +233,7 @@ static void feat(const float *X, float m, float *f) { float x = (X[0] - m) / .2f
 #define EACH .18f                                               // curve per channel, for warm colours only
 #define LIFT .28f                                               // stops brighter in daylight
 #define HALF .75f                                               // how much of the light's colour is taken out unless the slider says otherwise
+#define FAR 1.6f                                                // largest believable difference between layers for a print (natural log)
 #define GRAIN .03f                                              // density below which colour is mostly grain
 #define LIGHT 4.9f                                              // density to light (natural log) on the straight part of the film
 static float deep(const NDModel *M, const float *X, const float *shift, float I, float *f) {
@@ -402,8 +403,14 @@ void nf_colour(const NFPhoto *p, const float d[3], float o[3]) {
   // 3. Highlights & Shadows: Strictly monotonic, C2 smooth, ±1.65 / ±1.85 EV
   float hi_sl = cl(p->highlights, -1.f, 1.f), sh_sl = cl(p->shadows, -1.f, 1.f);
   if (hi_sl != 0.f && ev > 0.f) {
-    float t = ev, w_hi = (t * t) / (t * t + 2.25f);
-    ev += 1.65f * hi_sl * w_hi;
+    if (hi_sl > 0.f || p->legacy) {
+      float t = ev, w_hi = (t * t) / (t * t + 2.25f);
+      ev += 1.65f * hi_sl * w_hi;
+    } else {
+      // Down by the same share everywhere above the middle, so nothing up there goes flat. The curve above took most from a blue sky
+      // (it went grey) and hardly anything from what is brightest, so specks stood out
+      ev += .5f * hi_sl * (sqrtf(ev * ev + .25f) - .5f);
+    }
   }
   if (sh_sl != 0.f && ev < 0.f) {
     float t = -ev, w_sh = (t * t) / (t * t + 2.25f);
@@ -488,6 +495,9 @@ void nf_colour(const NFPhoto *p, const float d[3], float o[3]) {
     if (!p->legacy && !p->bw) {
       float El[3], mE = 0, Xl[3], i0 = fmaxf(I, 0.f), sure = i0 * i0 / (i0 * i0 + GRAIN * GRAIN);
       for (int c = 0; c < 3; c++) { El[c] = logf(table(M, X0[c]) + FOG) + shift[c] * LIGHT; mE += El[c] / 3.f; }
+      // A layer at clear film (a scratch, the edge of the picture) says nothing about colour. Without a limit the print turned bright cyan there
+      float r2 = 0; for (int c = 0; c < 3; c++) r2 += (El[c] - mE) * (El[c] - mE);
+      r2 /= FAR * FAR; sure /= sqrtf(sqrtf(1.f + r2 * r2));
       for (int c = 0; c < 3; c++) Xl[c] = I + (El[c] - mE) / LIGHT * sure;
       feat(Xl, I, fp);
       for (int k = 0; k < NF_FEAT; k++) fp[k] *= thin * rich;

@@ -57,9 +57,11 @@ static int write_tiff(const char *path, const void *rgb, int w, int h, int bits)
   TIFFSetField(tif, TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT);
   TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
   TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB);
-  TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_ADOBE_DEFLATE);
-  TIFFSetField(tif, TIFFTAG_PREDICTOR, PREDICTOR_HORIZONTAL);
-  TIFFSetField(tif, TIFFTAG_ZIPQUALITY, 6);
+  if (TIFFIsCODECConfigured(COMPRESSION_ADOBE_DEFLATE)) { /* not every libtiff has it */
+    TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_ADOBE_DEFLATE);
+    TIFFSetField(tif, TIFFTAG_PREDICTOR, PREDICTOR_HORIZONTAL);
+    TIFFSetField(tif, TIFFTAG_ZIPQUALITY, 6);
+  } else TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_NONE);
   TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, TIFFDefaultStripSize(tif, (uint32_t)(w * 3 * (bits / 8))));
   TIFFSetField(tif, TIFFTAG_SOFTWARE, "Negatives Film Lab 2.3");
   size_t stride = (size_t)w * 3 * (bits / 8);
@@ -206,19 +208,6 @@ static int run_self_test(void) {
       }
     }
   }
-  /* Optics dust + chroma false-colour + persistent sensor dust/hot-pixel calibration smoke test */
-  if (!nr_chroma_guided(dem, W, H)) {
-    fprintf(stderr, "FAIL: nr_chroma_guided\n");
-    return 1;
-  }
-  for (int i = 0; i < W * H; i++) {
-    for (int c = 0; c < 3; c++) {
-      if (fabsf((float)dem[4 * i + c] - lv[c]) > 3.f) {
-        fprintf(stderr, "FAIL: nr_chroma_guided flat drift at %d ch %d: got %u want %.0f\n", i, c, dem[4 * i + c], lv[c]);
-        return 1;
-      }
-    }
-  }
   NRDustStats ds;
   if (!nr_dust_repair(dem, dem, W, H, 0.75f, 0, NULL, &ds) || ds.mask_pixels != 0) {
     fprintf(stderr, "FAIL: nr_dust_repair flat-field false positive (%d)\n", ds.mask_pixels);
@@ -243,7 +232,7 @@ static int run_self_test(void) {
   if (fabsf((float)raw[40 * W + 60] - 1022.f - lv[base[40 % 6][60 % 6]]) > 3.f || fabsf((float)raw[30 * W + 38] - 1022.f - lv[base[0][38 % 6]]) > .02f * lv[base[0][38 % 6]]) {
     fprintf(stderr, "FAIL: nr_cal_apply left %u and %u\n", raw[40 * W + 60], raw[30 * W + 38]); return 1; }
   free(raw); free(dem);
-  printf("PASS X-Trans adaptive HaloGuard, nr_chroma_guided, nr_hot_roll, nr_cal_apply, nr_dust_repair\n");
+  printf("PASS X-Trans adaptive HaloGuard, nr_hot_roll, nr_cal_apply, nr_dust_repair\n");
 
   double bw = nr_bench_memcpy(32u << 20, 8);
   printf("PASS Hardware check: nr_cores=%d, memcpy=%.1f GB/s\n", nr_cores, bw);
@@ -272,6 +261,7 @@ static float number(const char *arg, float lo, float hi, int integer) {
   return x;
 }
 
+static float highlights, shadows; /* 0: those of the style */
 static char *sensor_cal; /* measurements of the roll (sensorcal text), or none */
 static int develop_one(const char *in_path, const char *out_path, int look, int style,
                        float detail, int do_ca, int do_flat, float dust_str, int force_bw,
@@ -352,6 +342,8 @@ static int develop_one(const char *in_path, const char *out_path, int look, int 
   if (style >= 0 && style < NF_STYLES) nf_style(&photo, style);
   if (has_exp) photo.exposure += exposure;
   if (has_con) photo.contrast = contrast;
+  if (highlights != 0) photo.highlights = highlights;
+  if (shadows != 0) photo.shadows = shadows;
 
   if (dust_str > 0.f) {
     NRDustStats ds;
@@ -411,7 +403,7 @@ static int develop_one(const char *in_path, const char *out_path, int look, int 
   wrote = write_ppm(out_path, out, w, h, bits);
 
   double t_end = now_ms();
-  if (!wrote) fprintf(stderr, "Failed to write %s\n", out_path);
+  if (!wrote) { fprintf(stderr, "Failed to write %s\n", out_path); remove(out_path); }
   else printf("Developed %s -> %s (%dx%d %dbit, bw=%d, look=%d): demosaic %.0f ms, total %.0f ms\n",
          in_path, out_path, w, h, bits, photo.bw, photo.look, t_dem - t0, t_end - t0);
 
@@ -427,7 +419,7 @@ int main(int argc, char **argv) {
            "Usage:\n"
            "  negatives-cli --self-test\n"
            "  negatives-cli develop <in.raf> <out.tif|out.ppm> [--look accurate|kodak|fuji] [--style 0..9]\n"
-           "                        [--detail 0..100] [--ca] [--flat] [--dust 0..1] [--bw] [--exposure EV] [--contrast -1..1] [--bits 8|16]\n"
+           "                        [--detail 0..100] [--ca] [--flat] [--dust 0..1] [--bw] [--exposure EV] [--contrast -1..1] [--highlights -1..1] [--shadows -1..1] [--bits 8|16]\n"
            "                        [--sensor roll.cal]   sensor dust and faulty pixels the mini PC measured for this roll\n");
     return 0;
   }
@@ -451,6 +443,8 @@ int main(int argc, char **argv) {
       else if (!strcmp(argv[i], "--flat")) do_flat = 1;
       else if (!strcmp(argv[i], "--dust") && i + 1 < argc) dust = number(argv[++i], 0, 1, 0);
       else if (!strcmp(argv[i], "--bw")) force_bw = 1;
+      else if (!strcmp(argv[i], "--highlights") && i + 1 < argc) highlights = number(argv[++i], -1, 1, 0);
+      else if (!strcmp(argv[i], "--shadows") && i + 1 < argc) shadows = number(argv[++i], -1, 1, 0);
       else if (!strcmp(argv[i], "--sensor") && i + 1 < argc) {
         FILE *f = fopen(argv[++i], "rb"); size_t n = 0;
         if (!f || !(sensor_cal = (char *)calloc(1, 1u << 20)) || !(n = fread(sensor_cal, 1, (1u << 20) - 1, f))) { fprintf(stderr, "Cannot read %s\n", argv[i]); return 2; }

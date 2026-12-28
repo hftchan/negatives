@@ -93,11 +93,7 @@ void nr_clean(uint16_t *rgba, int w, int h, int is_bw, int *lens, int *dust);
  * ============================================================================ */
 int nr_xfilm_adaptive(const NRSensor *s, float detail, int halo_guard, uint16_t *out);
 
-/* 6. Colour noise of the filter pattern: smooths R/G and B/G over 3x3 pixels along the brightness, keeps the
-   geometric mean of every pixel. In place on linear uint16 RGBA. Part of nr_clean. 1 = done. */
-int nr_chroma_guided(uint16_t *rgba, int w, int h);
-
-/* 7. Dust on the sensor and faulty pixels known from the roll (sensorcal text of the mini PC). raw: the same
+/* 6. Dust on the sensor and faulty pixels known from the roll (sensorcal text of the mini PC). raw: the same
    pixels as s->raw, writable. spots, pixels (may be 0): how many were corrected. 0 = not for this sensor. */
 int nr_cal_apply(const NRSensor *s, uint16_t *raw, const char *text, int *spots, int *pixels);
 

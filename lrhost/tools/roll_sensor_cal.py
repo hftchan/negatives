@@ -16,7 +16,7 @@ import numpy as np
 C = Path(__file__).resolve().parents[1] / 'native' / 'c'
 WORK = Path.home() / '.cache' / 'lrhost'
 KINDS = ('.raf', '.dng', '.arw', '.nef', '.cr2', '.cr3', '.orf', '.rw2')
-GROUP, MIN, EDGE = 48, 12, 14   # frames in a group, fewest that say anything, blocks left out at the rim
+GROUP, MIN, EDGE = 48, 12, 30   # frames in a group, fewest that say anything, blocks left out at the rim
 
 
 class Sensor(ct.Structure):
@@ -148,8 +148,10 @@ def spots(own, others):
             src = join(here)[0] if here else m
             t = shape(src, p, y0, x0, y1, x1)
             if t is None: continue
-            found.append({'y': y, 'x': x, 'votes': votes, 'always': bool(clear) and len(here) == len(clear), **t})
-    return sorted(found, key=lambda q: -q['drop'])
+            found.append({'y': y, 'x': x, 'votes': votes, 'always': bool(clear) and all(core(g['med'], y, x) < -.3 * d for g in mine), **t})
+    # several in one line are the edge of the film's own picture, which sits nearly the same on every frame
+    line = lambda q, a: sum(abs(q[a] - o[a]) <= 3 for o in found) >= 4
+    return sorted((q for q in found if not line(q, 'y') and not line(q, 'x')), key=lambda q: -q['drop'])
 
 
 def shape(m, p, y0, x0, y1, x1):

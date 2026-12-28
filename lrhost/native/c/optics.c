@@ -895,8 +895,8 @@ int nr_dust_repair(const uint16_t *src, uint16_t *dst, int w, int h,
   DustDensJob dj = {src, D, w, h};
   nr_parallel(h, dust_dens_row, &dj);
 
-  int y0 = (int)(h * 0.085f), y1 = (int)(h * 0.915f);
-  int x0 = (int)(w * 0.085f), x1 = (int)(w * 0.915f);
+  /* nearly to the rim: the edge of the film picture itself is no plain background, so it is left alone below */
+  int y0 = (int)(h * .025f), y1 = h - y0, x0 = (int)(w * .025f), x1 = w - x0;
   if (y0 < 16) y0 = 16;
   if (y1 > h - 16) y1 = h - 16;
   if (x0 < 16) x0 = 16;
@@ -1244,7 +1244,6 @@ void nr_clean(uint16_t *rgba, int w, int h, int is_bw, int *lens, int *dust) {
   pthread_mutex_lock(&one);
   NRCA ca; NRDustStats st = {0};
   int ok = nr_ca_fit(rgba, w, h, &ca) && nr_ca_apply(rgba, rgba, w, h, &ca);
-  if (!is_bw) nr_chroma_guided(rgba, w, h);
   int done = nr_dust_repair(rgba, rgba, w, h, .7f, is_bw, NULL, &st);
   pthread_mutex_unlock(&one);
   if (lens) *lens = ok;
@@ -1471,83 +1470,7 @@ int nr_xfilm_adaptive(const NRSensor *s, float detail, int halo_guard, uint16_t 
 }
 
 /* ============================================================================
- * 6. COLOUR NOISE OF THE FILTER PATTERN
- * log(R/G) and log(B/G) are smoothed over 3x3 pixels along the brightness (guided filter, He et al. 2010);
- * the geometric mean of the three colours of each pixel stays what it was. Works in place on bands of
- * rows, so 26 megapixels need about 15 MB per thread and not 700.
- * ============================================================================ */
-enum { GB = 32 }; /* rows per band */
-typedef struct { uint16_t *rgba, *edge; int w, h, bad; } Guided;
-
-static void guided_band(void *ctx, int b, int worker) {
-  (void)worker;
-  Guided *J = (Guided *)ctx;
-  const int w = J->w, h = J->h, y0 = b * GB, y1 = y0 + GB < h ? y0 + GB : h, n = y1 - y0 + 4;
-  const size_t row = (size_t)w * 4;
-  float *m = (float *)malloc((size_t)w * n * 7 * sizeof(float));
-  if (!m) { J->bad = 1; return; }
-  float *I = m, *P[2] = {m + (size_t)w * n, m + (size_t)w * n * 2}, *A[2] = {m + (size_t)w * n * 3, m + (size_t)w * n * 4}, *B[2] = {m + (size_t)w * n * 5, m + (size_t)w * n * 6};
-  for (int j = 0; j < n; j++) { /* rows y0 - 2 .. y1 + 1; the neighbours' rows from the copy made before anyone wrote */
-    int y = y0 - 2 + j; y = y < 0 ? 0 : y >= h ? h - 1 : y;
-    const uint16_t *s = y < y0 ? J->edge + ((size_t)(b - 1) * 4 + 2 + (y - y0 + 2)) * row : y >= y1 ? J->edge + ((size_t)(b + 1) * 4 + (y - y1)) * row : J->rgba + (size_t)y * row;
-    float *i0 = I + (size_t)j * w, *r = P[0] + (size_t)j * w, *u = P[1] + (size_t)j * w;
-    for (int x = 0; x < w; x++, s += 4) {
-      float g = logf(s[1] > 1 ? s[1] : 1.f);
-      i0[x] = g; r[x] = logf(s[0] > 1 ? s[0] : 1.f) - g; u[x] = logf(s[2] > 1 ? s[2] : 1.f) - g;
-    }
-  }
-  for (int j = 1; j < n - 1; j++) for (int x = 0; x < w; x++) {
-    int xs[3] = {x ? x - 1 : 0, x, x + 1 < w ? x + 1 : x};
-    float si = 0, sii = 0, sp[2] = {0, 0}, sip[2] = {0, 0};
-    for (int d = -1; d <= 1; d++) for (int k = 0; k < 3; k++) {
-      size_t at = (size_t)(j + d) * w + xs[k]; float v = I[at];
-      si += v; sii += v * v;
-      for (int c = 0; c < 2; c++) { sp[c] += P[c][at]; sip[c] += v * P[c][at]; }
-    }
-    float mi = si / 9.f, var = sii / 9.f - mi * mi;
-    for (int c = 0; c < 2; c++) {
-      float a = (sip[c] / 9.f - mi * sp[c] / 9.f) / ((var > 0 ? var : 0) + .001f);
-      A[c][(size_t)j * w + x] = a; B[c][(size_t)j * w + x] = sp[c] / 9.f - a * mi;
-    }
-  }
-  for (int j = 2; j < n - 2; j++) {
-    uint16_t *o = J->rgba + (size_t)(y0 + j - 2) * row;
-    for (int x = 0; x < w; x++, o += 4) {
-      if (o[1] < 16 || o[0] < 8 || o[2] < 8) continue;
-      int xs[3] = {x ? x - 1 : 0, x, x + 1 < w ? x + 1 : x};
-      size_t at = (size_t)j * w + x; float q[2];
-      for (int c = 0; c < 2; c++) {
-        float a = 0, d = 0;
-        for (int e = -1; e <= 1; e++) for (int k = 0; k < 3; k++) { a += A[c][(size_t)(j + e) * w + xs[k]]; d += B[c][(size_t)(j + e) * w + xs[k]]; }
-        q[c] = opt_cl((a * I[at] + d) / 9.f, -4.f, 4.f);
-      }
-      float g = (float)o[1] * expf(opt_cl((P[0][at] - q[0] + P[1][at] - q[1]) / 3.f, -.35f, .35f));
-      o[0] = (uint16_t)(int)opt_cl(g * expf(q[0]) + .5f, 0.f, 65535.f);
-      o[1] = (uint16_t)(int)opt_cl(g + .5f, 0.f, 65535.f);
-      o[2] = (uint16_t)(int)opt_cl(g * expf(q[1]) + .5f, 0.f, 65535.f);
-    }
-  }
-  free(m);
-}
-
-int nr_chroma_guided(uint16_t *rgba, int w, int h) {
-  if (!rgba || w < 16 || h < 16) return 0;
-  const size_t row = (size_t)w * 4 * sizeof(uint16_t);
-  /* a short last band would need rows from two bands further: join it to nothing smaller than 2 rows */
-  int bands = (h + GB - 1) / GB; if (h - (bands - 1) * GB < 2) h -= h - (bands - 1) * GB, bands--;
-  Guided J = {rgba, (uint16_t *)malloc(row * 4 * (size_t)bands), w, h, 0};
-  if (!J.edge) return 0;
-  for (int b = 0; b < bands; b++) { /* first two and last two rows of every band */
-    int y0 = b * GB, y1 = y0 + GB < h ? y0 + GB : h, at[4] = {y0, y0 + 1, y1 - 2, y1 - 1};
-    for (int k = 0; k < 4; k++) memcpy((char *)J.edge + row * ((size_t)b * 4 + k), rgba + (size_t)at[k] * w * 4, row);
-  }
-  nr_parallel(bands, guided_band, &J);
-  free(J.edge);
-  return !J.bad;
-}
-
-/* ============================================================================
- * 7. DUST ON THE SENSOR AND FAULTY PIXELS KNOWN FROM THE ROLL
+ * 6. DUST ON THE SENSOR AND FAULTY PIXELS KNOWN FROM THE ROLL
  * Measured on the mini PC (tools/roll_sensor_cal.py) and kept as a small text:
  *   NRCAL 2 width height
  *   H x y sign                       a faulty pixel
