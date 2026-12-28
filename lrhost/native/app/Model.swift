@@ -228,7 +228,8 @@ final class FilmLabSession {
       progress = "Learning the film, photo \(k + 1) of \(use.count)…"
       do { scans.append(try await engine.scanFilm(id)); from.append(p) } catch { if want.contains(p.id) { say("\(p.name): \(error.localizedDescription)") } }
     }
-    let input = scans, r = await Task.detached(priority: .userInitiated) { filmPrints(input) }.value
+    let input = scans, library = rolls.flatMap { r in r.saved.values.compactMap { $0.filmLab?.print } }
+    let r = await Task.detached(priority: .userInitiated) { filmPrints(input, known: input.count <= 6 ? FilmPrint.films(library) : []) }.value
     guard filmLabSession === session else { return }
     for (p, fresh) in zip(from, r.prints) where want.contains(p.id) {
       var q = fresh, recipe = p.filmLab ?? FilmLab.Recipe()
@@ -357,7 +358,7 @@ final class FilmLabSession {
   func rename(_ r: Roll, _ n: String) { let t = n.trimmingCharacters(in: .whitespacesAndNewlines); if !t.isEmpty { r.name = String(t.prefix(60)); r.nameUpdatedAt = max(r.nameUpdatedAt + 1, Int64(Date().timeIntervalSince1970 * 1000)); r.updatedAt = max(r.updatedAt, r.nameUpdatedAt); writeLocalMetadata(r); pushRollToServer(r) } }
   func delete(_ r: Roll) { pauseDownloads(r); r.gone = true; if path.contains(.roll(r)) { path = [] }; if current?.roll == r { current = nil }; for p in r.photos { if let i = p.eid { engine.remove(i); byID[i] = nil }; GPU.shared?.drop(p.id) }; rolls.removeAll { $0 == r }; for d in ["s/\(r.id).json", "raw/\(r.id)", "c/\(r.id)", "out/\(r.id)", "p/\(r.id).json", "p/\(r.id)-v2.json"] { try? FileManager.default.removeItem(atPath: Model.dir("d/" + d)) } }
   /// takes a photo off this device
-  func discard(_ p: Photo) { let r = p.roll; if current == p { let k = r.photos.firstIndex(of: p) ?? 0, l = r.photos.count > 1 ? r.photos[k + 1 < r.photos.count ? k + 1 : k - 1] : nil; current = l; if l == nil, path.last == .editor(r) { path.removeLast() } }; if let i = p.eid { engine.remove(i); byID[i] = nil }; changed.remove(p); r.photos.removeAll { $0 == p }; GPU.shared?.drop(p.id); try? FileManager.default.removeItem(atPath: p.src.file); for e in ["json", "s", "t", "jpg", "film1"] { try? FileManager.default.removeItem(atPath: p.src.cache + "." + e) } }
+  func discard(_ p: Photo) { let r = p.roll; if current == p { let k = r.photos.firstIndex(of: p) ?? 0, l = r.photos.count > 1 ? r.photos[k + 1 < r.photos.count ? k + 1 : k - 1] : nil; current = l; if l == nil, path.last == .editor(r) { path.removeLast() } }; if let i = p.eid { engine.remove(i); byID[i] = nil }; changed.remove(p); r.photos.removeAll { $0 == p }; GPU.shared?.drop(p.id); try? FileManager.default.removeItem(atPath: p.src.file); for e in ["json", "s", "t", "jpg", "film1", "film2"] { try? FileManager.default.removeItem(atPath: p.src.cache + "." + e) } }
   func remove(_ p: Photo) { let r = p.roll; if r.photos.count <= 1, r.ghosts.isEmpty { return deleteEverywhere(r) }; discard(p); r.removed[p.name] = max(Model.stamp, (r.saved[p.name]?.updatedAt ?? 0) + 1); r.saved[p.name] = nil; r.updatedAt = Model.stamp; tally(r); writeLocalMetadata(r); pushRollToServer(r) }
   // MARK: what the engine says
   func say(_ t: String) { toast = t; toastTask?.cancel(); toastTask = Task { @MainActor in try? await Task.sleep(nanoseconds: UInt64(2.5e9 + Double(t.count) * 4e7)); if !Task.isCancelled { toast = nil } } }

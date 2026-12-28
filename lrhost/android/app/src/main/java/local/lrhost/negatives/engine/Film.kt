@@ -85,9 +85,14 @@ class FilmPrint private constructor(private val v: DoubleArray) {
             return parse(t.substring(cut + 1))
         }
 
-        /** Learn the film from these scans, in the order they were taken, and make a print of each. */
-        fun learn(scans: List<ByteArray>, cameras: List<Int>): List<FilmPrint> {
-            val a = NativeBridge.nativeFilmLearn(scans.toTypedArray(), cameras.toIntArray()) ?: error("The film could not be measured")
+        /** One print of every film that was learned from a whole roll (eight photos or more), out of all the prints in the library. */
+        fun films(prints: List<String>): List<FilmPrint> = prints.mapNotNull { parse(it) }.filter { !it.bw }
+            .groupBy { it.v.slice(4..9) }.values.filter { it.size >= 8 }.map { it.first() }
+
+        /** Learn the film from these scans, in the order they were taken, and make a print of each. known: films learned before, for when there are only a few photos now. */
+        fun learn(scans: List<ByteArray>, cameras: List<Int>, known: List<FilmPrint> = emptyList()): List<FilmPrint> {
+            val old = if (known.isEmpty()) null else DoubleArray(known.size * VALUES) { known[it / VALUES].v[it % VALUES] }
+            val a = NativeBridge.nativeFilmLearn(scans.toTypedArray(), cameras.toIntArray(), old) ?: error("The film could not be measured")
             return scans.indices.map { FilmPrint(a.copyOfRange(it * VALUES, (it + 1) * VALUES)) }
         }
 

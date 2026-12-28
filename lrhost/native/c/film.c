@@ -23,7 +23,7 @@ static int strip(const float *prof, int n, float level, int *s, int *e) {
   int lim = (int)(n * .22f), i = 0; while (i < lim && prof[i] <= level * .8f) i++;
   if (i >= lim) return 0;
   *s = i; while (i < lim && prof[i] > level * .8f) i++;
-  *e = i; return 1;
+  *e = i; return i < lim;   // a film edge is a strip: it has to end. Even brightness all the way in is a flat part of the picture
 }
 int nf_edge(const uint16_t *im, int w, int h, NFEdge *out) {
   memset(out, 0, sizeof *out); out->rect[2] = out->rect[3] = 1; if (w < 32 || h < 32) return 0;
@@ -35,6 +35,7 @@ int nf_edge(const uint16_t *im, int w, int h, NFEdge *out) {
   int step = W * H / 40000 + 1, m = 0; float *smp = malloc(sizeof(float) * (W * H / step + 1)); if (!smp) { free(a); free(g); free(t); free(line); free(prof); return 0; }
   for (int i = 0; i < W * H; i += step) smp[m++] = g[i];
   float lev = pct(smp, m, .993f); out->top = lev; int S[4], E[4], found = 0;
+  { double q[3] = {0}; int k = 0; for (int i = 0; i < W * H; i++) if (g[i] >= lev * .97f) { for (int c = 0; c < 3; c++) q[c] += a[3 * i + c]; k++; } for (int c = 0; c < 3; c++) out->bright[c] = k ? (float)(q[c] / k) : 0; }
   for (int side = 0; side < 4; side++) { // top, bottom, left, right
     int across = side < 2 ? W : H, deep = side < 2 ? H : W, a0 = (int)(across * .2f), a1 = (int)(across * .8f), k12 = (int)(deep * .12f);
     for (int d = 0; d < deep; d++) { int n = 0; for (int q = a0; q < a1; q++) { int x = side < 2 ? q : side == 2 ? d : W - 1 - d, y = side < 2 ? (side == 0 ? d : H - 1 - d) : q; line[n++] = g[y * W + x]; } prof[d] = pct(line, n, .6f); }
@@ -62,9 +63,12 @@ int nf_roll_edge(NFEdge *e, int n) {
      the film is the same along the whole film: it is the middle reading of the photos around, never one photo's own. */
   float *lv = r; int nl = 0; char *ok = calloc((size_t)n, 1); if (!ok) { free(a); return 0; } m = 0;
   for (int i = 0; i < n; i++) { float q[2], top = 0; int k = -1, c = 0; for (int s = 0; s < 4; s++) if (e[i].has[s]) { tone2(e[i].side[s], q); if (fabsf(q[0] - ca) < .03f && fabsf(q[1] - cb) < .05f) { c++; if (e[i].side[s][1] > top) { top = e[i].side[s][1]; k = s; } } }
-    if (k >= 0) { tone2(e[i].side[k], q); a[i] = q[0]; b[i] = q[1]; e[i].rim[1] = top; e[i].sides = c; ok[i] = 1; own++; lv[nl++] = top; } }
-  float g = nl ? pct(lv, nl, .5f) : 0; if (g > 0) for (int i = 0; i < n; i++) { float v[2][EDGE_NEAR]; int k = 0; for (int d = 0; d < n && k < EDGE_NEAR; d++) for (int z = d ? -1 : 1; z < 2 && k < EDGE_NEAR; z += 2) { int j = i + z * d; if (j < 0 || j >= n || !ok[j]) continue; v[0][k] = a[j]; v[1][k++] = b[j]; }
-    float x = pct(v[0], k, .5f), y = pct(v[1], k, .5f), t = e[i].rim[1]; if (!ok[i]) { t = e[i].top > 0 && e[i].top < g ? fmaxf(e[i].top * 1.05f, .25f * g) : g; if (t > g) t = g; e[i].sides = 0; } // scanned darker than the rest: its own brightest part is the best guess
+    if (k >= 0) { tone2(e[i].side[k], q); a[i] = q[0]; b[i] = q[1]; e[i].rim[1] = top; e[i].sides = c; ok[i] = (char)c; own++; lv[nl++] = top; } }
+  float g = nl ? pct(lv, nl, .5f) : 0; if (g > 0) for (int i = 0; i < n; i++) { float v[2][EDGE_NEAR]; int k = 0, near = 0; float lev[4]; for (int d = 0; d < n && k < EDGE_NEAR; d++) for (int z = d ? -1 : 1; z < 2 && k < EDGE_NEAR; z += 2) { int j = i + z * d; if (j < 0 || j >= n || !ok[j]) continue; v[0][k] = a[j]; v[1][k++] = b[j]; }
+    float x = pct(v[0], k, .5f), y = pct(v[1], k, .5f), t = e[i].rim[1];
+    if (!ok[i]) { /* no edge of its own: as bright as the edges of the two photos before and the two after it, those with two clear sides if there are any. Never darker than its own brightest part, if that is film: at the end of a strip it is bare light, which is not orange */
+      for (int need = 2; need && !near; need--) for (int z = -1; z < 2; z += 2) for (int j = i + z, c = 0; j >= 0 && j < n && c < 2; j += z) if (ok[j] && ok[j] >= need) { lev[near++] = e[j].rim[1]; c++; }
+      t = near ? pct(lev, near, .5f) : g; const float *q = e[i].bright; if (e[i].top > t && q[0] > 0 && q[2] > 0) { float z[2]; tone2(q, z); if (fabsf(z[0] - ca) < .05f && fabsf(z[1] - cb) < .08f) t = e[i].top; } e[i].sides = 0; }
     e[i].rim[0] = t * powf(10, x); e[i].rim[1] = t; e[i].rim[2] = t * powf(10, y); }
   free(ok); free(a); return own;
 }
@@ -108,10 +112,30 @@ static void line(const float *G, const int *idx, int n, const float *prior, floa
   free(w); free(mem);
 }
 static float apart(const float *a, const float *b) { float s = 0; for (int k = 1; k <= 3; k++) for (int c = 0; c < 2; c++) s += fabsf(bend(a + 3 * c, .3f * k, 0) - bend(b + 3 * c, .3f * k, 0)); return s / 6; }
-void nf_roll(const float *G, const unsigned char *use, int n, NFRoll *R, float *light) {
+#define FEW 6
+/* One to six photos cannot show the whole grey line. How much films, scanners and light really differ says how far to believe them: the most
+   likely line and lights together. known: the line of the same film learned earlier from a whole roll; the photos then only correct it a little */
+static void few(const float *G, const int *idx, int n, const NDFew *F, const float *known, float *axis, float *light) {
+  enum { M = 6 + 2 * FEW }; float p[6]; double Pi[6][6] = {{0}}, th[M], sig = .2, med = 0; const double K = 50000. / NF_GRID;
+  for (int i = 0; i < 6; i++) { p[i] = known ? known[i] : (float)F->mean[i]; for (int j = 0; j < 6; j++) Pi[i][j] = known ? (i == j) / (.03 * .03) : F->sure[6 * i + j]; }
+  float (*blue)[NF_GRID] = malloc(sizeof(float) * NF_GRID * n); memcpy(axis, p, sizeof p); memset(light, 0, sizeof(float) * 2 * n); if (!blue) return;
+  for (int k = 0; k < n; k++) { const float *g = G + (size_t)idx[k] * 3 * NF_GRID; for (int i = 0; i < NF_GRID; i++) { blue[k][i] = bend(p + 3, g[3 * i + 2], 0) - bend(p, g[3 * i], 0); med += blue[k][i] / NF_GRID / n; } }
+  for (int i = 0; i < M; i++) th[i] = i < 6 ? p[i] : 0;
+  int N = 6 + 2 * n; for (int it = 0; it < 30; it++) { double A[M][M + 1]; memset(A, 0, sizeof A); for (int i = 0; i < 6; i++) for (int j = 0; j < 6; j++) { A[i][j] = Pi[i][j]; A[i][N] += Pi[i][j] * p[j]; }
+    for (int k = 0; k < n; k++) { const float *g = G + (size_t)idx[k] * 3 * NF_GRID; for (int i = 0; i < NF_GRID; i++) { if (g[3 * i + 1] > OPAQUE) continue; double B[2][4], e[2], y = g[3 * i + 1], q = 0; for (int c = 0; c < 2; c++) { double x = g[3 * i + 2 * c]; B[c][0] = B[c][3] = sat1((float)x); B[c][1] = x; B[c][2] = x * x; e[c] = y - th[3 * c] * B[c][0] - th[3 * c + 1] * x - th[3 * c + 2] * x * x - th[6 + 2 * k + c] * B[c][3]; q += e[c] * e[c]; }
+        q = 1 + .5 * q / (sig * sig); q = K * exp(-fmax(blue[k][i] - med, 0) / .1) / (q * sqrt(q));
+        for (int c = 0; c < 2; c++) { int at[4] = {3 * c, 3 * c + 1, 3 * c + 2, 6 + 2 * k + c}; for (int u = 0; u < 4; u++) { for (int v = 0; v < 4; v++) A[at[u]][at[v]] += q * B[c][u] * B[c][v]; A[at[u]][N] += q * B[c][u] * y; } } }
+      for (int u = 0; u < 2; u++) for (int v = 0; v < 2; v++) A[6 + 2 * k + u][6 + 2 * k + v] += F->light[2 * u + v]; }
+    for (int i = 0; i < N; i++) { double f = A[i][i]; if (!(f > 1e-9)) { free(blue); return; } for (int j = i; j <= N; j++) A[i][j] /= f; for (int k = 0; k < N; k++) if (k != i && (f = A[k][i]) != 0) for (int j = i; j <= N; j++) A[k][j] -= f * A[i][j]; }   // positive definite: no pivoting needed
+    for (int i = 0; i < N; i++) th[i] = A[i][N]; sig = fmax(.03, sig * .88); }
+  for (int i = 0; i < 6; i++) axis[i] = (float)th[i]; for (int i = 0; i < 2 * n; i++) light[i] = (float)th[6 + i]; free(blue);
+}
+void nf_roll(const float *G, const unsigned char *use, int n, NFRoll *R, float *light) { nf_roll_known(G, use, n, NULL, R, light); }
+void nf_roll_known(const float *G, const unsigned char *use, int n, const NFPhoto *known, NFRoll *R, float *light) {
   int cam = R->model / 3 % 2, *idx = malloc(sizeof(int) * (n + 1)), m = 0; float tmp[NF_GRID], *lt = calloc((size_t)n * 2 + 2, sizeof(float)); R->rejected = 0; memset(light, 0, sizeof(float) * 2 * n); if (!idx || !lt) { free(idx); free(lt); memcpy(R->axis, ND_MODEL[cam][0].axis, sizeof R->axis); return; }
   for (int i = 0; i < n; i++) { if (use && !use[i]) continue; if (varied(G + (size_t)i * 3 * NF_GRID, tmp)) idx[m++] = i; else R->rejected++; }
-  R->frames = m; int fam = 0; if (m < 1) memcpy(R->axis, ND_MODEL[cam][0].axis, sizeof R->axis);
+  R->frames = m; int fam = 0; if (m < 1) { memcpy(R->axis, known ? known->axis : ND_MODEL[cam][0].axis, sizeof R->axis); if (known) fam = known->model % 3; }
+  else if (m <= FEW) { few(G, idx, m, &ND_FEW[cam], known ? known->axis : NULL, R->axis, lt); if (known) fam = known->model % 3; for (int i = 0; i < m; i++) { light[2 * idx[i]] = lt[2 * i]; light[2 * idx[i] + 1] = lt[2 * i + 1]; } }
   else { line(G, idx, m, ND_MODEL[cam][0].axis, R->axis, lt); float k = apart(R->axis, ND_MODEL[cam][1].axis), f = apart(R->axis, ND_MODEL[cam][2].axis); if (m >= 4) fam = k < .6f * f ? 1 : f < .6f * k ? 2 : 0; if (fam) line(G, idx, m, ND_MODEL[cam][fam].axis, R->axis, lt);
     /* with few photos lean on what is known about the film */ float t = m >= 8 ? 1 : m / 8.f; const float *p = ND_MODEL[cam][fam].axis; for (int i = 0; i < 6; i++) R->axis[i] = p[i] + t * (R->axis[i] - p[i]); for (int i = 0; i < m; i++) { light[2 * idx[i]] = lt[2 * i]; light[2 * idx[i] + 1] = lt[2 * i + 1]; } }
   R->model = cam * 3 + fam; free(idx); free(lt);
@@ -126,7 +150,7 @@ static void feat(const float *X, float m, float *f) { float x = (X[0] - m) / .2f
   f[0] = x; f[1] = y; f[2] = x * a; f[3] = y * a; f[4] = x * a * a; f[5] = y * a * a; f[6] = x * x; f[7] = y * y; f[8] = x * y; f[9] = x * x * a; f[10] = y * y * a; f[11] = x * y * a; f[12] = x * x * x; f[13] = y * y * y; f[14] = x * x * y; f[15] = x * y * y; }
 static void straight(const NFPhoto *p, const float *d, float *X) { float s = p->lightAmount; X[0] = bend(p->axis, d[0], p->light[0] * s); X[1] = d[1]; X[2] = bend(p->axis + 3, d[2], p->light[1] * s); }
 void nf_grey(NFPhoto *p, const float d[3]) { // the user says: this is grey. That settles the light of the photo
-  p->light[0] = (d[1] - bend(p->axis, d[0], 0)) / fmaxf(sat1(d[0]), .2f); p->light[1] = (d[1] - bend(p->axis + 3, d[2], 0)) / fmaxf(sat1(d[2]), .2f); p->lightAmount = 1; p->warmth = p->tint = 0; }
+  for (int c = 0; c < 2; c++) p->light[c] = cl((d[1] - bend(p->axis + 3 * c, d[2 * c], 0)) / fmaxf(sat1(d[2 * c]), .05f), -.6f, .6f); p->lightAmount = 1; p->warmth = p->tint = 0; }
 static const NDModel *model(const NFPhoto *p) { int m = p->model < 0 || p->model > 5 ? 0 : p->model; return &ND_MODEL[m / 3][m % 3]; }
 void nf_expose(const float *g, NFPhoto *p) { float v[NF_GRID]; int n = 0; for (int i = 0; i < NF_GRID; i++) { float X[3]; if (g[3 * i + 1] > OPAQUE) continue; if (p->bw) X[0] = X[1] = X[2] = g[3 * i + 1]; else straight(p, g + 3 * i, X); v[n++] = G0[0] * X[0] + G0[1] * X[1] + G0[2] * X[2]; }
   if (!n) { p->pivot = .6f; p->range = 1; return; }
@@ -163,7 +187,7 @@ void nf_colour(const NFPhoto *p, const float d[3], float o[3]) {
   if (!p->bw) natural(p, o); float bk = .02f * p->blacks; for (int c = 0; c < 3; c++) o[c] = cl(bk > 0 ? bk + o[c] * (1 - bk) : (o[c] + bk * (1 - o[c])) , 0, 1);
 }
 int nf_load(const double *v, int n, NFPhoto *p) {
-  memset(p, 0, sizeof *p); if (n < NF_VALUES || v[0] != 1) return 0; for (int i = 0; i < NF_VALUES; i++) if (!isfinite(v[i])) return 0;
+  memset(p, 0, sizeof *p); if (n < NF_VALUES || v[0] != 1) return 0; for (int i = 0; i < NF_VALUES; i++) if (!(fabs(v[i]) < 1e6)) return 0;
   for (int i = 0; i < 3; i++) p->rim[i] = (float)v[1 + i]; for (int i = 0; i < 6; i++) p->axis[i] = (float)v[4 + i]; p->light[0] = (float)v[10]; p->light[1] = (float)v[11];
   p->model = (int)v[12]; p->look = (int)v[13]; p->bw = (int)v[14]; float *f = &p->exposure; for (int i = 0; i < 16; i++) f[i] = (float)v[15 + i]; return p->rim[0] > 0 && p->rim[1] > 0 && p->rim[2] > 0;
 }
@@ -184,16 +208,20 @@ static int mask(const NFEdge *e, float *q) { float best = 9, t[2]; int k = 0; fo
 /* how much the colour of the film edge differs between the photos before i and the photos from i on */
 static float jump(const float *t, const char *ok, int lo, int hi, int i) { float v[2][2][NEAR]; int k[2] = {0, 0}; for (int j = i - 1; j >= lo && k[0] < NEAR; j--) if (ok[j]) { v[0][0][k[0]] = t[2 * j]; v[0][1][k[0]++] = t[2 * j + 1]; } for (int j = i; j < hi && k[1] < NEAR; j++) if (ok[j]) { v[1][0][k[1]] = t[2 * j]; v[1][1][k[1]++] = t[2 * j + 1]; }
   if (k[0] < 4 || k[1] < 4) return 0; float d = 0; for (int c = 0; c < 2; c++) d = fmaxf(d, fabsf(pct(v[0][c], k[0], .5f) - pct(v[1][c], k[1], .5f))); return d; }
-static void one_film(const NFScan *s, int cam, int n, NFPhoto *out) {
+/* the film most like this one, by camera and by the colour of its edge. The same film in the same light behind it stays within SAME */
+#define SAME .012f
+static const NFPhoto *seen(const float *rim, int cam, const NFPhoto *known, int nk) { float a[2], b[2], best = SAME; const NFPhoto *f = NULL; tone2(rim, a); for (int i = 0; i < nk; i++) if (known[i].model / 3 == cam && !known[i].bw && known[i].rim[1] > 0) { tone2(known[i].rim, b); float d = fmaxf(fabsf(a[0] - b[0]), fabsf(a[1] - b[1])); if (d < best) { best = d; f = known + i; } } return f; }
+static void one_film(const NFScan *s, int cam, int n, const NFPhoto *known, int nk, NFPhoto *out) {
   NFEdge *e = malloc(sizeof *e * n); float *g = malloc(sizeof(float) * n * NF_GRID * 3), *l = malloc(sizeof(float) * 2 * n); NFRoll R = {.model = 3 * cam}; if (!e || !g || !l) { free(e); free(g); free(l); return; }
   for (int i = 0; i < n; i++) e[i] = s[i].edge;
-  if (!nf_roll_edge(e, n)) for (int i = 0; i < n; i++) { float v[NF_GRID]; for (int c = 0; c < 3; c++) { for (int k = 0; k < NF_GRID; k++) v[k] = s[i].grid[3 * k + c]; e[i].rim[c] = powf(10, .03f - pct(v, NF_GRID, .004f)); } } // no edge anywhere: the clearest part of the picture has to do
+  int own = nf_roll_edge(e, n); if (!own) for (int i = 0; i < n; i++) { float v[NF_GRID]; for (int c = 0; c < 3; c++) { for (int k = 0; k < NF_GRID; k++) v[k] = s[i].grid[3 * k + c]; e[i].rim[c] = powf(10, .03f - pct(v, NF_GRID, .004f)); } } // no edge anywhere: the clearest part of the picture has to do
   for (int i = 0; i < n; i++) for (int k = 0; k < NF_GRID * 3; k++) g[(size_t)i * NF_GRID * 3 + k] = s[i].grid[k] + log10f(fmaxf(e[i].rim[k % 3], 1e-9f));
-  nf_roll(g, NULL, n, &R, l);
+  nf_roll_known(g, NULL, n, own ? seen(e[n / 2].rim, cam, known, nk) : NULL, &R, l);
   for (int i = 0; i < n; i++) { NFPhoto *p = out + i; memcpy(p->rim, e[i].rim, sizeof p->rim); memcpy(p->axis, R.axis, sizeof p->axis); p->light[0] = l[2 * i]; p->light[1] = l[2 * i + 1]; p->model = R.model; p->lightAmount = .5f; nf_expose(g + (size_t)i * NF_GRID * 3, p); }
   free(e); free(g); free(l);
 }
-int nf_film(const NFScan *s, const int *cam, int n, NFPhoto *out, int *film) {
+int nf_film(const NFScan *s, const int *cam, int n, NFPhoto *out, int *film) { return nf_film_known(s, cam, n, NULL, 0, out, film); }
+int nf_film_known(const NFScan *s, const int *cam, int n, const NFPhoto *known, int nk, NFPhoto *out, int *film) {
   float *t = calloc((size_t)n * 2 + 2, sizeof(float)); char *ok = calloc((size_t)n + 1, 1); if (!t || !ok) { free(t); free(ok); return 0; } int films = 0;
   memset(out, 0, sizeof *out * n); for (int i = 0; i < n; i++) { ok[i] = (char)mask(&s[i].edge, t + 2 * i); out[i].range = 1; }
   int *cut = malloc(sizeof(int) * (n + 1)); float *v = malloc(sizeof(float) * (n + 1)); if (!cut || !v) { free(t); free(ok); free(cut); free(v); return 0; }
@@ -203,7 +231,11 @@ int nf_film(const NFScan *s, const int *cam, int n, NFPhoto *out, int *film) {
     while (m > 1) { float best = 9; int bi = -1; for (int i = 0; i + 1 < m; i++) { float d = 0, mid[2]; for (int c = 0; c < 2; c++) { for (int q = 0; q < 2; q++) { int k = 0; for (int j = cut[i + q]; j < cut[i + q + 1]; j++) if (ok[j]) v[k++] = t[2 * j + c]; mid[q] = pct(v, k, .5f); } d = fmaxf(d, fabsf(mid[0] - mid[1])); }
         int shortest = cut[i + 1] - cut[i] < cut[i + 2] - cut[i + 1] ? cut[i + 1] - cut[i] : cut[i + 2] - cut[i + 1]; if (shortest < SHORT) d *= .001f; if (d < best) { best = d; bi = i; } }
       if (best >= 1.4f * OTHER) break; memmove(cut + bi + 1, cut + bi + 2, sizeof(int) * (m - bi - 1)); m--; }
-    for (int i = 0; i < m; i++) { one_film(s + cut[i], cam ? cam[a] == 1 : 0, cut[i + 1] - cut[i], out + cut[i]); if (film) for (int j = cut[i]; j < cut[i + 1]; j++) film[j] = films; films++; }
+    /* the change was found from groups of photos: now find the very photo where the new film starts */
+    for (int i = 1; i < m; i++) { float mid[2][2]; for (int q = 0; q < 2; q++) for (int c = 0; c < 2; c++) { int k = 0; for (int j = cut[i - 1 + q]; j < cut[i + q]; j++) if (ok[j]) v[k++] = t[2 * j + c]; mid[q][c] = pct(v, k, .5f); }
+      int lo = cut[i] - NEAR > cut[i - 1] + 1 ? cut[i] - NEAR : cut[i - 1] + 1, hi = cut[i] + NEAR < cut[i + 1] - 1 ? cut[i] + NEAR : cut[i + 1] - 1, at = cut[i]; float sum = 0, best = 1e9f;
+      for (int j = lo; j <= hi; j++) { if (sum < best - 1e-6f) { best = sum; at = j; } if (ok[j]) sum += fminf(hypotf(t[2 * j] - mid[0][0], t[2 * j + 1] - mid[0][1]), .1f) - fminf(hypotf(t[2 * j] - mid[1][0], t[2 * j + 1] - mid[1][1]), .1f); } cut[i] = at; }
+    for (int i = 0; i < m; i++) { one_film(s + cut[i], cam ? cam[a] == 1 : 0, cut[i + 1] - cut[i], known, nk, out + cut[i]); if (film) for (int j = cut[i]; j < cut[i + 1]; j++) film[j] = films; films++; }
     a = end; }
   free(cut); free(v);
   free(t); free(ok); return films;

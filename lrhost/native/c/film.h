@@ -13,7 +13,7 @@ extern "C" {
 enum { NF_LOOK_ACCURATE = 0, NF_LOOK_KODAK = 1, NF_LOOK_FUJI = 2, NF_LOOKS = 3 };
 enum { NF_MODEL_GENERAL = 0, NF_MODEL_KODAK = 1, NF_MODELS = 2 };
 /* The clear film edge of one scan. sides: how many edges agreed (0 = none found). rect: the picture inside the edges, 0..1 */
-typedef struct { float rim[3], rect[4]; int sides; float side[4][3]; int has[4]; float top; } NFEdge;
+typedef struct { float rim[3], rect[4]; int sides; float side[4][3]; int has[4]; float top, bright[3]; } NFEdge; // top, bright: green level and colour of the brightest part
 /* What a roll of film taught us. axis: red then blue, three numbers each. model: which film family fits */
 typedef struct { float rim[3], axis[6]; int model, frames, rejected; } NFRoll;                    // model in: 3 * camera (0 any, 1 Fujifilm X-T4). out: + film family (0 unsure, 1 Kodak, 2 Japanese Fujifilm)
 /* Everything one photo needs. All sliders are 0 when untouched */
@@ -35,6 +35,8 @@ int nf_roll_edge(NFEdge *e, int n);
 void nf_grid(const uint16_t *im, int w, int h, const float rect[4], const float rim[3], float *out);
 /* grids: n * NF_GRID * 3; use: n flags (0 = leave this photo out). light: n * 2 */
 void nf_roll(const float *grids, const unsigned char *use, int n, NFRoll *roll, float *light);
+/* known: the same film learned earlier from a whole roll, or null. Used when there are only a few photos now */
+void nf_roll_known(const float *grids, const unsigned char *use, int n, const NFPhoto *known, NFRoll *roll, float *light);
 /* starting exposure for one photo from its grid; range: 1 = keep the negative's own contrast */
 void nf_expose(const float *grid, NFPhoto *p);
 /* the user tapped something that should be grey; d: its density over the film edge */
@@ -45,6 +47,8 @@ int nf_scan(const uint16_t *im, int w, int h, const float *crop, NFScan *out);
 /* A folder of scans in the order they were taken, which may hold several films. Finds where the film changes, learns each film
    from all its photos and fills in everything but the sliders. camera: per photo, 0 any, 1 Fujifilm X-T4 sensor. film: per photo, which film it is on (may be null) */
 int nf_film(const NFScan *s, const int *camera, int n, NFPhoto *out, int *film);
+/* the same, remembering: known holds one photo of every film learned before from eight photos or more */
+int nf_film_known(const NFScan *s, const int *camera, int n, const NFPhoto *known, int nk, NFPhoto *out, int *film);
 /* The same thing as a row of numbers, which is how it is stored and synced: [0] = 1 (version), then the fields of NFPhoto in order */
 #define NF_VALUES 31
 int nf_load(const double *v, int n, NFPhoto *p);                 // 0 = not one of ours

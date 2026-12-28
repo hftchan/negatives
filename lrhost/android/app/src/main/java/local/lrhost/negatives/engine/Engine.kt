@@ -785,7 +785,7 @@ class NativeEngine(
         val cropped = !b.contentEquals(doubleArrayOf(0.0, 0.0, 1.0, 1.0))
         val key = st.src.cache + ".film" + if (cropped) b.joinToString("") { "-%.3f".format(java.util.Locale.ROOT, it) } else ""
         synchronized(filmScans) { filmScans[key] }?.let { return Pair(it, st.info.filmCamera) }
-        val file = File("${st.src.cache}.film1")
+        val file = File("${st.src.cache}.film2")
         if (!cropped && file.exists()) {
             val kept = runCatching { file.readBytes() }.getOrNull()
             if (kept != null && kept.size == NativeBridge.nativeFilmScanSize()) {
@@ -803,7 +803,8 @@ class NativeEngine(
         }
         val s = d.await()
         synchronized(filmScans) { filmScans[key] = s }
-        if (!cropped) runCatching { file.writeBytes(s) }
+        // .film1: measured by the first version, which took dark sides of a picture for film edge
+        if (!cropped) runCatching { file.writeBytes(s); File("${st.src.cache}.film1").delete() }
         return Pair(s, st.info.filmCamera)
     }
 

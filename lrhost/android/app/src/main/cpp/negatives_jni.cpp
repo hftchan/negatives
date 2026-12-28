@@ -950,7 +950,7 @@ JNIEXPORT jbyteArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nat
 }
 
 /* one row of NF_VALUES numbers per scan; null when a scan is not one of ours */
-JNIEXPORT jdoubleArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeFilmLearn(JNIEnv *env, jclass, jobjectArray jScans, jintArray jCameras) {
+JNIEXPORT jdoubleArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeFilmLearn(JNIEnv *env, jclass, jobjectArray jScans, jintArray jCameras, jdoubleArray jKnown) {
     const jsize n = env->GetArrayLength(jScans);
     if (n <= 0 || env->GetArrayLength(jCameras) != n) return nullptr;
     std::vector<NFScan> scans(n);
@@ -963,7 +963,14 @@ JNIEXPORT jdoubleArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_n
     }
     env->GetIntArrayRegion(jCameras, 0, n, cameras.data());
     std::vector<NFPhoto> photos(n);
-    nf_film(scans.data(), cameras.data(), n, photos.data(), nullptr);
+    std::vector<NFPhoto> known;
+    if (jKnown) {
+        std::vector<double> k(static_cast<size_t>(env->GetArrayLength(jKnown)));
+        env->GetDoubleArrayRegion(jKnown, 0, static_cast<jsize>(k.size()), k.data());
+        NFPhoto p;
+        for (size_t i = 0; i + NF_VALUES <= k.size(); i += NF_VALUES) if (nf_load(k.data() + i, NF_VALUES, &p)) known.push_back(p);
+    }
+    nf_film_known(scans.data(), cameras.data(), n, known.data(), static_cast<int>(known.size()), photos.data(), nullptr);
     std::vector<double> v(static_cast<size_t>(n) * NF_VALUES);
     for (jsize i = 0; i < n; i++) nf_save(&photos[i], v.data() + static_cast<size_t>(i) * NF_VALUES);
     jdoubleArray out = env->NewDoubleArray(n * NF_VALUES);

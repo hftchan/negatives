@@ -16,6 +16,10 @@ struct FilmPrint: Equatable {
   init?(text: String) { v = text.split(separator: " ").map { Double($0) ?? .nan }; guard v.count == Int(NF_VALUES), photo != nil else { return nil } }
   var text: String { v.map { String(format: "%.6g", $0) }.joined(separator: " ") }
   var photo: NFPhoto? { var p = NFPhoto(); return nf_load(v, Int32(v.count), &p) != 0 ? p : nil }
+  /// One print of every film that was learned from a whole roll (eight photos or more), out of all the prints in the library
+  static func films(_ prints: [String]) -> [FilmPrint] { var seen: [[Double]: (n: Int, print: FilmPrint)] = [:]
+    for q in prints.compactMap(FilmPrint.init(text:)) where !q.bw { seen[Array(q.v[4...9]), default: (0, q)].n += 1 }
+    return seen.values.filter { $0.n >= 8 }.map(\.print) }
   subscript(_ s: Slider) -> Double { get { v[s.rawValue] } set { v[s.rawValue] = newValue } }
   var look: Look { get { Look(rawValue: Int(v[13])) ?? .accurate } set { v[13] = Double(newValue.rawValue) } }
   var bw: Bool { get { v[14] != 0 } set { v[14] = newValue ? 1 : 0 } }
@@ -42,9 +46,10 @@ struct FilmPrint: Equatable {
 extension Info { /// cameras with the sensor the colours were tuned on
   var filmCamera: Int32 { ["X-T4", "X-T3", "X-T30", "X-T30 II", "X-PRO3", "X100V", "X-S10", "X-E4"].contains(model.uppercased().replacingOccurrences(of: "FUJIFILM ", with: "")) ? 1 : 0 } }
 /// learn the film from these scans, in the order they were taken, and make a print of each
-func filmPrints(_ scans: [(NFScan, Int32)]) -> (prints: [FilmPrint], films: [Int]) {
-  var out = [NFPhoto](repeating: NFPhoto(), count: scans.count), film = [Int32](repeating: 0, count: scans.count)
-  _ = nf_film(scans.map(\.0), scans.map(\.1), Int32(scans.count), &out, &film); return (out.map(FilmPrint.init), film.map(Int.init)) }
+/// known: films learned before, for when there are only a few photos now
+func filmPrints(_ scans: [(NFScan, Int32)], known: [FilmPrint] = []) -> (prints: [FilmPrint], films: [Int]) {
+  var out = [NFPhoto](repeating: NFPhoto(), count: scans.count), film = [Int32](repeating: 0, count: scans.count); let old = known.compactMap(\.photo)
+  _ = nf_film_known(scans.map(\.0), scans.map(\.1), Int32(scans.count), old, Int32(old.count), &out, &film); return (out.map(FilmPrint.init), film.map(Int.init)) }
 /// one scan's film edge and densities, small enough to keep
 extension NFScan { var data: Data { withUnsafeBytes(of: self) { Data($0) } }
   init?(_ d: Data) { guard d.count == MemoryLayout<NFScan>.size else { return nil }; self.init(); _ = withUnsafeMutableBytes(of: &self) { d.copyBytes(to: $0) } } }

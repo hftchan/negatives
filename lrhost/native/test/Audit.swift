@@ -4,6 +4,7 @@ import Foundation
 
 @main struct Audit {
   static func main() throws {
+    setvbuf(stdout, nil, _IOLBF, 0) // a stopped test must not swallow what passed before it
     let args = CommandLine.arguments
     guard args.count == 2 || args.count == 4 else { throw Fail("audit RAW [host count]") }
     let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -198,18 +199,31 @@ import Foundation
       var other = prints[1]; other.copyLook(from: q); precondition(other[.exposure] == -0.5 && other.look == .kodak && other.v[1...3] == prints[1].v[1...3] && other.v[16] == prints[1].v[16])
       q.reset(); precondition(q.text == prints[0].text)
       let (same, _) = filmPrints([(scan, 1), (scan, 1), (scan, 0)]); precondition(same == prints, "the same film gives the same result")
+      // a film learned from a whole roll is remembered for a single photo of it; another camera, or too few photos, is not
+      let whole = filmPrints([(NFScan, Int32)](repeating: (scan, 1), count: 9)).prints, library = whole.map(\.text), known = FilmPrint.films(library + [q.text])
+      precondition(known.count == 1 && known[0].v[4...9] == FilmPrint(text: library[0])!.v[4...9] && FilmPrint.films(Array(library.prefix(7))).isEmpty)
+      let alone = filmPrints([(scan, 1)]).prints[0], helped = filmPrints([(scan, 1)], known: known).prints[0]
+      func off(_ a: FilmPrint) -> Double { zip(a.v[4...9], whole[0].v[4...9]).map { abs($0 - $1) }.max()! }
+      if !(off(helped) < off(alone)) { print("film memory: edges \(edges), whole \(whole[0].text), alone \(alone.text), helped \(helped.text)"); fflush(stdout) }
+      precondition(edges == 0 || off(helped) < off(alone), "film memory"); precondition(filmPrints([(scan, 0)], known: known).prints[0] == filmPrints([(scan, 0)]).prints[0])
+      print(String(format: "PASS film memory: %.3f from the whole roll instead of %.3f", off(helped), off(alone)))
       var s = FULL; s.merge(FilmLab.developSettings(for: FilmLab.Recipe(analysis: analysis))); let older = Plan(prof, neutral, s, nil); prints[0].write(to: &s)
       precondition(!older.plain && Plan(prof, neutral, s, nil).plain)
       let stored = try J(parse: J.obj(s).text).object!; precondition(FilmPrint(settings: stored) == FilmPrint(text: prints[0].text), "settings survive storage")
       var touched = s; touched["ToneCurvePV2012Red"] = .arr([0, 255, 255, 0]); precondition(!Plan(prof, neutral, touched, nil).plain, "other edits win")
       var gone = s; gone[FilmPrint.key] = ""; precondition(!Plan(prof, neutral, gone, nil).plain)
       precondition(!xmp(s, nil).contains(FilmPrint.key))
+      // CIELAB: one unit is about the smallest difference an eye can see side by side
+      func lab(_ c: [Double]) -> [Double] { let f = [[0.4124, 0.3576, 0.1805], [0.2126, 0.7152, 0.0722], [0.0193, 0.1192, 0.9505]].enumerated().map { (i, m) -> Double in let t = (m[0] * c[0] + m[1] * c[1] + m[2] * c[2]) / [0.9505, 1, 1.089][i]; return t > 0.008856 ? cbrt(t) : 7.787 * t + 16.0 / 116 }; return [116 * f[1] - 16, 500 * (f[0] - f[1]), 200 * (f[1] - f[2])] }
       for look in FilmPrint.Look.allCases { for fine in [false, true] {
-        var p = prints[0]; p.look = look; var t = s; p.write(to: &t); let plan = Plan(prof, neutral, t, nil, fine: fine), rim = p.v[1...3].map(Float.init); var photo = p.photo!, worst: Float = 0, total: Float = 0, n: Float = 0
+        var p = prints[0]; p.look = look; var t = s; p.write(to: &t); let plan = Plan(prof, neutral, t, nil, fine: fine), rim = p.v[1...3].map(Float.init); var photo = p.photo!, all: [Float] = [], spot = ""
         for i in 0..<9 { for j in -2...2 { for k in -2...2 { let g = 0.08 + 0.16 * Float(i); var d = [g + 0.05 * Float(j), g, g + 0.05 * Float(k)], want = [Float](repeating: 0, count: 3), got = want, px = (0..<3).map { rim[$0] * pow(10, -d[$0]) }
           nf_colour(&photo, &d, &want); plan.with { nr_render($0, &px, &got, 1) }; var out = [UInt8](repeating: 0, count: 3); nr_space(got, 1, Space.sRGB.matrix.map(Float.init), 0, 8, 3, &out)
-          for c in 0..<3 { let e = abs(Float(out[c]) / 255 - Float(FilmLab.linearToSRGB(Double(want[c])))); worst = max(worst, e); total += e; n += 1 } } } }
-        print(String(format: "  look %d, %@: average error %.4f, worst %.4f", look.rawValue, fine ? "files" : "screen", total / n, worst)); precondition(total / n < (fine ? 0.004 : 0.008) && worst < 0.1, "the largest errors sit where a colour is about to clip to white") } }
+          let x = lab(out.map { let v = Double($0) / 255; return v <= 0.04045 ? v / 12.92 : pow((v + 0.055) / 1.055, 2.4) }), y = lab(want.map(Double.init)), e = Float(sqrt(zip(x, y).reduce(0) { $0 + ($1.0 - $1.1) * ($1.0 - $1.1) }))
+          if e > all.max() ?? 0 { spot = "density \(d), wanted \(want)" }; all.append(e) } } }
+        all.sort(); let mean = all.reduce(0, +) / Float(all.count), most = all[all.count * 99 / 100], worst = all.last!
+        print(String(format: "  look %d, %@: average colour error %.2f, 99 in 100 below %.2f, worst %.2f at ", look.rawValue, fine ? "files" : "screen", mean, most, worst) + spot)
+        precondition(mean < (fine ? 0.5 : 1) && most < (fine ? 3 : 6), "the largest errors sit where a colour leaves the screen's range") } }
       let t1 = Date().timeIntervalSinceReferenceDate; for _ in 0..<20 { _ = Plan(prof, neutral, s, nil) }; print(String(format: "PASS Film Lab 2: %d film edges, %@, storage, fallback, tables (%.1f ms per change)", edges, prints[0].film, (Date().timeIntervalSinceReferenceDate - t1) * 50))
     }
 

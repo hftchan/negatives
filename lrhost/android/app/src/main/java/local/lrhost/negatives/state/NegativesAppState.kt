@@ -819,7 +819,9 @@ class NegativesAppState(val context: Context) {
                 .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it; if (p.id in want) say("${p.name}: ${it.message}") }
         }
         if (scans.isEmpty()) return
-        val prints = runCatching { withContext(Dispatchers.Default) { FilmPrint.learn(scans, cameras) } }
+        // a few photos alone say little about the film: remember the films learned before
+        val library = if (scans.size <= 6) rolls.flatMap { r -> r.saved.values.mapNotNull { it.filmLab?.print } } else emptyList()
+        val prints = runCatching { withContext(Dispatchers.Default) { FilmPrint.learn(scans, cameras, FilmPrint.films(library)) } }
             .onFailure { say(it.message ?: "The film could not be measured") }.getOrNull() ?: return
         if (filmLabSession !== session) return
         for ((p, fresh) in from.zip(prints)) {
@@ -1099,7 +1101,7 @@ class NegativesAppState(val context: Context) {
         r.photos.remove(p)
         onGpuDrop?.invoke(p.id)
         File(p.src.file).delete()
-        listOf("json", "s", "t", "jpg", "film1").forEach { File("${p.src.cache}.$it").delete() }
+        listOf("json", "s", "t", "jpg", "film1", "film2").forEach { File("${p.src.cache}.$it").delete() }
     }
 
     fun removePhotoEverywhere(p: PhotoModel) {

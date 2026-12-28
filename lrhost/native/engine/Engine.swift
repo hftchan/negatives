@@ -107,12 +107,12 @@ final class Engine { static let BIG: Int32 = 2200, SMALL: Int32 = 1100, THUMB: I
     let (p, settings, _) = try await snapshot(id), b = box(settings), cropped = b != [0, 0, 1, 1]
     let key = p.src.cache + ".film" + (cropped ? String(format: "-%.3f-%.3f-%.3f-%.3f", b[0], b[1], b[2], b[3]) : "")
     if let hit = filmScans.use({ $0[key] }) { return (hit, p.info.filmCamera) }
-    let file = URL(fileURLWithPath: p.src.cache + ".film1")
+    let file = URL(fileURLWithPath: p.src.cache + ".film2")
     if !cropped, let d = try? Data(contentsOf: file), let s = NFScan(d) { filmScans.use { $0[key] = s }; return (s, p.info.filmCamera) }
     let m = try await small(id)
     let s: NFScan = try await raw.run(urgent: true) { var s = NFScan(); if cropped { _ = nf_scan(m.p, Int32(m.w), Int32(m.h), b.map(Float.init), &s) } else { _ = nf_scan(m.p, Int32(m.w), Int32(m.h), nil, &s) }; return s }
     filmScans.use { if $0.count > 600 { $0.removeAll() }; $0[key] = s }
-    if !cropped { try? s.data.write(to: file) }
+    if !cropped { try? s.data.write(to: file); try? FileManager.default.removeItem(atPath: p.src.cache + ".film1") } // .film1: measured by the first version, which took dark sides of a picture for film edge
     return (s, p.info.filmCamera) }
   /// what the average colour is at a tapped spot (0..1 of the uncropped picture)
   func filmColour(_ id: Int, _ x: Double, _ y: Double) async throws -> [Double] {
