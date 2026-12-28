@@ -108,7 +108,24 @@ static int dust_test(void) {
     if (a[4 * i + 3] == 1 && b[4 * i + 1] < 5000) left++;
     if (a[4 * i + 3] == 2 && b[4 * i + 1] != a[4 * i + 1]) harm++;
   }
-  free(a); free(b);
+  /* In-place is the path used for exports. Check both that and the
+     optional mask against the out-of-place repair above. */
+  uint8_t *mask = (uint8_t *)malloc(N * N);
+  NRDustStats inplace;
+  ok = ok && mask && nr_dust_repair(a, a, N, N, .7f, 0, mask, &inplace);
+  int count = 0;
+  for (int i = 0; ok && i < N * N; i++) {
+    if (mask[i] > 1 || (a[4 * i + 3] == 2 && mask[i])) ok = 0;
+    count += mask[i];
+  }
+  ok = ok && count > 0 && count == st.mask_pixels && count == inplace.mask_pixels &&
+       st.speck_count == inplace.speck_count && st.hair_count == inplace.hair_count &&
+       st.rejected_edges == inplace.rejected_edges && !memcmp(a, b, sizeof(*a) * N * N * 4);
+  /* No-op settings leave no stale mask or statistics, even after a repair. */
+  ok = ok && nr_dust_repair(a, a, N, N, 0, 1, mask, &inplace) && !inplace.mask_pixels &&
+       !memcmp(a, b, sizeof(*a) * N * N * 4);
+  for (int i = 0; ok && i < N * N; i++) if (mask[i]) ok = 0;
+  free(mask); free(a); free(b);
   if (!ok || left > 8 || harm) { fprintf(stderr, "FAIL: dust repair left %d dust pixels, changed %d wall pixels\n", left, harm); return 0; }
   printf("PASS dust and hair repaired on sky, wall untouched\n");
   return 1;

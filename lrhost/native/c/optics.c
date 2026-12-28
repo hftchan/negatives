@@ -3,6 +3,7 @@
 // radially-adaptive HaloGuard Scan Detail (also implemented as a tiled Metal kernel).
 #include "optics.h"
 #include <stdatomic.h>
+#include <stddef.h>
 #include <limits.h>
 #include <math.h>
 #include <pthread.h>
@@ -675,31 +676,42 @@ int nr_flat_apply(uint16_t *rgba, int w, int h, const NRFlat *flat) {
 /* ============================================================================
  * 4. PHYSICS-GATED FILM DUST, HAIR, FIBRE & SCRATCH REPAIR (nr_dust v4)
  * ============================================================================ */
-typedef struct {
-  const uint16_t *src;
-  uint16_t *D;
-  int w, h;
-} DustDensJob;
-
-static void dust_dens_row(void *ctx, int y, int worker) {
-  (void)worker;
-  DustDensJob *J = (DustDensJob *)ctx;
-  const uint16_t *s = J->src + (size_t)y * J->w * 4;
-  uint16_t *d = J->D + (size_t)y * J->w * 3;
-  for (int x = 0; x < J->w; x++) {
-    for (int c = 0; c < 3; c++) {
-      float v = (float)s[4 * x + c];
-      if (v < 15.f) v = 15.f;
-      int q = (int)(-log10f(v * (1.f / 65535.f)) * 10000.f + 0.5f);
-      d[3 * x + c] = (uint16_t)opt_icl(q, 0, 65535);
-    }
+/* The input is 16-bit. Quantise each possible value once, with the same
+   black floor and rounding as the scan, then read directly from RGBA.
+   No frame-sized density copy is needed, even in place: all detection
+   and mask construction finish before the first repaired pixel is written. */
+static uint16_t dust_lut[65536];
+static pthread_once_t dust_once = PTHREAD_ONCE_INIT;
+static void dust_init(void) {
+  for (int i = 0; i < 65536; i++) {
+    float v = i < 15 ? 15.f : (float)i;
+    int q = (int)(-log10f(v * (1.f / 65535.f)) * 10000.f + 0.5f);
+    dust_lut[i] = (uint16_t)opt_icl(q, 0, 65535);
   }
 }
+static inline int dust_q(const uint16_t *src, size_t i, int c) {
+  return dust_lut[src[4 * i + c]];
+}
+static inline float dust_d(const uint16_t *src, size_t i, int c) {
+  return dust_q(src, i, c) * 1e-4f;
+}
 
+/* A seed records which of the 12 pairs gave the strongest green contrast.
+   Re-read just that pair for the component peak, without a float per pixel.
+   Zero means no seed. The top bit marks a seed already on the queue. */
+static const int dust_dirs[4][2] = {{1, 0}, {0, 1}, {1, 1}, {1, -1}};
+static const int dust_rads[3] = {4, 7, 11};
+enum { DUST_QUEUED = 128 };
+static float dust_peak(const uint16_t *src, size_t i, int w, uint8_t seed) {
+  int pair = (seed & ~DUST_QUEUED) - 1;
+  int dx = dust_dirs[pair / 3][0], dy = dust_dirs[pair / 3][1];
+  ptrdiff_t offset = ((ptrdiff_t)dy * w + dx) * dust_rads[pair % 3];
+  float a = dust_d(src, i - offset, 1), b = dust_d(src, i + offset, 1);
+  return dust_d(src, i, 1) - (a > b ? a : b);
+}
 typedef struct {
-  const uint16_t *D;
+  const uint16_t *src;
   uint8_t *seed;
-  float *peakD;
   int w, h, x0, x1, y0, y1, is_bw;
   float thr_min, thr_iso1;
 } DustDetectJob;
@@ -709,41 +721,40 @@ static void dust_detect_row(void *ctx, int y, int worker) {
   DustDetectJob *J = (DustDetectJob *)ctx;
   if (y < J->y0 || y >= J->y1) return;
   const int w = J->w;
-  const uint16_t *D = J->D;
-  const uint16_t *dRow = D + (size_t)y * w * 3;
-  static const int dirs[4][2] = {{1, 0}, {0, 1}, {1, 1}, {1, -1}};
-  static const int rads[3] = {4, 7, 11};
+  const uint16_t *src = J->src;
   static const int rx[12] = {-14, 14, 0, 0, -10, 10, -10, 10, -14, 14, -5, 5};
   static const int ry[12] = {0, 0, -14, 14, -10, 10, 10, -10, -5, 5, -14, 14};
   const int quick_thr = (int)(J->thr_min * 8500.f);
 
   for (int x = J->x0; x < J->x1; x++) {
-    int dg0 = dRow[3 * x + 1];
-    int m1 = dRow[3 * (x - 8) + 1], m2 = dRow[3 * (x + 8) + 1];
-    int m3 = D[((size_t)(y - 8) * w + x) * 3 + 1], m4 = D[((size_t)(y + 8) * w + x) * 3 + 1];
+    size_t at = (size_t)y * w + x;
+    int dg0 = dust_q(src, at, 1);
+    int m1 = dust_q(src, at - 8, 1), m2 = dust_q(src, at + 8, 1);
+    int m3 = dust_q(src, at - 8u * w, 1), m4 = dust_q(src, at + 8u * w, 1);
     int mn8 = m1 < m2 ? m1 : m2;
     if (m3 < mn8) mn8 = m3;
     if (m4 < mn8) mn8 = m4;
     if (dg0 - mn8 < quick_thr) continue;
 
     float bestDelta[3] = {0, 0, 0}, innerDelta = 0.f, bestSymG = 0.f;
-    int axesIso = 0, symAxes = 0;
+    int axesIso = 0, symAxes = 0, greenPair = 0;
     int c_start = J->is_bw ? 1 : 0, c_end = J->is_bw ? 2 : 3;
     for (int c = c_start; c < c_end; c++) {
-      float c0 = D[((size_t)y * w + x) * 3 + c] * 1e-4f;
+      float c0 = dust_d(src, at, c);
       float bestD = 0.f, bestIn = 0.f, bestSym = 0.f;
       int iso = 0, sym = 0;
       for (int d = 0; d < 4; d++) {
-        int dx = dirs[d][0], dy = dirs[d][1];
+        int dx = dust_dirs[d][0], dy = dust_dirs[d][1];
         float bestAxis = 0.f, axisSym = 0.f;
         for (int ri = 0; ri < 3; ri++) {
-          int rad = rads[ri];
-          float a = D[((size_t)(y - dy * rad) * w + (x - dx * rad)) * 3 + c] * 1e-4f;
-          float b = D[((size_t)(y + dy * rad) * w + (x + dx * rad)) * 3 + c] * 1e-4f;
+          int rad = dust_rads[ri];
+          float a = dust_d(src, (size_t)(y - dy * rad) * w + (x - dx * rad), c);
+          float b = dust_d(src, (size_t)(y + dy * rad) * w + (x + dx * rad), c);
           float mx = a > b ? a : b, mn = a < b ? a : b;
           float delta = c0 - mx;
           float span = c0 - mn;
           float s = span > 1e-4f ? delta / span : 0.f;
+          if (c == 1 && delta > bestAxis && delta > bestD) greenPair = 1 + 3 * d + ri;
           if (delta > bestAxis) { bestAxis = delta; axisSym = s; }
           if (c == 1 && rad == 4 && delta > bestIn) bestIn = delta;
         }
@@ -757,7 +768,7 @@ static void dust_detect_row(void *ctx, int y, int worker) {
     }
     float dG = bestDelta[1], dMin = dG, dMax = dG;
     if (!J->is_bw) {
-      float c0B = D[((size_t)y * w + x) * 3 + 2] * 1e-4f;
+      float c0B = dust_d(src, at, 2);
       float bgB = c0B - bestDelta[2];
       float rgMin = fminf(bestDelta[0], bestDelta[1]);
       float rgMax = fmaxf(bestDelta[0], bestDelta[1]);
@@ -781,7 +792,7 @@ static void dust_detect_row(void *ctx, int y, int worker) {
 
     float rVals[12], rMean = 0.f, maxOpp = 0.f;
     for (int k = 0; k < 12; k++) {
-      rVals[k] = D[((size_t)(y + ry[k]) * w + (x + rx[k])) * 3 + 1] * 1e-4f;
+      rVals[k] = dust_d(src, (size_t)(y + ry[k]) * w + (x + rx[k]), 1);
       rMean += rVals[k];
     }
     for (int k = 0; k < 12; k += 2) {
@@ -795,8 +806,7 @@ static void dust_detect_row(void *ctx, int y, int worker) {
     if (rStd > 0.11f || dG < 4.0f * rStd) continue;
     if (maxOpp > 0.16f && dG < 3.2f * maxOpp) continue;
 
-    J->seed[(size_t)y * w + x] = 1;
-    J->peakD[(size_t)y * w + x] = dG;
+    J->seed[at] = (uint8_t)greenPair;
   }
 }
 
@@ -840,7 +850,7 @@ static int part_of_pattern(const DustComp *comps, const int *group, const uint8_
    repair erases something real. So only marks on a plain background are repaired. A smooth slope of light is allowed for.
    Returns how far the surroundings leave a smooth slope at 9 places in 10 (density), so that the faint ends of a hair do not count;
    9 if there is too little to judge. busy: the part of the surroundings that stands out about as much as the mark itself */
-static float dust_unevenness(const uint16_t *D, const uint8_t *seed, int w, int h, const DustComp *cp, float *worst, float *busy) {
+static float dust_unevenness(const uint16_t *src, const uint8_t *seed, int w, int h, const DustComp *cp, float *worst, float *busy) {
   enum { MOST = 1600, AROUND = 34, CLEAR = 7 };
   float X[MOST], Y[MOST], V[MOST]; int n = 0, seen = 0;
   int H = cp->maxY - cp->minY + 2 * AROUND, W = cp->maxX - cp->minX + 2 * AROUND, step = 5;
@@ -850,7 +860,7 @@ static float dust_unevenness(const uint16_t *D, const uint8_t *seed, int w, int 
     seen++; int hit = 0, sum = 0;
     for (int j = -CLEAR; j <= CLEAR && !hit; j++) for (int i = -CLEAR; i <= CLEAR; i++) if (seed[(size_t)(y + j) * w + x + i]) { hit = 1; break; }
     if (hit) continue;
-    for (int j = -2; j <= 2; j++) for (int i = -2; i <= 2; i++) sum += D[((size_t)(y + j) * w + x + i) * 3 + 1];
+    for (int j = -2; j <= 2; j++) for (int i = -2; i <= 2; i++) sum += dust_q(src, (size_t)(y + j) * w + x + i, 1);
     X[n] = (float)(x - cp->cx); Y[n] = (float)(y - cp->cy); V[n++] = (float)sum * (1e-4f / 25.f);
   }
   *worst = 9.f; *busy = 1.f; if (n < 24 || n * 2 < seen) return 9.f;
@@ -874,7 +884,8 @@ static float xorshift_randn(uint32_t *rng) {
 
 int nr_dust_repair(const uint16_t *src, uint16_t *dst, int w, int h,
                    float strength, int is_bw, uint8_t *mask_out, NRDustStats *stats) {
-  if (!src || !dst || w < 64 || h < 64) return 0;
+  if (!src || !dst || w < 64 || h < 64 || !isfinite(strength) ||
+      (size_t)w > (size_t)INT_MAX / h || (size_t)w > SIZE_MAX / 8 / h) return 0;
   if (stats) memset(stats, 0, sizeof(*stats));
   if (src != dst) memcpy(dst, src, (size_t)w * h * 4 * sizeof(uint16_t));
   if (mask_out) memset(mask_out, 0, (size_t)w * h);
@@ -882,18 +893,13 @@ int nr_dust_repair(const uint16_t *src, uint16_t *dst, int w, int h,
   if (strength <= 0.001f) return 1;
 
   size_t npix = (size_t)w * h;
-  uint16_t *D = (uint16_t *)malloc(npix * 3 * sizeof(uint16_t));
+  pthread_once(&dust_once, dust_init);
   uint8_t *seed = (uint8_t *)calloc(npix, 1);
-  uint8_t *vis = (uint8_t *)calloc(npix, 1);
   uint8_t *mask = mask_out ? mask_out : (uint8_t *)calloc(npix, 1);
-  float *peakD = (float *)calloc(npix, sizeof(float));
-  if (!D || !seed || !vis || !mask || !peakD) {
-    free(D); free(seed); free(vis); if (!mask_out) free(mask); free(peakD);
+  if (!seed || !mask) {
+    free(seed); if (!mask_out) free(mask);
     return 0;
   }
-
-  DustDensJob dj = {src, D, w, h};
-  nr_parallel(h, dust_dens_row, &dj);
 
   /* nearly to the rim: the edge of the film picture itself is no plain background, so it is left alone below */
   int y0 = (int)(h * .025f), y1 = h - y0, x0 = (int)(w * .025f), x1 = w - x0;
@@ -902,7 +908,7 @@ int nr_dust_repair(const uint16_t *src, uint16_t *dst, int w, int h,
   if (x0 < 16) x0 = 16;
   if (x1 > w - 16) x1 = w - 16;
 
-  DustDetectJob det = {D, seed, peakD, w, h, x0, x1, y0, y1, is_bw,
+  DustDetectJob det = {src, seed, w, h, x0, x1, y0, y1, is_bw,
                        0.28f - 0.10f * strength, 0.36f - 0.08f * strength};
   nr_parallel(h, dust_detect_row, &det);
 
@@ -912,27 +918,26 @@ int nr_dust_repair(const uint16_t *src, uint16_t *dst, int w, int h,
   DustComp *comps = (DustComp *)malloc(sizeof(DustComp) * (size_t)comp_cap);
   if (!queue || !all_pts || !comps) {
     free(queue); free(all_pts); free(comps);
-    free(D); free(seed); free(vis); if (!mask_out) free(mask); free(peakD);
+    free(seed); if (!mask_out) free(mask);
     return 0;
   }
 
   for (int y = y0; y < y1; y++) {
     for (int x = x0; x < x1; x++) {
       size_t idx = (size_t)y * w + x;
-      if (!seed[idx] || vis[idx]) continue;
+      if (!seed[idx] || (seed[idx] & DUST_QUEUED)) continue;
       int qh = 0, qt = 0, p_start = pt_n;
       int minX = x, maxX = x, minY = y, maxY = y;
       float pk = 0.f;
-      queue[qt++] = (Pt){y, x}; vis[idx] = 1;
+      queue[qt++] = (Pt){y, x}; seed[idx] |= DUST_QUEUED;
       while (qh < qt) {
         Pt cur = queue[qh++];
         if (pt_n == pt_cap) {
           int ncap = pt_cap <= INT_MAX / 2 ? pt_cap * 2 : 0;
           Pt *np = ncap ? (Pt *)realloc(all_pts, sizeof(Pt) * (size_t)ncap) : NULL;
           if (!np) {
-            free(queue); free(all_pts); free(comps); free(D); free(seed); free(vis);
+            free(queue); free(all_pts); free(comps); free(seed);
             if (!mask_out) free(mask);
-            free(peakD);
             return 0;
           }
           all_pts = np;
@@ -943,13 +948,14 @@ int nr_dust_repair(const uint16_t *src, uint16_t *dst, int w, int h,
         if (cur.x > maxX) maxX = cur.x;
         if (cur.y < minY) minY = cur.y;
         if (cur.y > maxY) maxY = cur.y;
-        float pd = peakD[(size_t)cur.y * w + cur.x];
+        size_t pos = (size_t)cur.y * w + cur.x;
+        float pd = dust_peak(src, pos, w, seed[pos]);
         if (pd > pk) pk = pd;
         for (int dy = -3; dy <= 3; dy++) for (int dx = -3; dx <= 3; dx++) {
           int ny = cur.y + dy, nx = cur.x + dx;
           if (ny < y0 || ny >= y1 || nx < x0 || nx >= x1) continue;
           size_t ni = (size_t)ny * w + nx;
-          if (seed[ni] && !vis[ni]) {
+          if (seed[ni] && !(seed[ni] & DUST_QUEUED)) {
             if (qt == qcap) {
               int ncap = qcap * 2;
               Pt *nq = (Pt *)realloc(queue, sizeof(Pt) * (size_t)ncap);
@@ -957,7 +963,7 @@ int nr_dust_repair(const uint16_t *src, uint16_t *dst, int w, int h,
               queue = nq;
               qcap = ncap;
             }
-            vis[ni] = 1; queue[qt++] = (Pt){ny, nx};
+            seed[ni] |= DUST_QUEUED; queue[qt++] = (Pt){ny, nx};
           }
         }
       }
@@ -975,6 +981,10 @@ int nr_dust_repair(const uint16_t *src, uint16_t *dst, int w, int h,
     }
   }
 
+  if (!comp_n) {
+    free(queue); free(all_pts); free(comps); free(seed); if (!mask_out) free(mask);
+    return 1;
+  }
   int bg_cap = 2048;
   float *bg[3] = {
     (float *)malloc(sizeof(float) * (size_t)bg_cap),
@@ -986,17 +996,23 @@ int nr_dust_repair(const uint16_t *src, uint16_t *dst, int w, int h,
 
   int *group = (int *)malloc(sizeof(int) * (size_t)(comp_n > 0 ? comp_n : 1));
   uint8_t *pattern = (uint8_t *)calloc((size_t)(comp_n > 0 ? comp_n : 1), 1);
-  if (group) {
+  if (!bg[0] || !bg[1] || !bg[2] || !grown || !group || !pattern) {
+    /* Under pressure, never repair a scene without its edge protection. */
+    free(bg[0]); free(bg[1]); free(bg[2]); free(grown); free(group); free(pattern);
+    free(queue); free(all_pts); free(comps); free(seed); if (!mask_out) free(mask);
+    return 0;
+  }
+  {
     for (int i = 0; i < comp_n; i++) group[i] = i;
     for (int i = 0; i < comp_n; i++) for (int j = i + 1; j < comp_n; j++) {
       if (group[i] == group[j] || dust_gap(comps[i].minX, comps[i].maxX, comps[j].minX, comps[j].maxX) > 14 || dust_gap(comps[i].minY, comps[i].maxY, comps[j].minY, comps[j].maxY) > 14) continue;
       int from = group[j], to = group[i];
       for (int k = 0; k < comp_n; k++) if (group[k] == from) group[k] = to;
     }
-    if (pattern) dust_patterns(comps, group, pattern, comp_n);
+    dust_patterns(comps, group, pattern, comp_n);
   }
 
-  if (bg[0] && bg[1] && bg[2] && grown) {
+  {
     for (int i = 0; i < comp_n; i++) {
       int nbrs = 0;
       for (int j = 0; j < comp_n; j++) {
@@ -1005,8 +1021,8 @@ int nr_dust_repair(const uint16_t *src, uint16_t *dst, int w, int h,
       if (nbrs >= 4 && comps[i].pk < 0.55f) continue;
       DustComp *cp = &comps[i];
 
-      if (group && part_of_pattern(comps, group, pattern, comp_n, i)) { rejected_edges++; continue; }
-      float worst, busy, uneven = dust_unevenness(D, seed, w, h, cp, &worst, &busy);
+      if (part_of_pattern(comps, group, pattern, comp_n, i)) { rejected_edges++; continue; }
+      float worst, busy, uneven = dust_unevenness(src, seed, w, h, cp, &worst, &busy);
 #ifdef DUST_TRACE
       fprintf(stderr, "comp %d %d pk %.2f n %d uneven %.4f worst %.3f busy %.3f\n", cp->cx, cp->cy, cp->pk, cp->count, uneven, worst, busy);
 #endif
@@ -1034,7 +1050,7 @@ int nr_dust_repair(const uint16_t *src, uint16_t *dst, int w, int h,
             bg_cap = ncap;
           }
           size_t bi = (size_t)y * w + x;
-          float dr = D[bi * 3] * 1e-4f, dg = D[bi * 3 + 1] * 1e-4f, db = D[bi * 3 + 2] * 1e-4f;
+          float dr = dust_d(src, bi, 0), dg = dust_d(src, bi, 1), db = dust_d(src, bi, 2);
           bg[0][bn] = dr; bg[1][bn] = dg; bg[2][bn] = db; bn++;
           if (y < cp->minY - 4 && x >= cp->minX && x <= cp->maxX) { sTop += dg; nTop++; }
           if (y > cp->maxY + 4 && x >= cp->minX && x <= cp->maxX) { sBot += dg; nBot++; }
@@ -1077,7 +1093,7 @@ int nr_dust_repair(const uint16_t *src, uint16_t *dst, int w, int h,
           if (ny < gy0 || ny > gy1 || nx < gx0 || nx > gx1) continue;
           size_t ni = (size_t)ny * w + nx;
           if (mask[ni]) continue;
-          float dr = D[ni * 3] * 1e-4f, dg = D[ni * 3 + 1] * 1e-4f, db = D[ni * 3 + 2] * 1e-4f;
+          float dr = dust_d(src, ni, 0), dg = dust_d(src, ni, 1), db = dust_d(src, ni, 2);
           int ok = dg > bgP75[1] + 0.065f;
           if (ok && !is_bw) {
             int blue_ok = (bgP75[2] > 2.2f) ? (db >= bgP75[2] + fminf(0.042f, 0.35f * fmaxf(0.f, 3.64f - bgP75[2])))
@@ -1120,12 +1136,23 @@ int nr_dust_repair(const uint16_t *src, uint16_t *dst, int w, int h,
   int mask_pixels = 0;
   for (size_t i = 0; i < npix; i++) if (mask[i]) { mask[i] = 1; mask_pixels++; }
 
+  if (!mask_pixels) {
+    free(queue); free(seed); if (!mask_out) free(mask);
+    if (stats) stats->rejected_edges = rejected_edges;
+    return 1;
+  }
+  /* The seed map is dead now. Reuse it for the repair traversal. */
+  uint8_t *vis = seed;
   memset(vis, 0, npix);
   uint32_t rng = 0x9E3779B9u;
   float blend = strength >= 0.5f ? 1.f : strength * 2.f;
   int comp_pt_cap = 4096;
   Pt *cpts = (Pt *)malloc(sizeof(Pt) * (size_t)comp_pt_cap);
-  if (cpts) {
+  if (!cpts) {
+    free(queue); free(seed); if (mask_out) memset(mask, 0, npix); else free(mask);
+    return 0;
+  }
+  {
     static const int dy4[4] = {-1, 1, 0, 0}, dx4[4] = {0, 0, -1, 1};
     for (int y = y0; y < y1; y++) {
       for (int x = x0; x < x1; x++) {
@@ -1229,7 +1256,7 @@ int nr_dust_repair(const uint16_t *src, uint16_t *dst, int w, int h,
     }
     free(cpts);
   }
-  free(queue); free(D); free(seed); free(vis); if (!mask_out) free(mask); free(peakD);
+  free(queue); free(seed); if (!mask_out) free(mask);
   if (stats) {
     stats->mask_pixels = mask_pixels;
     stats->speck_count = speck_cnt;
