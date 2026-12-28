@@ -52,6 +52,8 @@ void nr_spline(const double *pts, int count, float *out);   // O(N) natural cubi
 void nr_cut(const uint16_t *im, int w, int h, int x0, int y0, int cw, int ch, int W, int H, float *out);
 void nr_render(const NRPlan *, const float *in, float *out, size_t n);              // camera colour -> encoded ProPhoto; in == out allowed
 void nr_space(const float *in, size_t n, const float M[9], int curve, int bits, int stride, void *out);  // curve: 0 sRGB, 1 2.2, 2 1.8; bits 8 or 16
+#define NR_ICC 3072
+int nr_icc(const float M[9], int curve, const char *name, uint8_t out[NR_ICC]);   // the colour profile that goes with nr_space; returns its length
 typedef struct { const uint16_t *px; int w, h; float scale[3]; int crop[4], rot, W, H; float sharpen; float M[9]; int curve, bits, stride; } NRDevelop;   // W, H: size of the turned result
 int nr_develop(const NRDevelop *, const NRPlan *, void *out, volatile float *done);
 uint16_t *nr_full_half(const uint16_t *px, int w, const float scale[3], const int crop[4]);   // part of nr_raw_full's picture as half-float RGBA; free()

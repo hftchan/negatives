@@ -219,11 +219,13 @@ object Exporter {
         val (rawBmp, info) = engine.develop(photoEid, options.longEdge.takeIf { it > 0 }, options.space, bits, channels, options.sharpen, best, options.clean)
         val bmp = if (options.format == ExportFormat.JXL || options.format == ExportFormat.TIFF) applyFramingRaw(rawBmp, framing) else rawBmp
 
+        // without it every other program takes Display P3, Adobe RGB or ProPhoto numbers for sRGB
+        val icc = if (options.format == ExportFormat.JXL || options.format == ExportFormat.TIFF) NativeBridge.nativeIcc(options.space.matrixFloat, options.space.curve, options.space.title) else null
         when (options.format) {
             ExportFormat.TIFF -> {
                 val bytes = NativeBridge.nativeWriteTiff(
                     bmp.data, bmp.w, bmp.h, bmp.bits, bmp.channels, options.compress,
-                    null, if (options.facts) info.make else "", if (options.facts) info.model else "",
+                    icc, if (options.facts) info.make else "", if (options.facts) info.model else "",
                     if (options.facts) (info.date ?: "") else ""
                 ) ?: error("TIFF encode failed")
                 outFile.writeBytes(bytes)
@@ -234,7 +236,7 @@ object Exporter {
                 val ex = if (options.facts) exifBlock(info) else null
                 val bytes = NativeBridge.nativeEncodeJxl(
                     bmp.data, bmp.w, bmp.h, bmp.bits, dist.toFloat(), options.lossless,
-                    if (options.lossless) 3 else 5, null, ex
+                    if (options.lossless) 3 else 5, icc, ex
                 ) ?: error("JPEG XL encode failed")
                 outFile.writeBytes(bytes)
             }

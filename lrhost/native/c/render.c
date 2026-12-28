@@ -224,3 +224,33 @@ int nr_develop(const NRDevelop *d, const NRPlan *p, void *out, volatile float *d
 typedef struct { const uint16_t *px; int w, h; const float *s; const int *c; uint16_t *o; } Half;
 static void halfrow(void *x, int y, int wk) { (void)wk; Half *v = x; const uint16_t *a = v->px + 4 * ((size_t)(y + v->c[1]) * v->w + v->c[0]); uint16_t *o = v->o + 4 * (size_t)y * v->c[2]; float s0 = v->s[0], s1 = v->s[1], s2 = v->s[2]; for (int i = 0; i < v->c[2]; i++, a += 4, o += 4) { o[0] = f2h(a[0] * s0); o[1] = f2h(a[1] * s1); o[2] = f2h(a[2] * s2); o[3] = 0x3C00; } }
 uint16_t *nr_full_half(const uint16_t *px, int w, const float s[3], const int c[4]) { Half v = {px, w, 0, s, c, malloc((size_t)c[2] * c[3] * 8)}; if (v.o) nr_parallel(c[3], halfrow, &v); return v.o; }
+
+/* A colour profile for a finished file, so that other programs show the colours nr_space wrote. M: linear ProPhoto -> that space, NULL for ProPhoto itself. */
+static void be(uint8_t *p, uint32_t v) { p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v; }
+static void fix(uint8_t *p, double v) { be(p, (uint32_t)(int32_t)lrint(v * 65536)); }
+int nr_icc(const float M[9], int curve, const char *name, uint8_t out[NR_ICC]) {
+  static const double X[9] = {.7976749, .1351917, .0313534, .2880402, .7118741, .0000857, 0, 0, .8252100};   // linear ProPhoto -> XYZ under D50
+  double I[9] = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+  if (M) {
+    double a = M[0], b = M[1], c = M[2], d = M[3], e = M[4], f = M[5], g = M[6], h = M[7], i = M[8], q = a * (e * i - f * h) - b * (d * i - f * g) + c * (d * h - e * g);
+    if (!(fabs(q) > 1e-9)) return 0;
+    const double r[9] = {e * i - f * h, c * h - b * i, b * f - c * e, f * g - d * i, a * i - c * g, c * d - a * f, d * h - e * g, b * g - a * h, a * e - b * d};
+    for (int k = 0; k < 9; k++) I[k] = r[k] / q;
+  }
+  enum { K = 1024 };
+  static const char tag[9][5] = {"desc", "cprt", "wtpt", "rXYZ", "gXYZ", "bXYZ", "rTRC", "gTRC", "bTRC"};
+  int n = name ? (int)strlen(name) : 0, at = 128 + 4 + 9 * 12; if (n > 40) n = 40;
+  memset(out, 0, NR_ICC); be(out + 128, 9);
+  for (int k = 0; k < 9; k++) {
+    uint8_t *t = out + 132 + 12 * k, *p = out + at; int size;
+    if (k == 0) { memcpy(p, "desc", 4); be(p + 8, (uint32_t)n + 1); if (n) memcpy(p + 12, name, (size_t)n); size = 12 + n + 1 + 78; }
+    else if (k == 1) { memcpy(p, "text\0\0\0\0No copyright", 21); size = 21; }
+    else if (k < 6) { memcpy(p, "XYZ ", 4); for (int j = 0; j < 3; j++) { double v = 0; if (k == 2) v = j == 0 ? .9642 : j == 1 ? 1 : .8249; else for (int m = 0; m < 3; m++) v += X[3 * j + m] * I[3 * m + k - 3]; fix(p + 8 + 4 * j, v); } size = 20; }
+    else if (k == 6) { memcpy(p, "curv", 4); be(p + 8, K); for (int j = 0; j < K; j++) { double x = j / (K - 1.), y = curve == 0 ? dec(x) : curve == 1 ? pow(x, 2.2) : dec_romm(x); int v = (int)lrint(y * 65535); p[12 + 2 * j] = (uint8_t)(v >> 8); p[13 + 2 * j] = (uint8_t)v; } size = 12 + 2 * K; }
+    else { memcpy(t, tag[k], 4); memcpy(t + 4, out + 132 + 12 * 6 + 4, 8); continue; }   // the same curve for all three
+    memcpy(t, tag[k], 4); be(t + 4, (uint32_t)at); be(t + 8, (uint32_t)size); at += (size + 3) & ~3;
+  }
+  static const uint8_t day[12] = {7, 234, 0, 1, 0, 1, 0, 0, 0, 0, 0, 0};
+  be(out, (uint32_t)at); be(out + 8, 0x02400000); memcpy(out + 12, "mntrRGB XYZ ", 12); memcpy(out + 24, day, 12); memcpy(out + 36, "acsp", 4); fix(out + 68, .9642); fix(out + 72, 1); fix(out + 76, .8249);
+  return at;
+}

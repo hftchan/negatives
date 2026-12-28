@@ -46,6 +46,13 @@ static int write_ppm(const char *path, const uint8_t *rgb, int w, int h, int bit
   }
 }
 
+/* ProPhoto RGB -> sRGB linear 3x3 matrix */
+static const float PRO_TO_SRGB[9] = {
+   2.034193f, -0.727420f, -0.306766f,
+  -0.228827f,  1.231750f, -0.002922f,
+  -0.008565f, -0.153273f,  1.161839f
+};
+
 #ifdef HAVE_TIFF
 static int write_tiff(const char *path, const void *rgb, int w, int h, int bits) {
   TIFF *tif = TIFFOpen(path, "w");
@@ -63,6 +70,8 @@ static int write_tiff(const char *path, const void *rgb, int w, int h, int bits)
     TIFFSetField(tif, TIFFTAG_ZIPQUALITY, 6);
   } else TIFFSetField(tif, TIFFTAG_COMPRESSION, COMPRESSION_NONE);
   TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, TIFFDefaultStripSize(tif, (uint32_t)(w * 3 * (bits / 8))));
+  uint8_t icc[NR_ICC]; int iccn = nr_icc(PRO_TO_SRGB, 0, "sRGB", icc);
+  if (iccn > 0) TIFFSetField(tif, TIFFTAG_ICCPROFILE, (uint32_t)iccn, icc);
   TIFFSetField(tif, TIFFTAG_SOFTWARE, "Negatives Film Lab 2.3");
   size_t stride = (size_t)w * 3 * (bits / 8);
   const uint8_t *p = (const uint8_t *)rgb;
@@ -372,12 +381,6 @@ static int develop_one(const char *in_path, const char *out_path, int look, int 
   pl.lut = lut;
   pl.sat = 1.f;
 
-  /* ProPhoto RGB -> sRGB linear 3x3 matrix */
-  static const float PRO_TO_SRGB[9] = {
-     2.034193f, -0.727420f, -0.306766f,
-    -0.228827f,  1.231750f, -0.002922f,
-    -0.008565f, -0.153273f,  1.161839f
-  };
   NRDevelop dev;
   memset(&dev, 0, sizeof(dev));
   dev.px = full; dev.w = w; dev.h = h;

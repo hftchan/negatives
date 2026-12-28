@@ -184,6 +184,8 @@ object NativeBridge {
         hsv: FloatArray?, lut: FloatArray?
     ): Array<Any?>?
 
+    @JvmStatic external fun nativeIcc(matrix: FloatArray, curve: Int, name: String): ByteArray?
+
     @JvmStatic external fun nativeWriteTiff(
         pixels: ByteArray, w: Int, h: Int, bits: Int, channels: Int, lzw: Boolean,
         icc: ByteArray?, make: String, model: String, date: String

@@ -714,6 +714,20 @@ JNIEXPORT jbyteArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nat
     return out;
 }
 
+// ---- colour profile of a finished file ----
+JNIEXPORT jbyteArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeIcc(JNIEnv *env, jclass, jfloatArray jM, jint curve, jstring jName) {
+    float m[9]; uint8_t buf[NR_ICC];
+    if (!jM || env->GetArrayLength(jM) != 9) return nullptr;
+    env->GetFloatArrayRegion(jM, 0, 9, m);
+    const char *name = jName ? env->GetStringUTFChars(jName, nullptr) : nullptr;
+    int n = nr_icc(m, curve, name, buf);
+    if (name) env->ReleaseStringUTFChars(jName, name);
+    if (n <= 0) return nullptr;
+    jbyteArray out = env->NewByteArray(n);
+    if (out) env->SetByteArrayRegion(out, 0, n, reinterpret_cast<const jbyte *>(buf));
+    return out;
+}
+
 // ---- JPEG XL ----
 JNIEXPORT jbyteArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeEncodeJxl(
     JNIEnv *env, jclass, jbyteArray jRgb, jint w, jint h, jint bits, jfloat distance, jboolean lossless, jint effort,
