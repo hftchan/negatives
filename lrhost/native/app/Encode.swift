@@ -15,8 +15,20 @@ enum Format: String, CaseIterable, Codable, Identifiable { case jpeg = "JPEG", h
 struct ExportOptions: Codable, Equatable { var format = Format.jpeg, quality = 0.92, lossless = false, depth: [String: Int] = [:], space = Space.p3, long = 0, sharpen = 0.5, facts = true, compress = true, mask = false, naming = 0
   var asScanned: Bool? // absent in options saved by older versions
   var clean: Bool { get { asScanned != true } set { asScanned = !newValue } }
-  var bits: Int { depth[format.rawValue] ?? (format == .png ? 8 : format.depths.last!) }
-  static func load() -> ExportOptions { UserDefaults.standard.data(forKey: "export").flatMap { try? JSONDecoder().decode(ExportOptions.self, from: $0) } ?? ExportOptions() }; func store() { UserDefaults.standard.set(try? JSONEncoder().encode(self), forKey: "export") }
+  var bits: Int {
+    if let b = depth[format.rawValue], format.depths.contains(b) { return b }
+    return format == .png ? 8 : format.depths.last!
+  }
+  static func load() -> ExportOptions {
+    guard let data = UserDefaults.standard.data(forKey: "export"),
+          var o = try? JSONDecoder().decode(ExportOptions.self, from: data) else { return ExportOptions() }
+    if !Format.available.contains(o.format) { o.format = .jpeg }
+    o.quality = min(1, max(0.3, o.quality))
+    o.sharpen = min(1, max(0, o.sharpen))
+    if o.long < 0 || o.long > Int(Int32.max) { o.long = 0 }
+    return o
+  }
+  func store() { UserDefaults.standard.set(try? JSONEncoder().encode(self), forKey: "export") }
   func size(_ p: Photo) -> (Int, Int) { let (w, h) = p.pixels, m = max(w, h); if format == .dng || long == 0 || m <= long || m == 0 { return (w, h) }; let f = Double(long) / Double(m); return (Int((Double(w) * f).rounded()), Int((Double(h) * f).rounded())) } }
 extension Space { var cg: CGColorSpace { CGColorSpace(name: [.sRGB: CGColorSpace.sRGB, .p3: CGColorSpace.displayP3, .adobe: CGColorSpace.adobeRGB1998, .proPhoto: CGColorSpace.rommrgb][self]!)! }; var title: String { [.sRGB: "sRGB", .p3: "Display P3", .adobe: "Adobe RGB", .proPhoto: "ProPhoto RGB"][self]! } }
 extension CGImage { static func rgbx(_ d: Data, _ w: Int, _ h: Int, _ bits: Int, _ s: CGColorSpace) -> CGImage? { guard let p = CGDataProvider(data: d as CFData) else { return nil }; return CGImage(width: w, height: h, bitsPerComponent: bits, bitsPerPixel: bits * 4, bytesPerRow: w * bits / 2, space: s, bitmapInfo: CGBitmapInfo(rawValue: CGImageAlphaInfo.noneSkipLast.rawValue | (bits == 16 ? CGBitmapInfo.byteOrder16Little.rawValue : 0)), provider: p, decode: nil, shouldInterpolate: true, intent: .defaultIntent) } }
@@ -29,7 +41,7 @@ enum Encoder {
   }()
   static func facts(_ i: Info) -> [CFString: Any] { var e: [CFString: Any] = [:]; if i.iso > 0 { e[kCGImagePropertyExifISOSpeedRatings] = [Int(i.iso)] }; if i.shutter > 0 { e[kCGImagePropertyExifExposureTime] = i.shutter }; if i.aperture > 0 { e[kCGImagePropertyExifFNumber] = i.aperture }; if i.focal > 0 { e[kCGImagePropertyExifFocalLength] = i.focal }; if !i.lens.isEmpty { e[kCGImagePropertyExifLensModel] = i.lens }; var t: [CFString: Any] = [kCGImagePropertyTIFFMake: i.make, kCGImagePropertyTIFFModel: i.model, kCGImagePropertyTIFFSoftware: "Negatives"]; if let d = i.date { e[kCGImagePropertyExifDateTimeOriginal] = d; t[kCGImagePropertyTIFFDateTime] = d }; return [kCGImagePropertyExifDictionary: e, kCGImagePropertyTIFFDictionary: t] }
 
-  /// Zero-copy Metal Texture -> Hardware HEIC 10-bit / HEIC 8-bit / JPEG via CoreImage!
+  /// Encode HEIC directly from the Metal texture, keeping 10-bit colour when requested.
   static func encodeTexture(_ tex: MTLTexture, _ o: ExportOptions, _ i: Info?, framing: Framing) throws -> Data {
     let cs = o.space.cg, p: [CFString: Any] = i.map(facts) ?? [:]
     guard let rawCI = CIImage(mtlTexture: tex, options: [.colorSpace: cs]) else { throw Fail("Texture encode failed") }
@@ -39,8 +51,6 @@ enum Encoder {
     if o.format == .heic {
       if o.bits == 10 { return try ci.heif10Representation(of: ciImg, colorSpace: cs, options: opts) }
       if let d = ci.heifRepresentation(of: ciImg, format: .RGBA8, colorSpace: cs, options: opts) { return d }
-    } else if o.format == .jpeg {
-      if let d = ci.jpegRepresentation(of: ciImg, colorSpace: cs, options: opts) { return d }
     }
     throw Fail(o.format.rawValue + " hardware encode failed")
   }
@@ -84,7 +94,10 @@ extension Model {
     let crop = [x0, y0, cw, ch]
     let fScale = long.map { min(1.0, Double($0) / Double(max(cw, ch))) } ?? 1.0
     let targetUW = max(1, Int((Double(cw) * fScale).rounded())), targetUH = max(1, Int((Double(ch) * fScale).rounded()))
-    let useDirectTex = (o.format == .heic || o.format == .jpeg)
+    // The first Core Image JPEG from a Metal texture can be green even
+    // after a completed command buffer. Route JPEG through ImageIO with
+    // the same shared-buffer pixels and ICC handling as PNG and TIFF.
+    let useDirectTex = o.format == .heic
     return try await engine.raw.run {
       let t0 = ms()
       var srcTex: MTLTexture?, srcScale = SIMD3<Float>(1, 1, 1), mode = "gpu"
@@ -174,7 +187,7 @@ extension Model {
       d = try await engine.dng(i, merged: !o.mask, jpeg: smallJPEG)
     } else {
       let framing = p.framing
-      let best = o.long == 0 || o.long * 2 > max(p.pixels.0, p.pixels.1)
+      let best = o.long == 0 || o.long > max(p.pixels.0, p.pixels.1) / 2
       if let gpuData = try await developGPU(i, photoID: p.id, o, best: best, framing: framing) {
         d = gpuData
       } else {
@@ -234,12 +247,39 @@ extension Model {
     do {
       let bytes = try await write(p, j.options, to: url)
       if j.to == .photos {
-        defer { try? FileManager.default.removeItem(at: url) }
-        try await Model.toPhotos(url, j.options.format, p)
+        do {
+          try await Model.toPhotos(url, j.options.format, p)
+          try? FileManager.default.removeItem(at: url)
+        } catch {
+          // Keep only the completed files Photos rejected. Offer them in
+          // order without repeating a large RAW conversion.
+          j.made[i] = url
+          throw error
+        }
       } else { j.made[i] = url }
       j.bytes += bytes
     } catch { j.failed.append(p.name + ": " + error.localizedDescription) }
     j.n += 1
   }
   func present(_ j: ExportJob) { if j.to == .files { Pickers.shared.save(j.files) } else { Pickers.shared.share(j.files) } }
-  static func toPhotos(_ f: URL, _ t: Format, _ p: Photo) async throws { try await PHPhotoLibrary.shared().performChanges { let r = PHAssetCreationRequest.forAsset(), o = PHAssetResourceCreationOptions(); o.uniformTypeIdentifier = t.type; o.originalFilename = f.lastPathComponent; if let d = p.shot?.info.time, d > 0 { r.creationDate = Date(timeIntervalSince1970: Double(d)) }; r.addResource(with: .photo, fileURL: f, options: o) } } }
+  @MainActor static func toPhotos(_ f: URL, _ t: Format, _ p: Photo) async throws {
+    let taken = p.shot?.info.time
+    func add(explicitType: Bool) async throws {
+      try await PHPhotoLibrary.shared().performChanges {
+        let request = PHAssetCreationRequest.forAsset()
+        let options = PHAssetResourceCreationOptions()
+        if explicitType { options.uniformTypeIdentifier = t.type }
+        options.originalFilename = f.lastPathComponent
+        if let d = taken, d > 0 { request.creationDate = Date(timeIntervalSince1970: Double(d)) }
+        request.addResource(with: .photo, fileURL: f, options: options)
+      }
+    }
+    do {
+      try await add(explicitType: true)
+    } catch let error as PHPhotosError where t == .dng && error.code == .invalidResource {
+      // Let Photos infer the type if its DNG type registration differs.
+      // Never retry on an ambiguous completion, a denial or low disk space.
+      try await add(explicitType: false)
+    }
+  }
+}

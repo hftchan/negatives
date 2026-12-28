@@ -1240,11 +1240,11 @@ final class GPUPipeline {
     cmd.commit(); cmd.waitUntilCompleted()
     guard cmd.status == .completed else { return nil }
     // Zero-copy view backed directly by shared MTLBuffer (saves 96-122 MB alloc + memcpy on 24MP exports!)
-    let data = Data(bytesNoCopy: outBuf.contents(), count: outBytes, deallocator: .custom { _, _ in _ = outBuf })
+    let data = Data(bytesNoCopy: outBuf.contents(), count: outBytes, deallocator: .custom { _, _ in withExtendedLifetime(outBuf) {} })
     return Engine.Bitmap(w: outW, h: outH, bits: bits, channels: channels, data: data)
   }
 
-  /// Develop directly to an RGBA MTLTexture for zero-copy hardware CoreImage encoding (HEIC 10-bit / HEIC 8-bit / JPEG)
+  /// Develop directly to an RGBA MTLTexture for zero-copy hardware CoreImage encoding (HEIC 10-bit / HEIC 8-bit)
   func developTexture(tex: MTLTexture, texScale: SIMD3<Float>, plan: Plan, crop: [Int], targetSize: (Int, Int)? = nil, long: Int?, rot: Int, space: Space, bits: Int, sharpen: Double) -> MTLTexture? {
     guard let g = GPU.shared else { return nil }
     let cw = crop[2], ch = crop[3]

@@ -187,8 +187,9 @@ import SwiftUI
       return (changed && drained && s.value == v0, ["msPerStep": round1(e), "burstDrained": .bool(drained)]) }),
     ("Every tab of the window", { [self] in guard let w = m.panel, let t = w.tabs else { return (nil, ["note": "no tabs"]) }; let was = t.index; for i in 1...t.kids.count where i != was { t.s["index"] = J(i); t.send(J(i)); await pause(0.4); await shot("7-tab\(i)") }; t.s["index"] = J(was); t.send(J(was)); return (true, ["tabs": J(t.kids.count)]) }),
     ("Cancel puts everything back", { [self] in let p = try need(); m.engine.close("cancel"); let ok = await until(20) { m.windows.isEmpty && !m.plugBusy }; await until(5) { !p.done }; return (ok && !p.done, ["error": .str(m.lastError)]) }),
-    ("Every format is written and read back", { [self] in let p = try need(), i = p.eid!, ref = bytes(UIImage(pixels: try await { let v = try await m.engine.previewRGBA(i, size: nil); return v }())!.cgImage!); var o: Obj = [:], good = true
-      for f in Format.available where f != .dng { for b in f.depths { var x = ExportOptions(); x.format = f; x.depth[f.rawValue] = b; x.long = 1200; x.sharpen = 0; let t0 = ms(), u = try await m.write(p, x, number: 1), dt = Int(ms() - t0), d = try Data(contentsOf: u), (r, z) = read(d); if sim { try? d.write(to: URL(fileURLWithPath: dir + "/sample\(b)." + f.ext)) }; let e = r.map { diff(bytes(upright($0, p)), ref) }; let ok = (e?.0 ?? 99) < 5; if !ok { good = false }; o["\(f.ext)\(b)"] = .str("\(dt)ms \(d.count >> 10)KB" + (z.map { " \($0)" } ?? " unreadable") + (e.map { " diff \(($0.0 * 10).rounded() / 10)" } ?? "")) } }; var x = ExportOptions(); x.format = .jxl; x.lossless = true; x.long = 1200; let t0 = ms(), u = try await m.write(p, x, number: 1); o["jxlLossless"] = .str("\(Int(ms() - t0))ms \(((try? Data(contentsOf: u))?.count ?? 0) >> 10)KB"); return (good, o) }),
+    ("Every format is written and read back", { [self] in
+      try await checkExports(need())
+    }),
     ("Full size, best quality", { [self] in let p = try need(); var x = ExportOptions(); x.format = .tiff; let t = ms(), u = try await m.write(p, x, number: 1), e = ms() - t, d = try Data(contentsOf: u, options: .alwaysMapped), s = CGImageSourceCreateWithData(d as CFData, nil).flatMap { CGImageSourceCopyPropertiesAtIndex($0, 0, nil) as? [CFString: Any] } ?? [:], w = s[kCGImagePropertyPixelWidth] as? Int ?? 0, h = s[kCGImagePropertyPixelHeight] as? Int ?? 0, dep = s[kCGImagePropertyDepth] as? Int ?? 0; let ex = (s[kCGImagePropertyExifDictionary] as? [CFString: Any])?[kCGImagePropertyExifDateTimeOriginal] as? String; return (abs(w - p.pixels.0) < 3 && abs(h - p.pixels.1) < 3 && dep == 16, ["ms": J(Int(e)), "size": .str("\(w)x\(h) \(dep) bit"), "MBfile": J(d.count >> 20), "taken": .str(ex ?? "missing"), "colours": .str(s[kCGImagePropertyProfileName] as? String ?? "")]) }),
     ("DNG for Lightroom", { [self] in let p = try need(); var x = ExportOptions(); x.format = .dng; let t = ms(), u = try await m.write(p, x, number: 1), e = ms() - t, d = try Data(contentsOf: u, options: .alwaysMapped); guard let s = CGImageSourceCreateWithData(d as CFData, nil) else { throw Fail("iOS cannot read it") }; let k = CGImageSourceCopyPropertiesAtIndex(s, 0, nil) as? [CFString: Any] ?? [:]; return (k[kCGImagePropertyPixelWidth] != nil, ["ms": J(Int(e)), "MBfile": J(d.count >> 20), "type": .str(CGImageSourceGetType(s) as String? ?? ""), "iosReads": .str("\(k[kCGImagePropertyPixelWidth] ?? 0)x\(k[kCGImagePropertyPixelHeight] ?? 0)")]) }),
     ("The export screen", { [self] in let p = try need(); var o = ExportOptions(); o.format = .jxl; o.store(); m.choosing = p.roll.photos; await shot("8-export"); ExportOptions().store(); await pause(0.5); m.choosing = nil; await pause(0.8); return (true, [:]) }),
@@ -539,16 +540,19 @@ import SwiftUI
           let at = [Int(w) / 3, Int(k) / 3, 640, 640], pics = [dm, up].map { gp.developBitmap(tex: $0.tex, texScale: $0.scale, plan: q2, crop: at, long: nil, rot: 0, space: .p3, bits: 8, channels: 4, sharpen: 0) }
           guard let a = pics[0], let b = pics[1] else { throw Fail("develop") }; return diff([UInt8](a.data), [UInt8](b.data)).0 } }
 
-      // 2. Pro Framing (straighten + stretch) through BOTH CoreImage JPEG and 16-bit TIFF Bitmap paths
+      // 2. Pro Framing (straighten + stretch) through 8-bit JPEG, HEIC texture and 16-bit TIFF paths
       p.framing = Framing(angle: 7.5, stretch: 12)
       m.engine.prepare([id], p.s)
       var jx = ExportOptions(); jx.format = .jpeg; jx.long = 1000
       let ju = try await m.write(p, jx, number: 1)
       let (jImg, _) = read(try Data(contentsOf: ju))
+      var hx = ExportOptions(); hx.format = .heic; hx.long = 1000
+      let hu = try await m.write(p, hx, number: 1)
+      let (hImg, _) = read(try Data(contentsOf: hu))
       var tx = ExportOptions(); tx.format = .tiff; tx.long = 800
       let tu = try await m.write(p, tx, number: 2)
       let (tImg, _) = read(try Data(contentsOf: tu))
-      let frameOK = (jImg?.width ?? 0) > 100 && (tImg?.width ?? 0) > 100 && tImg?.bitsPerComponent == 16
+      let frameOK = (hImg?.width ?? 0) > 100 && (jImg?.width ?? 0) > 100 && (tImg?.width ?? 0) > 100 && tImg?.bitsPerComponent == 16
 
       // 3. Named Edit Versions (save -> mutate -> restore) & A/B Compare toggle
       try await m.saveVersion(p, name: "FilmLab Check")
@@ -596,6 +600,44 @@ import SwiftUI
     ("Settings and other screens", { [self] in m.showSettings = true; await shot("9-settings"); await pause(0.5); m.showSettings = false; await pause(0.8); return (true, [:]) }),
     ("Work goes on behind other apps", { [self] in m.say("Go to the Home Screen for half a minute, then come back"); Keeper.shared.work("test", true); defer { Keeper.shared.work("test", false) }; let box = Locked((last: ms(), gap: 0.0, stop: false)); Thread.detachNewThread { while true { let s = box.use { b -> Bool in let n = ms(); b.gap = max(b.gap, n - b.last); b.last = n; return b.stop }; if s { return }; usleep(200_000) } }; var left = 0.0, back = 0.0; let N = NotificationCenter.default, a = N.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { _ in left = ms() }, c = N.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: nil) { _ in back = ms() }; defer { N.removeObserver(a); N.removeObserver(c) }; state["wait"] = "background"; save(); defer { box.use { $0.stop = true }; state["wait"] = nil }; guard await until(75, { left > 0 }) else { return (nil, ["note": "the app was not left"]) }; await until(180) { back > left }; let away = (back - left) / 1000, gap = box.use { $0.gap } / 1000; return (gap >= 5 ? false : away > 15 ? true : nil, ["secondsAway": round1(away), "longestPause": round1(gap)]) }),
     ("Deleting frees the space", { [self] in if let r = roll { m.delete(r) }; await pause(0.5); let F = FileManager.default; return (!F.fileExists(atPath: Model.dir("d/raw/selftest")) && !F.fileExists(atPath: Model.dir("d/s/selftest.json")) && roll == nil, ["error": .str(m.lastError)]) })]
+  private func checkExports(_ p: Photo) async throws -> (Bool, Obj) {
+    guard let id = p.eid else { throw Fail("Photo not loaded") }
+    let preview = try await m.engine.previewRGBA(id, size: nil)
+    guard let cg = UIImage(pixels: preview)?.cgImage else { throw Fail("Missing reference preview") }
+    let ref = bytes(cg)
+    var results: Obj = [:], good = true
+    // Check cold and warm JPEG encodes separately. The first one can fail
+    // independently. Also decode the lossless JXL instead of only timing it.
+    var cases = Format.available.filter { $0 != .dng }.flatMap { f in
+      f.depths.map { (f, $0, f.ext + String($0)) }
+    }
+    cases.append((.jxl, 16, "jxlLossless"))
+    cases.append((.jpeg, 8, "jpgRepeat"))
+    for (format, depth, key) in cases {
+      var options = ExportOptions()
+      options.format = format
+      options.depth[format.rawValue] = depth
+      options.lossless = key == "jxlLossless"
+      options.long = 1200
+      options.sharpen = 0
+      let start = ms()
+      let file = try await m.write(p, options, number: 1)
+      let elapsed = Int(ms() - start)
+      let data = try Data(contentsOf: file)
+      let (image, description) = read(data)
+      if sim {
+        let name = key == format.ext + String(depth) ? "sample\(depth)" : key
+        try? data.write(to: URL(fileURLWithPath: dir + "/" + name + "." + format.ext))
+      }
+      let delta = image.map { diff(bytes(upright($0, p)), ref).0 }
+      let expected = options.size(p)
+      let sizeOK = image.map { abs($0.width - expected.0) <= 1 && abs($0.height - expected.1) <= 1 } ?? false
+      if !sizeOK || (delta ?? 99) >= 5 { good = false }
+      let difference = delta.map { " diff \(($0 * 10).rounded() / 10)" } ?? ""
+      results[key] = .str("\(elapsed)ms \(data.count >> 10)KB " + (description ?? "unreadable") + difference)
+    }
+    return (good, results)
+  }
   private func read(_ d: Data) -> (CGImage?, String?) { guard let s = CGImageSourceCreateWithData(d as CFData, nil), let i = CGImageSourceCreateImageAtIndex(s, 0, nil) else { return (nil, nil) }; return (i, "\(i.width)x\(i.height) \(i.bitsPerComponent) bit") }
   /// turn a finished picture back to how the camera saw it, to compare
   private func upright(_ i: CGImage, _ p: Photo) -> CGImage { let r = p.rot & 3; if r == 0 { return i }; let w = r & 1 == 1 ? i.height : i.width, h = r & 1 == 1 ? i.width : i.height; let u = UIGraphicsImageRenderer(size: CGSize(width: w, height: h), format: { let f = UIGraphicsImageRendererFormat(); f.scale = 1; return f }()).image { _ in UIImage(cgImage: i, scale: 1, orientation: [.up, .left, .down, .right][r]).draw(in: CGRect(x: 0, y: 0, width: w, height: h)) }; return u.cgImage ?? i } }
