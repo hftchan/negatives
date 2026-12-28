@@ -9,6 +9,28 @@ import kotlin.math.abs
 
 class EngineParityTest {
 
+    @Test
+    fun gainMapPaddingDoesNotShiftRows() {
+        val a = byteArrayOf(1, 2, 3, 4, 5, 6)
+        assertSame(a, Exporter.gainMapRows(a, 3, 2, 3).array())
+        assertArrayEquals(byteArrayOf(1, 2, 3, 0, 4, 5, 6, 0), Exporter.gainMapRows(a, 3, 2, 4).array())
+        assertThrows(IllegalArgumentException::class.java) { Exporter.gainMapRows(a, 3, 2, 2) }
+    }
+
+    @Test
+    fun invalidStoredDepthCannotSelectAnIncompatiblePixelLayout() {
+        val opts = ExportOptions.fromJson(JSONObject()
+            .put("format", "JPEG").put("depth", JSONObject().put("JPEG", 16))
+            .put("long", -5).put("quality", 2).put("sharpen", -1))
+        assertEquals(8, opts.bits)
+        assertEquals(0, opts.longEdge)
+        assertEquals(1.0, opts.quality, 0.0)
+        assertEquals(0.0, opts.sharpen, 0.0)
+        assertEquals(Pair(1200, 1), opts.copy(longEdge = 1200).targetSize(6000, 1))
+        assertEquals(16, opts.copy(format = ExportFormat.TIFF).bits)
+    }
+
+
     private fun syntheticAnalysis(): FilmLab.Analysis {
         // Simulated C-41 orange-mask negative densities: R lower base density, G medium, B highest orange mask
         val qs = FilmLab.Analysis.QUANTILES

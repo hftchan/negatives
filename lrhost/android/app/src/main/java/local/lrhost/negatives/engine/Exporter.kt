@@ -29,6 +29,16 @@ import kotlin.math.min
  */
 object Exporter {
 
+    // ALPHA_8 can have padding after each row. Only allocate when needed.
+    internal fun gainMapRows(data: ByteArray, width: Int, height: Int, stride: Int): ByteBuffer {
+        require(width > 0 && height > 0 && stride >= width && stride <= Int.MAX_VALUE / height)
+        require(data.size == width * height)
+        if (width == stride) return ByteBuffer.wrap(data)
+        val padded = ByteArray(stride * height)
+        for (row in 0 until height) data.copyInto(padded, row * stride, row * width, (row + 1) * width)
+        return ByteBuffer.wrap(padded)
+    }
+
     private fun androidColorSpace(space: ColorSpaceMode): ColorSpace = when (space) {
         ColorSpaceMode.SRGB -> ColorSpace.get(ColorSpace.Named.SRGB)
         ColorSpaceMode.P3 -> ColorSpace.get(ColorSpace.Named.DISPLAY_P3)
@@ -184,7 +194,7 @@ object Exporter {
             var sdrBmp = Bitmap.createBitmap(uhdr.w, uhdr.h, Bitmap.Config.ARGB_8888, true, cs)
             sdrBmp.copyPixelsFromBuffer(ByteBuffer.wrap(uhdr.sdrRgba))
             var gmBmp = Bitmap.createBitmap(uhdr.gmW, uhdr.gmH, Bitmap.Config.ALPHA_8)
-            gmBmp.copyPixelsFromBuffer(ByteBuffer.wrap(uhdr.gainMapAlpha8))
+            gmBmp.copyPixelsFromBuffer(gainMapRows(uhdr.gainMapAlpha8, uhdr.gmW, uhdr.gmH, gmBmp.rowBytes))
             if (!framing.isIdentity) {
                 sdrBmp = applyFraming(sdrBmp, framing)
                 gmBmp = applyFramingAlpha(gmBmp, framing)
@@ -280,20 +290,31 @@ object Exporter {
             MediaStore.Images.Media.EXTERNAL_CONTENT_URI
         }
         val uri = resolver.insert(collection, values) ?: error("Could not create Gallery entry")
-        resolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } }
-            ?: error("Could not write Gallery file")
-        values.clear()
-        values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-        resolver.update(uri, values, null, null)
-        return uri
+        try {
+            resolver.openOutputStream(uri)?.use { out -> file.inputStream().use { it.copyTo(out) } }
+                ?: error("Could not write Gallery file")
+            values.clear()
+            values.put(MediaStore.MediaColumns.IS_PENDING, 0)
+            check(resolver.update(uri, values, null, null) == 1) { "Could not publish Gallery file" }
+            return uri
+        } catch (e: Exception) {
+            runCatching { resolver.delete(uri, null, null) }
+            throw e
+        }
     }
 
     /** Save exported files straight into a user-selected SAF folder / USB-C SSD / SD card. */
     fun saveToSafFolder(context: Context, treeUri: Uri, file: File, format: ExportFormat) {
         val dir = DocumentFile.fromTreeUri(context, treeUri) ?: error("Folder unavailable")
-        dir.findFile(file.name)?.delete()
+        // Request a new document. A repeat export must never delete an earlier
+        // edit, especially when the external drive is full or disconnected.
         val doc = dir.createFile(format.mime, file.name) ?: error("Could not create ${file.name}")
-        context.contentResolver.openOutputStream(doc.uri)?.use { out -> file.inputStream().use { it.copyTo(out) } }
-            ?: error("Could not write ${file.name}")
+        try {
+            context.contentResolver.openOutputStream(doc.uri)?.use { out -> file.inputStream().use { it.copyTo(out) } }
+                ?: error("Could not write ${file.name}")
+        } catch (e: Exception) {
+            runCatching { doc.delete() }
+            throw e
+        }
     }
 }

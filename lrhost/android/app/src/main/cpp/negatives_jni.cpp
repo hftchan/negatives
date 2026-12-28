@@ -14,6 +14,8 @@
 #include <tiffio.h>
 
 #include "native.h"
+#include "ultra_hdr.h"
+#include <new>
 
 #define LOG_TAG "NegativesJNI"
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
@@ -537,7 +539,8 @@ JNIEXPORT jbyteArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nat
     jfloat sharpen, jfloatArray jSpaceM, jint spaceCurve, jint bits, jint stride,
     jfloatArray scalars, jintArray ints,
     jfloatArray curve, jfloatArray main, jfloatArray r, jfloatArray g, jfloatArray b, jfloatArray hsv, jfloatArray lut) {
-    if (!handle || outW <= 0 || outH <= 0) return nullptr;
+    if (!handle || outW <= 0 || outH <= 0 || (bits != 8 && bits != 16) ||
+        (stride != 3 && stride != 4) || outW > INT32_MAX / outH / stride / (bits / 8)) return nullptr;
     int rw = 0, rh = 0;
     float sc[3] = {0, 0, 0};
     const uint16_t *px = nr_raw_full(reinterpret_cast<NRRaw *>(handle), best, &rw, &rh, sc);
@@ -559,6 +562,7 @@ JNIEXPORT jbyteArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nat
     jbyteArray out = env->NewByteArray(static_cast<jsize>(outBytes));
     if (!out) return nullptr;
     jbyte *dst = env->GetByteArrayElements(out, nullptr);
+    if (!dst) return nullptr;
     int ok = nr_develop(&d, &ps.plan, dst, nullptr);
     env->ReleaseByteArrayElements(out, dst, ok ? 0 : JNI_ABORT);
     return ok ? out : nullptr;
@@ -570,7 +574,7 @@ JNIEXPORT jobjectArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_n
     jfloat sharpen, jfloatArray jSpaceM, jint spaceCurve,
     jfloatArray scalars, jintArray ints,
     jfloatArray curve, jfloatArray main, jfloatArray r, jfloatArray g, jfloatArray b, jfloatArray hsv, jfloatArray lut) {
-    if (!handle || outW <= 0 || outH <= 0) return nullptr;
+    if (!handle || outW <= 0 || outH <= 0 || outW > INT32_MAX / outH / 4) return nullptr;
     int rw = 0, rh = 0;
     float sc[3] = {0, 0, 0};
     const uint16_t *px = nr_raw_full(reinterpret_cast<NRRaw *>(handle), best, &rw, &rh, sc);
@@ -586,62 +590,35 @@ JNIEXPORT jobjectArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_n
     memcpy(d.crop, cr, sizeof(cr));
     d.rot = rot; d.W = outW; d.H = outH; d.sharpen = sharpen;
     env->GetFloatArrayRegion(jSpaceM, 0, 9, d.M);
-    d.curve = spaceCurve; d.bits = 16; d.stride = 4;
+    d.curve = spaceCurve; d.bits = 16; d.stride = 3;
 
-    size_t npx = static_cast<size_t>(outW) * outH;
-    std::vector<uint16_t> rgba16(npx * 4);
-    if (!nr_develop(&d, &ps.plan, rgba16.data(), nullptr)) return nullptr;
+    const size_t npx = static_cast<size_t>(outW) * outH;
+    std::unique_ptr<uint16_t[]> rgb(new (std::nothrow) uint16_t[npx * 3]);
+    if (!rgb || !nr_develop(&d, &ps.plan, rgb.get(), nullptr)) return nullptr;
 
+    const int gmW = ultra_hdr::half(outW), gmH = ultra_hdr::half(outH);
+    jbyteArray jGain = env->NewByteArray(gmW * gmH);
+    if (!jGain) return nullptr;
+    jbyte *gain = env->GetByteArrayElements(jGain, nullptr);
+    if (!gain) return nullptr;
+    ultra_hdr::GainMap map{rgb.get(), outW, outH, reinterpret_cast<uint8_t *>(gain)};
+    nr_parallel(gmH, ultra_hdr::gain_row, &map);
+    env->ReleaseByteArrayElements(jGain, gain, 0);
+    if (env->ExceptionCheck()) return nullptr;
+
+    // SetByteArrayRegion avoids a second full-size temporary JNI array.
+    const auto *sdr = ultra_hdr::compact_sdr(rgb.get(), npx);
     jbyteArray jSdr = env->NewByteArray(static_cast<jsize>(npx * 4));
     if (!jSdr) return nullptr;
-    auto *sdr = reinterpret_cast<uint8_t *>(env->GetByteArrayElements(jSdr, nullptr));
-    for (size_t i = 0; i < npx; i++) {
-        sdr[4 * i + 0] = static_cast<uint8_t>((rgba16[4 * i + 0] + 128) >> 8);
-        sdr[4 * i + 1] = static_cast<uint8_t>((rgba16[4 * i + 1] + 128) >> 8);
-        sdr[4 * i + 2] = static_cast<uint8_t>((rgba16[4 * i + 2] + 128) >> 8);
-        sdr[4 * i + 3] = 255;
-    }
-    env->ReleaseByteArrayElements(jSdr, reinterpret_cast<jbyte *>(sdr), 0);
-
-    // Half-resolution smooth highlight gain map (ratio 1.0x below luma 0.62, smoothly ramping to 4.0x / +2 stops at peak highlights)
-    int gmW = std::max(1, outW / 2), gmH = std::max(1, outH / 2);
-    jbyteArray jGain = env->NewByteArray(gmW * gmH);
-    if (!jGain) { env->DeleteLocalRef(jSdr); return nullptr; }
-    auto *gm = reinterpret_cast<uint8_t *>(env->GetByteArrayElements(jGain, nullptr));
-    for (int gy = 0; gy < gmH; gy++) {
-        int sy0 = std::min(outH - 1, gy * 2);
-        int sy1 = std::min(outH - 1, gy * 2 + 1);
-        for (int gx = 0; gx < gmW; gx++) {
-            int sx0 = std::min(outW - 1, gx * 2);
-            int sx1 = std::min(outW - 1, gx * 2 + 1);
-            float lumSum = 0.f;
-            const size_t idx[4] = {
-                (static_cast<size_t>(sy0) * outW + sx0) * 4,
-                (static_cast<size_t>(sy0) * outW + sx1) * 4,
-                (static_cast<size_t>(sy1) * outW + sx0) * 4,
-                (static_cast<size_t>(sy1) * outW + sx1) * 4
-            };
-            for (int k = 0; k < 4; k++) {
-                float r = rgba16[idx[k]] / 65535.f;
-                float g = rgba16[idx[k] + 1] / 65535.f;
-                float b = rgba16[idx[k] + 2] / 65535.f;
-                float y = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-                float m = std::max(y, std::max(r, std::max(g, b)) * 0.85f);
-                lumSum += m;
-            }
-            float l = lumSum * 0.25f;
-            // Smoothstep highlight headroom above 0.62 -> [0, 1] gain
-            float t = std::clamp((l - 0.62f) / 0.38f, 0.f, 1.f);
-            float gain = t * t * (3.f - 2.f * t);
-            gm[gy * gmW + gx] = static_cast<uint8_t>(std::clamp(static_cast<int>(gain * 255.f + 0.5f), 0, 255));
-        }
-    }
-    env->ReleaseByteArrayElements(jGain, reinterpret_cast<jbyte *>(gm), 0);
+    env->SetByteArrayRegion(jSdr, 0, static_cast<jsize>(npx * 4), reinterpret_cast<const jbyte *>(sdr));
+    rgb.reset();
+    if (env->ExceptionCheck()) return nullptr;
 
     jclass objCls = env->FindClass("java/lang/Object");
     jclass intCls = env->FindClass("java/lang/Integer");
     jmethodID intVal = env->GetStaticMethodID(intCls, "valueOf", "(I)Ljava/lang/Integer;");
     jobjectArray out = env->NewObjectArray(4, objCls, nullptr);
+    if (!out) return nullptr;
     env->SetObjectArrayElement(out, 0, jSdr);
     env->SetObjectArrayElement(out, 1, jGain);
     env->SetObjectArrayElement(out, 2, env->CallStaticObjectMethod(intCls, intVal, gmW));

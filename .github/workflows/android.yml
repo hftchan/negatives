@@ -18,6 +18,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Verify Ultra HDR conversion and odd crop edges
+        run: |
+          g++ -std=c++17 -O2 -Wall -Wextra -Werror -fsanitize=address,undefined -fno-sanitize-recover=all -no-pie lrhost/android/app/src/test/cpp/ultra_hdr_test.cpp -o /tmp/hdr-test
+          /tmp/hdr-test
+
       - name: Film Lab 2 constants (not public, see lrhost/licenses/FilmData.txt)
         env:
           FILM_DATA: ${{ secrets.FILM_DATA }}

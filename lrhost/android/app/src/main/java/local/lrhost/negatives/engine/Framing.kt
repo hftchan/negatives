@@ -187,13 +187,13 @@ data class ExportOptions(
     val naming: Int = 0,
     val clean: Boolean = true
 ) {
-    val bits: Int get() = depth[format.id] ?: format.depths.last()
+    val bits: Int get() = depth[format.id]?.takeIf { it in format.depths } ?: format.depths.last()
 
     fun targetSize(w: Int, h: Int): Pair<Int, Int> {
         val m = max(w, h)
-        if (format == ExportFormat.DNG || longEdge == 0 || m <= longEdge || m == 0) return Pair(w, h)
+        if (format == ExportFormat.DNG || longEdge <= 0 || m <= longEdge || m == 0) return Pair(w, h)
         val f = longEdge.toDouble() / m.toDouble()
-        return Pair((w * f).roundToInt(), (h * f).roundToInt())
+        return Pair(max(1, (w * f).roundToInt()), max(1, (h * f).roundToInt()))
     }
 
     fun toJson(): JSONObject = JSONObject().apply {
@@ -220,12 +220,12 @@ data class ExportOptions(
             }
             return ExportOptions(
                 format = ExportFormat.fromId(j.optString("format", ExportFormat.ULTRA_HDR.id)),
-                quality = j.optDouble("quality", 0.92),
+                quality = j.optDouble("quality", 0.92).takeIf { it.isFinite() }?.coerceIn(0.3, 1.0) ?: 0.92,
                 lossless = j.optBoolean("lossless", false),
                 depth = dMap,
                 space = ColorSpaceMode.fromId(j.optString("space", ColorSpaceMode.P3.id)),
-                longEdge = j.optInt("long", 0),
-                sharpen = j.optDouble("sharpen", 0.5),
+                longEdge = j.optInt("long", 0).coerceAtLeast(0),
+                sharpen = j.optDouble("sharpen", 0.5).takeIf { it.isFinite() }?.coerceIn(0.0, 1.0) ?: 0.5,
                 facts = j.optBoolean("facts", true),
                 compress = j.optBoolean("compress", true),
                 mask = j.optBoolean("mask", false),

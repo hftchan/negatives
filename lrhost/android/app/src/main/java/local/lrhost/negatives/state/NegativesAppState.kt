@@ -1863,13 +1863,13 @@ class NegativesAppState(val context: Context) {
     // ---- Multi-Lane Thermal-Aware Batch Export (Android 17 dataSync Foreground Service!) ----
     fun startExport(photos: List<PhotoModel>, options: ExportOptions, dest: ExportDestination, safTreeUri: Uri? = null, onShareReady: ((List<Uri>) -> Unit)? = null) {
         if (photos.isEmpty() || (exportJob != null && !exportJob!!.finished)) return
+        val eng = engine ?: return
         updateExportOptions(options)
         val job = ExportProgressState(photos, options, dest, safTreeUri)
         exportJob = job
         refreshForegroundNotification()
 
         scope.launch {
-            val eng = engine ?: return@launch
             val bigPixels = photos.maxOfOrNull { (it.shot?.w ?: 0) * (it.shot?.h ?: 0) } ?: 0
             val large = options.longEdge == 0 || options.longEdge > 2048 || options.format == ExportFormat.DNG
             val lanes = hw.exportLanes(bigPixels, large)
@@ -1904,7 +1904,7 @@ class NegativesAppState(val context: Context) {
                                     targets[idx].delete()
                                 }
                                 ExportDestination.FOLDER -> {
-                                    if (safTreeUri != null) Exporter.saveToSafFolder(context, safTreeUri, targets[idx], options.format)
+                                    Exporter.saveToSafFolder(context, safTreeUri ?: error("Folder unavailable"), targets[idx], options.format)
                                     targets[idx].delete()
                                 }
                                 ExportDestination.SHARE -> {}
