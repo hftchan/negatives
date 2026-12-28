@@ -105,7 +105,13 @@ class FilmPrint private constructor(private val v: DoubleArray) {
         fun parse(text: String?): FilmPrint? {
             if (text.isNullOrEmpty()) return null
             val a = text.split(' ').filter { it.isNotEmpty() }.map { it.toDoubleOrNull() ?: return null }
-            if ((a.size != VALUES && a.size != FIRST) || a[0] != 1.0 || a.any { !it.isFinite() }) return null
+            if ((a.size != VALUES && a.size != FIRST) || a[0] != 1.0 || a.any { !it.isFinite() || kotlin.math.abs(it) >= 1e6 }) return null
+            // Match nf_load so corrupt synced prints fall back to the same curves on both platforms.
+            if ((1..3).any { a[it].toFloat() <= 0f } ||
+                a[12] !in 0.0..5.0 || a[12] % 1.0 != 0.0 ||
+                a[13] !in 0.0..2.0 || a[13] % 1.0 != 0.0 ||
+                (a[14] != 0.0 && a[14] != 1.0) || kotlin.math.abs(a[15]) >= 20.0 ||
+                a[17] <= 0.1 || a[17] >= 10.0) return null
             return FilmPrint(a.toDoubleArray().copyOf(VALUES))
         }
 

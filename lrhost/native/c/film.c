@@ -91,7 +91,7 @@ static int varied(const float *g, float *tmp) { float m[3]; for (int c = 0; c < 
    the way daylight itself changes (blue shade to evening sun) and only little across it (nothing natural is lit green).
    All photos weigh alike and their lights are centred on the middle ones, so one odd photo cannot bend the roll. */
 static void line(const float *G, const int *idx, int n, const float *prior, float *axis, float *light) {
-  static const double lam[3] = {.001, .01, .05}, U[2] = {.563, -.826}, ALONG = .025, ACROSS = .20;
+  static const double lam[3] = {.08, .02, .05}, U[2] = {.563, -.826}, ALONG = .025, ACROSS = .20;
   size_t N = (size_t)n * NF_GRID; memcpy(axis, prior, sizeof(float) * 6); memset(light, 0, sizeof(float) * 2 * n); if (!n) return;
   float *w = malloc(sizeof(float) * N * 4), *mem = malloc(sizeof(float) * n * 4); if (!w || !mem) { free(w); free(mem); return; }
   float *q = w + N, *S = w + 2 * N, *mass = mem, *tmp = mem + n, *mid = mem + 2 * n; double med = 0, th[2][3], sig = .2; for (int c = 0; c < 6; c++) th[c / 3][c % 3] = prior[c];
@@ -103,7 +103,7 @@ static void line(const float *G, const int *idx, int n, const float *prior, floa
       for (int i = 0; i < NF_GRID; i++) { double x = g[3 * i], y = g[3 * i + 1], z = g[3 * i + 2], r = y - th[0][0] * s[2 * i] - th[0][1] * x - th[0][2] * x * x, t = y - th[1][0] * s[2 * i + 1] - th[1][1] * z - th[1][2] * z * z, e = r - light[2 * k] * s[2 * i], f = t - light[2 * k + 1] * s[2 * i + 1], v = 1 + .5 * (e * e + f * f) / (sig * sig), a = b[i] / (v * sqrt(v));
         o[i] = (float)a; m += a; h0 += a * s[2 * i] * s[2 * i]; h1 += a * s[2 * i + 1] * s[2 * i + 1]; b0 += a * s[2 * i] * r; b1 += a * s[2 * i + 1] * t; }
       double det = h0 * h1 - P01 * P01; light[2 * k] = (float)((h1 * b0 - P01 * b1) / det); light[2 * k + 1] = (float)((h0 * b1 - P01 * b0) / det); mass[k] = (float)m; }
-    for (int c = 0; c < 2; c++) { for (int k = 0; k < n; k++) mid[k] = light[2 * k + c]; float m = pct(mid, n, .5f); if (n >= 5) { int cut = n / 5; m = 0; for (int k = cut; k < n - cut; k++) m += mid[k]; m /= n - 2 * cut; } for (int k = 0; k < n; k++) light[2 * k + c] -= m; }
+    for (int c = 0; c < 2; c++) { for (int k = 0; k < n; k++) mid[k] = light[2 * k + c]; float m = pct(mid, n, .5f); if (n >= 5) { int cut = n / 5; m = 0; for (int k = cut; k < n - cut; k++) m += mid[k]; m /= n - 2 * cut; } for (int k = 0; k < n; k++) light[2 * k + c] -= .5f * m; } // half: a roll shot all in one light must not have that light taken for the film
     memcpy(tmp, mass, sizeof(float) * n); double mm = pct(tmp, n, .5f), tot = 1e-9, A[2][3][4] = {{{0}}};
     for (int k = 0; k < n; k++) { const float *g = G + (size_t)idx[k] * 3 * NF_GRID, *s = S + (size_t)k * 2 * NF_GRID, *o = q + (size_t)k * NF_GRID; double cap = fmin(1, mm / fmax(mass[k], 1e-9)); tot += cap * mass[k];
       for (int i = 0; i < NF_GRID; i++) { double a = cap * o[i]; if (a <= 0) continue; for (int c = 0; c < 2; c++) { double x = g[3 * i + 2 * c], B[3] = {s[2 * i + c], x, x * x}, y = g[3 * i + 1] - light[2 * k + c] * s[2 * i + c]; for (int u = 0; u < 3; u++) { for (int v = 0; v < 3; v++) A[c][u][v] += a * B[u] * B[v]; A[c][u][3] += a * B[u] * y; } } } }
@@ -155,8 +155,8 @@ void nf_grey(NFPhoto *p, const float d[3]) { // the user says: this is grey. Tha
 static const NDModel *model(const NFPhoto *p) { int m = p->model < 0 || p->model > 5 ? 0 : p->model; return &ND_MODEL[m / 3][m % 3]; }
 void nf_expose(const float *g, NFPhoto *p) { float v[NF_GRID]; int n = 0; for (int i = 0; i < NF_GRID; i++) { float X[3]; if (g[3 * i + 1] > OPAQUE) continue; if (p->bw) X[0] = X[1] = X[2] = g[3 * i + 1]; else straight(p, g + 3 * i, X); v[n++] = (X[0] + X[1] + X[2]) / 3; }
   if (!n) { p->pivot = .6f; p->range = 1; return; }
-  float hi = pct(v, n, .985f), md = pct(v, n, .5f), lo = pct(v, n, .015f), r = fmaxf(hi - lo, .12f), f = cl(.95f / r, .72f, 1.25f); if (f > 1) f = 1 + (f - 1) * .6f; p->range = f; p->pivot = .6f * md + .4f * (hi - .33f / f) - .06f / f;
-  float dark = fmaxf(lo, 0) + (.27f + .07f * cl(1.25f - lo / .16f, 0, 1)) / f, room = hi - .24f / f; if (dark > room) dark = room; if (p->pivot < dark) p->pivot = dark; } // a thin negative must not be printed so light that its shadows turn grey, least of all where the film got no light
+  float hi = pct(v, n, .985f), md = pct(v, n, .5f), lo = pct(v, n, .015f), r = fmaxf(hi - lo, .12f), f = cl(1.05f / r, .80f, 1); /* a flat scene stays flat, only a very wide one is pressed a little */ p->range = f; p->pivot = .6f * md + .4f * (hi - .33f / f) - .06f / f;
+  float dark = fmaxf(fmaxf(lo, 0) + .27f / f, .37f / f), room = hi - .24f / f; if (dark > room) dark = room; if (p->pivot < dark) p->pivot = dark; } // a thin negative must not be printed so light that its shadows turn grey, least of all where the film got no light
 static float soft(float x, float n) { static const float A = .82f / .18f; x = x > 0 ? x : 0; float q = powf(x, n), k = powf(.18f, n) * A; return q / (q + k); }
 static void gamut(float *o) { float Y = fmaxf(o[0] * LUMA[0] + o[1] * LUMA[1] + o[2] * LUMA[2], 1e-6f), m = fminf(o[0], fminf(o[1], o[2])); if (m < 0) { float f = Y / fmaxf(Y - m, 1e-6f); for (int c = 0; c < 3; c++) o[c] = Y + (o[c] - Y) * f; } }
 static float bump(float h, float c, float w) { float d = fabsf(h - c); if (d > (float)M_PI) d = 2 * (float)M_PI - d; d /= w; return d >= 1 ? 0 : (1 - d * d) * (1 - d * d); }
@@ -214,7 +214,12 @@ void nf_style(NFPhoto *p, int i) { if (i < 0 || i >= NF_STYLES) return; const St
 int nf_match(NFPhoto *p, const NFPhoto *from) { int same = p->model == from->model && !memcmp(p->axis, from->axis, sizeof p->axis); NFPhoto q = *from; memcpy(q.rim, p->rim, sizeof q.rim); memcpy(q.axis, p->axis, sizeof q.axis); q.model = p->model;
   if (!same) { q.light[0] = p->light[0]; q.light[1] = p->light[1]; q.pivot = p->pivot; q.range = p->range; } *p = q; return same; }
 int nf_load(const double *v, int n, NFPhoto *p) {
-  memset(p, 0, sizeof *p); if (n < NF_FIRST || v[0] != 1) return 0; if (n > NF_VALUES) n = NF_VALUES; for (int i = 0; i < n; i++) if (!(fabs(v[i]) < 1e6)) return 0;
+  memset(p, 0, sizeof *p); if (!v || (n != NF_FIRST && n != NF_VALUES) || v[0] != 1) return 0; for (int i = 0; i < n; i++) if (!(fabs(v[i]) < 1e6)) return 0;
+  // An invalid family index can crash the film label in the Swift UI. Reject corrupt
+  // synced records here so the older curves still work. Keep Film.kt in sync.
+  if (v[12] < 0 || v[12] > 5 || v[12] != (int)v[12] ||
+      v[13] < 0 || v[13] >= NF_LOOKS || v[13] != (int)v[13] ||
+      (v[14] != 0 && v[14] != 1) || fabs(v[15]) >= 20 || v[17] <= .1 || v[17] >= 10) return 0;
   for (int i = 0; i < 3; i++) p->rim[i] = (float)v[1 + i]; for (int i = 0; i < 6; i++) p->axis[i] = (float)v[4 + i]; p->light[0] = (float)v[10]; p->light[1] = (float)v[11];
   p->model = (int)v[12]; p->look = (int)v[13]; p->bw = (int)v[14]; float *f = &p->exposure; for (int i = 15; i < n; i++) f[i - 15] = (float)v[i]; return p->rim[0] > 0 && p->rim[1] > 0 && p->rim[2] > 0;
 }

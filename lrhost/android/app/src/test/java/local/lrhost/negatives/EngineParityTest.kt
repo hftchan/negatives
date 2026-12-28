@@ -178,6 +178,11 @@ class EngineParityTest {
         assertNull(FilmPrint.of(JSONObject(s.toString()).put("ToneCurvePV2012Red", arr(0.0, 255.0, 255.0, 0.0))))
         assertNull(FilmPrint.of(JSONObject(s.toString()).put(FilmPrint.KEY, "")))
         assertNull(FilmPrint.parse("1 2 3"))
+        for ((index, bad) in listOf(1 to "0", 12 to "-1", 12 to "6", 13 to "0.5", 14 to "2", 15 to "20", 17 to "0", 18 to "NaN")) {
+            val fields = sharedPrint.split(' ').toMutableList()
+            fields[index] = bad
+            assertNull(FilmPrint.parse(fields.joinToString(" ")))
+        }
         // the newest sliders, and rows of the first version
         val newer = "$sharedPrint 0.4 -0.5 0.1 -0.2 0.25"
         assertEquals(newer, FilmPrint.parse(newer)!!.text)

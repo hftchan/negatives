@@ -962,6 +962,15 @@ final class GPUPipeline {
     if quality >= NR_FILM {
       var weights = [Float](repeating: 0, count: 10584), gain = [Float](repeating: 0, count: 144), sensor = s
       if nr_xfilm_setup(&sensor, &weights, &gain) != 0 {
+        // faulty pixels, as in c/xfilm.c. The buffer is our own copy
+        var at = [Int32](repeating: 0, count: Int(NR_HOT))
+        var good = [UInt16](repeating: 0, count: Int(NR_HOT))
+        let faulty = Int(nr_hot(&sensor, &at, &good, NR_HOT))
+        let cells = rawBuf.contents().advanced(by: rawOff).assumingMemoryBound(to: UInt16.self)
+        for i in 0..<faulty {
+          let pos = Int(at[i])
+          cells[pos / w * Int(s.pitch) + pos % w] = good[i]
+        }
         let head = XFParams(pitch: s.pitch, w: s.w, h: s.h, mix: Float(quality - NR_FILM) / 100, green: s.mul.1)
         var bytes = withUnsafeBytes(of: head) { Data($0) }
         for x in copyCFA(s).1.map(Float.init) + gain { withUnsafeBytes(of: x) { bytes.append(contentsOf: $0) } }

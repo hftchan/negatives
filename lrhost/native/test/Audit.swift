@@ -195,6 +195,11 @@ func precondition(_ ok: @autoclosure () throws -> Bool, _ what: String = "", lin
       var wire: Obj = ["ToneCurvePV2012": .arr([0, 0, 255, 255]), "ToneCurvePV2012Red": .arr([0, 255, 12.3, 250.1, 255, 0.4]), "ToneCurvePV2012Green": .arr([0, 254.9, 255, 0]), "ToneCurvePV2012Blue": .arr([0, 255, 128, 100.2, 255, 0]), "NegativesFilm": .str("269793 " + shared)]
       precondition(FilmPrint(settings: wire)?.text == shared && FilmPrint(text: shared)!.film == "Kodak film", "the shared edit"); FilmPrint(text: shared)!.write(to: &wire); precondition(wire["NegativesFilm"]?.string == "269793 " + shared)
       let newer = shared + " 0.4 -0.5 0.1 -0.2 0.25"; precondition(FilmPrint(text: newer)?.text == newer && FilmPrint(text: newer)![.highlightTint] == -0.2 && FilmPrint(text: shared + " 0 0 0 0 0")?.text == shared && FilmPrint(text: shared + " 0") == nil, "the newest sliders")
+      for (index, bad) in [(1, "0"), (12, "-1"), (12, "6"), (13, "0.5"), (14, "2"), (15, "20"), (17, "0"), (18, "NaN")] {
+        var fields = shared.components(separatedBy: " ")
+        fields[index] = bad
+        precondition(FilmPrint(text: fields.joined(separator: " ")) == nil, "invalid print field \(index)")
+      }
       let (prints, films) = filmPrints([(scan, 1), (scan, 1), (scan, 0)])
       precondition(prints.count == 3 && films == [0, 0, 1], "another camera is another film")
       var q = prints[0]; q.look = .kodak; q[.warmth] = 0.25; q[.exposure] = -0.5
@@ -297,13 +302,24 @@ func filmDetail(_ path: String) throws {
     precondition(ok == 1, "the pattern is known"); for i in 0..<(W * H) { for k in 0..<3 { precondition(abs(Float(out[4 * i + k]) - level[k]) <= 1, "flat colour, place \(i) colour \(k): \(out[4 * i + k])") } }; made += 1
   }
   // a night photo: film that got no light must print dark, but not as a hole
-  var night = [Float](repeating: 0.01, count: Int(NF_GRID) * 3); for i in 0..<(Int(NF_GRID) / 8 * 3) { night[i] = 0.6 }; var p = NFPhoto(); p.rim = (1, 1, 1); p.axis = (0, 1, 0, 0, 1, 0); p.model = 3; p.range = 1; nf_expose(&night, &p); var zero: [Float] = [0, 0, 0], ink = zero; nf_colour(&p, &zero, &ink); let black = 255 * (1.055 * pow(ink[1], 1 / 2.4) - 0.055)
-  precondition(black > 8 && black < 42, "clear film in a night photo prints at \(black) of 255")
+  var night = [Float](repeating: 0.01, count: Int(NF_GRID) * 3); for i in 0..<(Int(NF_GRID) / 8 * 3) { night[i] = 0.6 }; var p = NFPhoto(); p.rim = (1, 1, 1); p.axis = (0, 1, 0, 0, 1, 0); p.model = 3; p.range = 1; nf_expose(&night, &p); var zero: [Float] = [0, 0, 0], ink = zero; nf_colour(&p, &zero, &ink); let nightBlack = 255 * (1.055 * pow(ink[1], 1 / 2.4) - 0.055)
+  precondition(nightBlack > 8 && nightBlack < 42, "clear film in a night photo prints at \(nightBlack) of 255")
   // greens that stand alone read 1.5 % high, as on a real sensor
   var s = NRSensor(); let w = 1200, h = 900; s.pitch = Int32(w); s.w = Int32(w); s.h = Int32(h); s.period = 6; s.white = 16383; s.mul = (1, 1, 1); withUnsafeMutableBytes(of: &s.cfa) { for i in 0..<36 { $0[i] = base[i / 6][i % 6] } }
   var raw = [UInt16](repeating: 0, count: w * h), seed: UInt32 = 7; for y in 0..<h { for x in 0..<w { seed = seed &* 1664525 &+ 1013904223; let k = base[y % 6][x % 6], alone = k == 1 && base[y % 6][(x + 1) % 6] != 1 && base[y % 6][(x + 5) % 6] != 1 && base[(y + 1) % 6][x % 6] != 1 && base[(y + 5) % 6][x % 6] != 1; raw[y * w + x] = UInt16(level[Int(k)] * (alone ? 1.015 : 1) * (1 + 0.06 * (Float(seed >> 16) / 65536 - 0.5))) } }
   var gain = [Float](repeating: 1, count: 144), weights = [Float](repeating: 0, count: 10584); let ok = raw.withUnsafeBufferPointer { p -> Int32 in s.raw = p.baseAddress; return nr_xfilm_setup(&s, &weights, &gain) }; let lo = gain.min()!, hi = gain.max()!
   precondition(ok == 1 && lo < 0.992 && lo > 0.984 && hi < 1.008, "evening: \(lo) \(hi)")
+  // one faulty pixel, and one real speck that the lens has spread over its neighbours
+  let faulty = 300 * w + 500, speck = (600, 700); raw[faulty] = raw[faulty] * 3; for y in -2...2 { for x in -2...2 { let i = (speck.0 + y) * w + speck.1 + x; raw[i] = UInt16(Float(raw[i]) * (1 + 1.5 * exp(-Float(x * x + y * y) / 2))) } }
+  var at = [Int32](repeating: 0, count: 16), good = [UInt16](repeating: 0, count: 16); let found = raw.withUnsafeBufferPointer { p -> Int32 in s.raw = p.baseAddress; return nr_hot(&s, &at, &good, 16) }
+  precondition(found == 1 && Int(at[0]) == faulty && abs(Float(good[0]) / Float(raw[faulty]) * 3 - 1) < 0.08, "faulty pixels: \(found) at \(at[0]), \(good[0])")
+  // More defects than available output slots. Never write past the cap or report a row twice.
+  raw[500 * w + 500] = 0
+  at[1] = -1
+  let limited = raw.withUnsafeBufferPointer { p -> Int32 in s.raw = p.baseAddress; return nr_hot(&s, &at, &good, 1) }
+  precondition(limited == 1 && Int(at[0]) == faulty && at[1] == -1, "faulty pixel cap")
+  let both = raw.withUnsafeBufferPointer { p -> Int32 in s.raw = p.baseAddress; return nr_hot(&s, &at, &good, 16) }
+  precondition(both == 2 && Int(at[1]) == 500 * w + 500 && good[1] > 0, "dead pixel correction")
   var json = [CChar](repeating: 0, count: 4096); guard let r = nr_raw_open(path, &json, 4096) else { throw Fail("open") }; defer { nr_raw_close(r) }
   var a: Int32 = 0, b: Int32 = 0, sc: [Float] = [0, 0, 0]; let t0 = Date(); guard let film = nr_raw_full(r, NR_FILM + 70, &a, &b, &sc) else { throw Fail("film") }; let t1 = Date(), n = Int(a) * Int(b); var mean = [0.0, 0, 0]; for i in stride(from: 0, to: n, by: 7) { for k in 0..<3 { mean[k] += Double(film[4 * i + k]) } }
   var q = NRSensor(); precondition(nr_raw_sensor(r, &q) == 1); var plain = [0.0, 0, 0], count = [0.0, 0, 0]; let cfa = withUnsafeBytes(of: q.cfa) { Array($0) }, black = withUnsafeBytes(of: q.black) { Array($0.bindMemory(to: UInt32.self)) }, mul = [q.mul.0, q.mul.1, q.mul.2].map(Double.init)
