@@ -187,9 +187,9 @@ object NativeBridge {
     @JvmStatic external fun nativeIcc(matrix: FloatArray, curve: Int, name: String): ByteArray?
 
     @JvmStatic external fun nativeWriteTiff(
-        pixels: ByteArray, w: Int, h: Int, bits: Int, channels: Int, lzw: Boolean,
+        fd: Int, pixels: ByteArray, w: Int, h: Int, bits: Int, lzw: Boolean,
         icc: ByteArray?, make: String, model: String, date: String
-    ): ByteArray?
+    ): Boolean
 
     @JvmStatic external fun nativeEncodeJxl(
         rgb: ByteArray, w: Int, h: Int, bits: Int, distance: Float, lossless: Boolean, effort: Int,

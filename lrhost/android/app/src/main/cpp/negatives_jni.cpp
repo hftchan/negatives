@@ -11,7 +11,7 @@
 #include <memory>
 #include <string>
 #include <vector>
-#include <tiffio.h>
+#include "tiff_export.h"
 
 #include "native.h"
 #include "ultra_hdr.h"
@@ -203,41 +203,6 @@ struct PlanScope {
         if (pLut)   env->ReleaseFloatArrayElements(fLut, pLut, JNI_ABORT);
     }
 };
-
-// ---- In-memory libtiff writer ----
-struct MemTiff {
-    std::vector<uint8_t> buf;
-    toff_t pos = 0;
-};
-static tmsize_t tiffRead(thandle_t h, void *data, tmsize_t size) {
-    auto *m = static_cast<MemTiff *>(h);
-    if (m->pos >= m->buf.size()) return 0;
-    tmsize_t avail = std::min<tmsize_t>(size, static_cast<tmsize_t>(m->buf.size() - m->pos));
-    memcpy(data, m->buf.data() + m->pos, static_cast<size_t>(avail));
-    m->pos += avail;
-    return avail;
-}
-static tmsize_t tiffWrite(thandle_t h, void *data, tmsize_t size) {
-    auto *m = static_cast<MemTiff *>(h);
-    size_t end = static_cast<size_t>(m->pos) + static_cast<size_t>(size);
-    if (end > m->buf.size()) m->buf.resize(end);
-    memcpy(m->buf.data() + m->pos, data, static_cast<size_t>(size));
-    m->pos = static_cast<toff_t>(end);
-    return size;
-}
-static toff_t tiffSeek(thandle_t h, toff_t off, int whence) {
-    auto *m = static_cast<MemTiff *>(h);
-    toff_t next = m->pos;
-    if (whence == SEEK_SET) next = off;
-    else if (whence == SEEK_CUR) next += off;
-    else if (whence == SEEK_END) next = m->buf.size() + off;
-    m->pos = next;
-    return next;
-}
-static int tiffClose(thandle_t) { return 0; }
-static toff_t tiffSize(thandle_t h) { return static_cast<MemTiff *>(h)->buf.size(); }
-static int tiffMap(thandle_t, void **, toff_t *) { return 0; }
-static void tiffUnmap(thandle_t, void *, toff_t) {}
 
 static jobjectArray makeReply(JNIEnv *env, const NRReply &r) {
     jclass objCls = env->FindClass("java/lang/Object");
@@ -631,64 +596,34 @@ JNIEXPORT jobjectArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_n
 }
 
 // ---- TIFF (8/16-bit + LZW + ICC) via libtiff ----
-JNIEXPORT jbyteArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeWriteTiff(
-    JNIEnv *env, jclass, jbyteArray jPixels, jint w, jint h, jint bits, jint channels, jboolean lzw,
+JNIEXPORT jboolean JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeWriteTiff(
+    JNIEnv *env, jclass, jint fd, jbyteArray jPixels, jint w, jint h, jint bits, jboolean lzw,
     jbyteArray jIcc, jstring jMake, jstring jModel, jstring jDate) {
-    if (!jPixels || w <= 0 || h <= 0) return nullptr;
-    MemTiff mem;
-    mem.buf.reserve(static_cast<size_t>(w) * h * 3 * (bits / 8) + 8192);
-    TIFF *tif = TIFFClientOpen("mem.tif", "wm", &mem, tiffRead, tiffWrite, tiffSeek, tiffClose, tiffSize, tiffMap, tiffUnmap);
-    if (!tif) return nullptr;
-
-    TIFFSetField(tif, TIFFTAG_IMAGEWIDTH, w);
-    TIFFSetField(tif, TIFFTAG_IMAGELENGTH, h);
-    TIFFSetField(tif, TIFFTAG_SAMPLESPERPIXEL, 3);
-    TIFFSetField(tif, TIFFTAG_BITSPERSAMPLE, bits);
-    TIFFSetField(tif, TIFFTAG_ORIENTATION, ORIENTATION_TOPLEFT);
-    TIFFSetField(tif, TIFFTAG_PLANARCONFIG, PLANARCONFIG_CONTIG);
-    TIFFSetField(tif, TIFFTAG_PHOTOMETRIC, PHOTOMETRIC_RGB);
-    TIFFSetField(tif, TIFFTAG_COMPRESSION, lzw ? COMPRESSION_LZW : COMPRESSION_NONE);
-    if (lzw) TIFFSetField(tif, TIFFTAG_PREDICTOR, PREDICTOR_HORIZONTAL);
-    TIFFSetField(tif, TIFFTAG_ROWSPERSTRIP, TIFFDefaultStripSize(tif, static_cast<uint32_t>(w * 3 * (bits / 8))));
-    TIFFSetField(tif, TIFFTAG_SOFTWARE, "Negatives Android");
-
-    if (jMake) { const char *s = env->GetStringUTFChars(jMake, nullptr); if (s[0]) TIFFSetField(tif, TIFFTAG_MAKE, s); env->ReleaseStringUTFChars(jMake, s); }
-    if (jModel) { const char *s = env->GetStringUTFChars(jModel, nullptr); if (s[0]) TIFFSetField(tif, TIFFTAG_MODEL, s); env->ReleaseStringUTFChars(jModel, s); }
-    if (jDate) { const char *s = env->GetStringUTFChars(jDate, nullptr); if (s[0]) TIFFSetField(tif, TIFFTAG_DATETIME, s); env->ReleaseStringUTFChars(jDate, s); }
-    if (jIcc) {
-        jsize iccLen = env->GetArrayLength(jIcc);
-        if (iccLen > 0) {
-            jbyte *icc = env->GetByteArrayElements(jIcc, nullptr);
-            TIFFSetField(tif, TIFFTAG_ICCPROFILE, static_cast<uint32_t>(iccLen), icc);
-            env->ReleaseByteArrayElements(jIcc, icc, JNI_ABORT);
-        }
-    }
-
-    jbyte *src = env->GetByteArrayElements(jPixels, nullptr);
-    int bps = bits / 8;
-    std::vector<uint8_t> rowBuf(static_cast<size_t>(w) * 3 * bps);
-    for (int y = 0; y < h; y++) {
-        if (channels == 3) {
-            memcpy(rowBuf.data(), src + static_cast<size_t>(y) * w * 3 * bps, rowBuf.size());
-        } else if (bits == 16) {
-            const auto *s16 = reinterpret_cast<const uint16_t *>(src) + static_cast<size_t>(y) * w * 4;
-            auto *d16 = reinterpret_cast<uint16_t *>(rowBuf.data());
-            for (int x = 0; x < w; x++) { d16[3 * x] = s16[4 * x]; d16[3 * x + 1] = s16[4 * x + 1]; d16[3 * x + 2] = s16[4 * x + 2]; }
-        } else {
-            const auto *s8 = reinterpret_cast<const uint8_t *>(src) + static_cast<size_t>(y) * w * 4;
-            uint8_t *d8 = rowBuf.data();
-            for (int x = 0; x < w; x++) { d8[3 * x] = s8[4 * x]; d8[3 * x + 1] = s8[4 * x + 1]; d8[3 * x + 2] = s8[4 * x + 2]; }
-        }
-        if (TIFFWriteScanline(tif, rowBuf.data(), static_cast<uint32_t>(y), 0) < 0) break;
-    }
-    env->ReleaseByteArrayElements(jPixels, src, JNI_ABORT);
-    TIFFClose(tif);
-
-    jbyteArray out = env->NewByteArray(static_cast<jsize>(mem.buf.size()));
-    if (out && !mem.buf.empty()) {
-        env->SetByteArrayRegion(out, 0, static_cast<jsize>(mem.buf.size()), reinterpret_cast<const jbyte *>(mem.buf.data()));
-    }
-    return out;
+    if (!jPixels || w <= 0 || h <= 0 || (bits != 8 && bits != 16) ||
+        w > env->GetArrayLength(jPixels) / h / 3 / (bits / 8)) return JNI_FALSE;
+    auto metadata = [&](TIFF *tif) {
+        auto tag = [&](uint32_t id, jstring text) {
+            if (!text) return true;
+            const char *s = env->GetStringUTFChars(text, nullptr);
+            if (!s) return false;
+            bool ok = !*s || TIFFSetField(tif, id, s);
+            env->ReleaseStringUTFChars(text, s);
+            return ok;
+        };
+        if (!tag(TIFFTAG_MAKE, jMake) || !tag(TIFFTAG_MODEL, jModel) || !tag(TIFFTAG_DATETIME, jDate)) return false;
+        if (!jIcc) return true;
+        jsize length = env->GetArrayLength(jIcc);
+        jbyte *icc = env->GetByteArrayElements(jIcc, nullptr);
+        if (!icc) return false;
+        bool ok = TIFFSetField(tif, TIFFTAG_ICCPROFILE, static_cast<uint32_t>(length), icc) != 0;
+        env->ReleaseByteArrayElements(jIcc, icc, JNI_ABORT);
+        return ok;
+    };
+    auto row = [&](int offset, int length, uint8_t *out) {
+        env->GetByteArrayRegion(jPixels, offset, length, reinterpret_cast<jbyte *>(out));
+        return !env->ExceptionCheck();
+    };
+    return tiff_export::write_rgb(fd, w, h, bits, lzw, metadata, row) ? JNI_TRUE : JNI_FALSE;
 }
 
 // ---- colour profile of a finished file ----
@@ -709,11 +644,19 @@ JNIEXPORT jbyteArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nat
 JNIEXPORT jbyteArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeEncodeJxl(
     JNIEnv *env, jclass, jbyteArray jRgb, jint w, jint h, jint bits, jfloat distance, jboolean lossless, jint effort,
     jbyteArray jIcc, jbyteArray jExif) {
-    if (!jRgb || w <= 0 || h <= 0) return nullptr;
+    if (!jRgb || w <= 0 || h <= 0 || (bits != 8 && bits != 16) ||
+        w > env->GetArrayLength(jRgb) / h / 3 / (bits / 8)) return nullptr;
     jbyte *rgb = env->GetByteArrayElements(jRgb, nullptr);
+    if (!rgb) return nullptr;
     jbyte *icc = jIcc ? env->GetByteArrayElements(jIcc, nullptr) : nullptr;
+    if (jIcc && !icc) { env->ReleaseByteArrayElements(jRgb, rgb, JNI_ABORT); return nullptr; }
     jsize iccLen = jIcc ? env->GetArrayLength(jIcc) : 0;
     jbyte *exif = jExif ? env->GetByteArrayElements(jExif, nullptr) : nullptr;
+    if (jExif && !exif) {
+        if (icc) env->ReleaseByteArrayElements(jIcc, icc, JNI_ABORT);
+        env->ReleaseByteArrayElements(jRgb, rgb, JNI_ABORT);
+        return nullptr;
+    }
     jsize exifLen = jExif ? env->GetArrayLength(jExif) : 0;
 
     size_t outLen = 0;
@@ -725,7 +668,7 @@ JNIEXPORT jbyteArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nat
     if (icc) env->ReleaseByteArrayElements(jIcc, icc, JNI_ABORT);
     env->ReleaseByteArrayElements(jRgb, rgb, JNI_ABORT);
 
-    if (!res || outLen == 0) { free(res); return nullptr; }
+    if (!res || outLen == 0 || outLen > INT32_MAX) { free(res); return nullptr; }
     jbyteArray out = env->NewByteArray(static_cast<jsize>(outLen));
     if (out) env->SetByteArrayRegion(out, 0, static_cast<jsize>(outLen), reinterpret_cast<const jbyte *>(res));
     free(res);

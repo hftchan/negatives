@@ -11,6 +11,7 @@ import android.graphics.Paint
 import android.net.Uri
 import android.os.Build
 import android.os.Environment
+import android.os.ParcelFileDescriptor
 import android.provider.MediaStore
 import androidx.documentfile.provider.DocumentFile
 import androidx.exifinterface.media.ExifInterface
@@ -233,12 +234,21 @@ object Exporter {
         val icc = if (options.format == ExportFormat.JXL || options.format == ExportFormat.TIFF) NativeBridge.nativeIcc(options.space.matrixFloat, options.space.curve, options.space.title) else null
         when (options.format) {
             ExportFormat.TIFF -> {
-                val bytes = NativeBridge.nativeWriteTiff(
-                    bmp.data, bmp.w, bmp.h, bmp.bits, bmp.channels, options.compress,
-                    icc, if (options.facts) info.make else "", if (options.facts) info.model else "",
-                    if (options.facts) (info.date ?: "") else ""
-                ) ?: error("TIFF encode failed")
-                outFile.writeBytes(bytes)
+                check(bmp.channels == 3 && icc != null) { "Missing TIFF pixels or colour profile" }
+                val temp = File.createTempFile("export-", ".tif", outFile.absoluteFile.parentFile)
+                try {
+                    ParcelFileDescriptor.open(temp, ParcelFileDescriptor.MODE_READ_WRITE).use { output ->
+                        check(NativeBridge.nativeWriteTiff(
+                            output.fd, bmp.data, bmp.w, bmp.h, bmp.bits, options.compress,
+                            icc, if (options.facts) info.make else "", if (options.facts) info.model else "",
+                            if (options.facts) (info.date ?: "") else ""
+                        )) { "TIFF encode failed" }
+                        output.fileDescriptor.sync()
+                    }
+                    android.system.Os.rename(temp.path, outFile.path)
+                } finally {
+                    temp.delete()
+                }
             }
             ExportFormat.JXL -> {
                 val q100 = options.quality * 100.0
