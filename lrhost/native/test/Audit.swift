@@ -219,7 +219,7 @@ func precondition(_ ok: @autoclosure () throws -> Bool, _ what: String = "", lin
       q.reset(); precondition(q.text == prints[0].text)
       let (same, _) = filmPrints([(scan, 1), (scan, 1), (scan, 0)]); precondition(same == prints, "the same film gives the same result")
       // styles, the user's own styles, and matching another photo
-      precondition(FilmPrint.styles(bw: false) == ["Natural", "Soft", "Punchy", "Matte", "Cinema", "Golden", "Airy", "Film", "Rich", "Flat"] && FilmPrint.styles(bw: true).contains("Sepia"))
+      precondition(FilmPrint.styles(bw: false) == ["Natural", "Soft", "Punchy", "Matte", "Cinema", "Golden", "Airy", "Film", "Rich", "Flat", "NLP-like"] && FilmPrint.styles(bw: true).contains("Sepia"))
       var styled = FilmPrint(text: newer)!; styled.style(4); precondition(styled.look == .kodak && styled[.exposure] == -0.5 && styled[.shadowWarmth] == -0.5 && styled[.leaves] == 0 && zip(styled.v[1...12], FilmPrint(text: newer)!.v[1...12]).allSatisfy { abs($0 - $1) < 1e-6 }, "a style")
       let own = try JSONDecoder().decode(SliderPreset.self, from: JSONEncoder().encode(styled.preset(named: "Mine"))); var worn = prints[1]; worn.apply(own); precondition(own.isFilmStyle && !preset.isFilmStyle && worn.look == .kodak && worn[.lookLess] == styled[.lookLess] && worn[.exposure] == 0 && worn[.light] == 0.75 && worn.v[16] == prints[1].v[16], "the user's own style")
       styled.style(0); styled[.exposure] = 0; styled.detail = FilmPrint.usualDetail; precondition(styled.text.split(separator: " ").count == 31)

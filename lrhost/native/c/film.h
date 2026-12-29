@@ -63,7 +63,7 @@ int nf_rolls(const NFScan *s, const int *film, int n, int *roll);
 int nf_load(const double *v, int n, NFPhoto *p);                 // 0 = not one of ours
 void nf_save(const NFPhoto *p, double *v);
 /* ready-made styles for colour (bw 0) and black and white (bw 1). They set the look and the sliders, never exposure or how much of the light is corrected */
-#define NF_STYLES 10
+#define NF_STYLES 11
 const char *nf_style_name(int bw, int i);
 void nf_style(NFPhoto *p, int i);
 /* a recipe made with an older version moves to this version's colours, keeping its sliders */

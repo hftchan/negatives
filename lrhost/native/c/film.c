@@ -565,7 +565,10 @@ static const Style STYLE[2][NF_STYLES] = {{
   {"Airy", 2, -.25f, .10f, .30f, .15f, -.05f, 0, -.12f, 0, 0, .35f, .10f},
   {"Film", 0, .06f, 0, 0, -.10f, 0, 0, -.16f, .16f, .20f},
   {"Rich", 0, .10f, 0, -.22f, -.20f, 0, 0, -.06f, .08f, .30f},
-  {"Flat", 0, -.90f}}, {
+  {"Flat", 0, -.90f},
+  // the general character of Negative Lab Pro's Basic setting, set by hand from how it prints known greys: brighter middle, clean whites, strong colour, cool dark and warm light parts.
+  // Not its colour balance, which it guesses anew for every photo
+  {"NLP-like", 0, -.06f, 0, .30f, -.06f, .15f, .04f, -.50f, .21f, .33f, 0, .38f, 0, -.04f}}, {
   {"Natural", 0},
   {"Soft", 0, -.35f, -.15f, .15f, .10f},
   {"Hard", 0, .50f, .05f, 0, -.35f},
@@ -575,7 +578,8 @@ static const Style STYLE[2][NF_STYLES] = {{
   {"Cold", 0, .10f, 0, .05f, 0, -.60f, -.20f, -.50f, -.25f},
   {"Platinum", 0, -.15f, -.10f, .10f, .20f, .22f, .03f},
   {"Rich", 0, .20f, 0, -.22f, -.20f},
-  {"Flat", 0, -.90f}}};
+  {"Flat", 0, -.90f},
+  {"NLP-like", 0, -.06f, 0, .30f, -.06f, 0, 0, 0, 0, 0, 0, .38f}}};
 const char *nf_style_name(int bw, int i) { return i < 0 || i >= NF_STYLES ? NULL : STYLE[!!bw][i].name; }
 void nf_style(NFPhoto *p, int i) { if (i < 0 || i >= NF_STYLES) return; const Style *s = &STYLE[!!p->bw][i]; float light = p->lightAmount, detail = p->detail; NFPhoto q = *p; q.contrast = q.highlights = q.shadows = q.blacks = q.warmth = q.tint = 0; memset(&q.shadowWarmth, 0, offsetof(NFPhoto, legacy) - offsetof(NFPhoto, shadowWarmth)); q.lightAmount = light; q.detail = detail;
   q.look = s->look; q.contrast = s->contrast; q.highlights = s->highlights; q.shadows = s->shadows; q.blacks = s->blacks; q.warmth = s->warmth; q.tint = s->tint; q.shadowWarmth = s->shadowWarmth; q.highlightWarmth = s->highlightWarmth; q.saturation = s->saturation; q.lookLess = s->lookLess; q.whites = s->whites; q.shadowTint = s->shadowTint; q.highlightTint = s->highlightTint; *p = q; }
