@@ -863,15 +863,12 @@ JNIEXPORT void JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeGlU
     glBindTexture(GL_TEXTURE_3D, static_cast<GLuint>(texId));
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
     // Half floats: every OpenGL ES 3.0 device can filter them, the 16-bit integers of GL_EXT_texture_norm16 are optional
-    // and gain at most 1/4096, a sixteenth of one step of the screen. One layer at a time: the Android emulator keeps
-    // only the first layer of a table sent in one piece, and everything that needs another one came out black.
+    // and gain at most 1/4096, a sixteenth of one step of the screen.
     std::vector<float> rgba(count * 4, 1.0f);
     for (size_t i = 0; i < count; i++) std::memcpy(&rgba[4 * i], src + 3 * i, 3 * sizeof(float));
     env->ReleaseFloatArrayElements(jRgb, src, JNI_ABORT);
     while (glGetError() != GL_NO_ERROR) {}
-    glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA16F, w, h, d, 0, GL_RGBA, GL_FLOAT, nullptr);
-    for (jint z = 0; z < d; z++)
-        glTexSubImage3D(GL_TEXTURE_3D, 0, 0, 0, z, w, h, 1, GL_RGBA, GL_FLOAT, &rgba[4 * static_cast<size_t>(w) * h * z]);
+    glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA16F, w, h, d, 0, GL_RGBA, GL_FLOAT, rgba.data());
     if (GLenum err = glGetError()) __android_log_print(ANDROID_LOG_ERROR, "Negatives", "colour table %dx%dx%d: OpenGL error 0x%x", w, h, d, err);
     glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);

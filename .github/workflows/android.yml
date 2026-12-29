@@ -239,7 +239,8 @@ jobs:
           IMG='system-images;android-35;google_apis;x86_64'
           sdkmanager emulator platform-tools "$IMG" >/dev/null
           echo no | avdmanager create avd -n t -k "$IMG" -d pixel_6_pro
-          nohup "$ANDROID_SDK_ROOT/emulator/emulator" -avd t -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 5120 -cores 3 -partition-size 6144 > emulator.log 2>&1 &
+          # not swiftshader_indirect: that old renderer loses all but the first layer of a 3D table of half floats, so Film Lab 2 was black
+          nohup "$ANDROID_SDK_ROOT/emulator/emulator" -avd t -no-window -no-audio -no-boot-anim -no-snapshot -gpu swangle_indirect -memory 5120 -cores 3 -partition-size 6144 > emulator.log 2>&1 &
           export PATH="$ANDROID_SDK_ROOT/platform-tools:$PATH"; echo "$ANDROID_SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
           timeout 400 sh -c 'adb wait-for-device; until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 3; done' || { tail -40 emulator.log; exit 1; }
           curl -sf --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8790/sync/ping
