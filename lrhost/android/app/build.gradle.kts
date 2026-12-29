@@ -13,8 +13,8 @@ val minipcAddress = providers.gradleProperty("NEGATIVES_MINIPC")
 
 val appVersionCode = providers.gradleProperty("NEGATIVES_VERSION_CODE")
     .orElse(providers.environmentVariable("NEGATIVES_VERSION_CODE"))
-    .map { it.toIntOrNull() ?: 3600 }
-    .orElse(3600)
+    .map { it.toIntOrNull() ?: 3700 }
+    .orElse(3700)
 
 android {
     namespace = "local.lrhost.negatives"
@@ -29,7 +29,7 @@ android {
         minSdk = 31
         targetSdk = 37
         versionCode = appVersionCode.get()
-        versionName = "3.6"
+        versionName = "3.7"
 
         buildConfigField("String", "DEFAULT_MINIPC", "\"${minipcAddress.get().replace("\"", "\\\"")}\"")
 
@@ -91,6 +91,11 @@ android {
         }
     }
 
+    // read straight from the package, so it must not be compressed there
+    androidResources {
+        noCompress += "bin"
+    }
+
     packaging {
         jniLibs {
             // Required for Android 15-17 16 KB ELF page alignment (uncompressed aligned .so)
@@ -114,6 +119,10 @@ val syncLuaAndLicenses = tasks.register<Copy>("syncLuaAndLicenses") {
     }
     from(layout.projectDirectory.dir("../..")) {
         include("licenses/**")
+    }
+    // which way is up: tools/get_orient.sh fetches it
+    from(layout.projectDirectory.dir("../../native")) {
+        include("orient.bin")
     }
     into(layout.projectDirectory.dir("src/main/assets"))
 }

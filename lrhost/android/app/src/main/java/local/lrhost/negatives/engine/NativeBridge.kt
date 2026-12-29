@@ -199,7 +199,7 @@ object NativeBridge {
     // Film Lab 2 (native/c/film.c, used through Film.kt)
     @JvmStatic external fun nativeFilmScan(ptr: Long, w: Int, h: Int, crop: FloatArray?): ByteArray?
     @JvmStatic external fun nativeFilmScanSize(): Int
-    @JvmStatic external fun nativeFilmLearn(scans: Array<ByteArray>, cameras: IntArray, known: DoubleArray?): DoubleArray?
+    @JvmStatic external fun nativeFilmLearn(scans: Array<ByteArray>, cameras: IntArray, known: DoubleArray?, rolls: IntArray?): DoubleArray?
     @JvmStatic external fun nativeFilmBake(values: DoubleArray, n: Int, gain: FloatArray): FloatArray?
     @JvmStatic external fun nativeFilmCurve(): FloatArray
     @JvmStatic external fun nativeFilmGrey(values: DoubleArray, density: FloatArray): DoubleArray?
@@ -207,6 +207,14 @@ object NativeBridge {
     @JvmStatic external fun nativeFilmStyle(values: DoubleArray, i: Int): DoubleArray?
     @JvmStatic external fun nativeFilmRenew(values: DoubleArray): DoubleArray?
     @JvmStatic external fun nativeFilmMatch(values: DoubleArray, from: DoubleArray): DoubleArray?
+
+    // Which way is up, what you changed, where a film ends (native/c/orient.c, used through state/Smart.kt)
+    @JvmStatic external fun nativeOrientOpen(assets: android.content.res.AssetManager): Long
+    @JvmStatic external fun nativeOrientLook(net: Long, rgba: ByteArray, w: Int, h: Int): FloatArray?
+    @JvmStatic external fun nativeOrientRoll(logs: FloatArray, hand: ByteArray): ByteArray?
+    @JvmStatic external fun nativePositive(rgba: ByteArray, w: Int, h: Int): FloatArray?
+    @JvmStatic external fun nativeTouched(settings: String, temperature: Double, tint: Double): Int
+    @JvmStatic external fun nativeFilmParts(film: IntArray, mark: ByteArray): IntArray?
 
     @JvmStatic external fun nativeInflate(data: ByteArray): ByteArray?
 

@@ -3,7 +3,7 @@ name: Android app
 on:
   push:
     branches: [native, main]
-    paths: ['lrhost/android/**', 'lrhost/native/deps.sh', 'lrhost/native/xtrans.py', 'lrhost/native/c/**', 'lrhost/web/*.lua', '.github/workflows/android.yml']
+    paths: ['lrhost/android/**', 'lrhost/native/deps.sh', 'lrhost/native/xtrans.py', 'lrhost/native/c/**', 'lrhost/web/*.lua', 'lrhost/tools/get_orient.sh', '.github/workflows/android.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -30,6 +30,9 @@ jobs:
           [ -n "$FILM_DATA" ] || { echo "::error::The secret FILM_DATA is missing"; exit 1; }
           printf %s "$FILM_DATA" | openssl base64 -d -A | gunzip > lrhost/native/c/film_data.h
           grep -q ND_PAPER lrhost/native/c/film_data.h
+
+      - name: Weights that tell which way is up
+        run: lrhost/tools/get_orient.sh lrhost/native/orient.bin
 
       - uses: actions/setup-java@v4
         with:
@@ -114,13 +117,13 @@ jobs:
           echo "PASS: APK passes 16 KB zipalign (-P 16 4) and ELF PT_LOAD (0x4000) verification!"
 
           # 3. Verify required Lua host assets are packaged in APK
-          for req in assets/host.lua assets/lrsdk.lua; do
+          for req in assets/host.lua assets/lrsdk.lua assets/orient.bin; do
             if ! unzip -l "$APK" | grep -q "$req"; then
               echo "::error::Required asset $req is missing from APK!"
               exit 1
             fi
           done
-          echo "PASS: Required Lua host assets bundled in APK."
+          echo "PASS: Required assets bundled in APK."
 
           # 4. Privacy check: ensure zero bundled server URLs or tailnet addresses exist in public APK
           if unzip -l "$APK" | grep -q 'assets/minipc.txt'; then
@@ -134,7 +137,7 @@ jobs:
           echo "PASS: Public APK privacy check clean."
 
           mkdir -p dist
-          cp "$APK" dist/Negatives-3.6.apk
+          cp "$APK" dist/Negatives-3.7.apk
 
       - name: Lock the apps, which contain those constants
         env:
@@ -146,4 +149,4 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: android-apk
-          path: dist/Negatives-3.6.apk.locked
+          path: dist/Negatives-3.7.apk.locked

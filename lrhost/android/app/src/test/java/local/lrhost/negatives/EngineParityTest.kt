@@ -1,6 +1,8 @@
 package local.lrhost.negatives
 
 import local.lrhost.negatives.engine.*
+import local.lrhost.negatives.state.Seen
+import local.lrhost.negatives.state.compareNames
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -282,5 +284,38 @@ class EngineParityTest {
         check("""{"GreenHue":-70,"GreenSaturation":60,"BlueSaturation":100}""", 1.34086, 0.08706, -0.42792, 0.0025, 1.30438, -0.30688, -0.05116, -0.423, 1.47416)
         assertNull(calibration(JSONObject()))
         assertNull(calibration(JSONObject("""{"RedHue":0}""")))
+    }
+
+    @Test
+    fun whatTheMiniPcFoundOutIsKeptAndTheNewestWins() {
+        val j = JSONObject("""{"look":[-0.1,-3,-4,-5],"film":2,"auto":"3 1 1","rot":1}""")
+        val s = Seen.of(j)
+        assertEquals(listOf(-0.1f, -3f, -4f, -5f), s.look)
+        assertEquals(2, s.film)
+        assertEquals(s, Seen.of(JSONObject().also(s::write)))
+        assertEquals(s, s.with(Seen()))
+        assertEquals(5, s.with(Seen(film = 5)).film)
+        // broken or missing answers count as unknown
+        assertEquals(Seen(), Seen.of(JSONObject("""{"look":[1,2,3],"film":null,"auto":null}""")))
+        assertEquals(Seen(), Seen.of(JSONObject("""{"look":[1,2,3,"x"]}""")))
+    }
+
+    @Test
+    fun previewsOfBothKindsOfMiniPcAreUnderstood() {
+        val b = java.util.Base64.getEncoder().encodeToString(byteArrayOf(1, 2, 3))
+        val (now, more) = SyncClient.readPreviews(JSONObject("""{"photos":{"a.RAF":{"jpg":"$b","tag":"u7","rot":3},"b.RAF":{"jpg":"$b","tag":"a1"}},"more":true}"""))
+        assertTrue(more)
+        assertEquals(3, now["a.RAF"]!!.rot); assertEquals("u7", now["a.RAF"]!!.tag); assertEquals(0, now["b.RAF"]!!.rot)
+        val (again, _) = SyncClient.readPreviews(JSONObject(SyncClient.writePreviews(now)))
+        assertEquals(now.keys, again.keys)
+        assertEquals("a1", again["b.RAF"]!!.tag); assertArrayEquals(byteArrayOf(1, 2, 3), again["a.RAF"]!!.jpg)
+        val (old, end) = SyncClient.readPreviews(JSONObject("""{"a.RAF":"$b"}"""))
+        assertFalse(end)
+        assertNull(old["a.RAF"]!!.tag); assertArrayEquals(byteArrayOf(1, 2, 3), old["a.RAF"]!!.jpg)
+    }
+
+    @Test
+    fun photosAreInTheOrderTheyWereScanned() {
+        assertEquals(listOf("DSCF9.RAF", "DSCF10.RAF", "dscf11.raf", "DSCF100.RAF"), listOf("DSCF100.RAF", "dscf11.raf", "DSCF9.RAF", "DSCF10.RAF").sortedWith(::compareNames))
     }
 }

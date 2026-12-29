@@ -414,8 +414,8 @@ fun EditorScreen(
                                     .clickable { state.currentPhoto = q }
                             ) {
                                 PhotoThumbView(q)
-                                if (q.done) {
-                                    Box(Modifier.align(Alignment.BottomEnd).padding(4.dp).size(6.dp).background(FilmAmber, CircleShape))
+                                if (q.mark.touched) {
+                                    Box(Modifier.align(Alignment.BottomEnd).padding(4.dp).size(6.dp).background(if (q.done) FilmAmber else Color.White, CircleShape))
                                 }
                             }
                         }

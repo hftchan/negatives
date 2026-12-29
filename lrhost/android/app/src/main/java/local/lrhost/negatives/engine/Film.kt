@@ -26,7 +26,9 @@ class FilmPrint private constructor(private val v: DoubleArray) {
     val bw: Boolean get() = v[14] != 0.0
 
     /** What the film turned out to be. */
-    val film: String get() = listOf("Colour film", "Kodak film", "Fujifilm (Japan)")[v[12].toInt().mod(3)]
+    val film: String get() = listOf("Colour film", "Kodak film", "Fujifilm (Japan)")[maker]
+    /** 0 not sure, 1 Kodak (also the Fujifilm made in the USA), 2 Fujifilm made in Japan */
+    val maker: Int get() = v[12].toInt().mod(3)
 
     /** %.6g like the iPhone app writes it. Omit unused trailing sliders in both recipe versions. */
     val text: String get() = v.take(if ((FIRST until VALUES).all { v[it] == 0.0 }) FIRST else VALUES).joinToString(" ") { number(it) }
@@ -155,10 +157,14 @@ class FilmPrint private constructor(private val v: DoubleArray) {
             .groupBy { it.v.slice(4..9) }.values.filter { it.size >= 8 }.map { it.first() }
 
         /** Learn the film from these scans, in the order they were taken, and make a print of each. known: films learned before, for when there are only a few photos now. */
-        fun learn(scans: List<ByteArray>, cameras: List<Int>, known: List<FilmPrint> = emptyList()): List<FilmPrint> {
+        fun learn(scans: List<ByteArray>, cameras: List<Int>, known: List<FilmPrint> = emptyList()): List<FilmPrint> = learnRolls(scans, cameras, known).first
+
+        /** The same, and which roll of film each photo is on: 0, 1, 2… */
+        fun learnRolls(scans: List<ByteArray>, cameras: List<Int>, known: List<FilmPrint> = emptyList()): Pair<List<FilmPrint>, IntArray> {
             val old = if (known.isEmpty()) null else DoubleArray(known.size * VALUES) { known[it / VALUES].v[it % VALUES] }
-            val a = NativeBridge.nativeFilmLearn(scans.toTypedArray(), cameras.toIntArray(), old) ?: error("The film could not be measured")
-            return scans.indices.map { FilmPrint(a.copyOfRange(it * VALUES, (it + 1) * VALUES)) }
+            val rolls = IntArray(scans.size)
+            val a = NativeBridge.nativeFilmLearn(scans.toTypedArray(), cameras.toIntArray(), old, rolls) ?: error("The film could not be measured")
+            return Pair(scans.indices.map { FilmPrint(a.copyOfRange(it * VALUES, (it + 1) * VALUES)) }, rolls)
         }
 
         /** C's %.6g: Java has no such format. */
