@@ -41,12 +41,10 @@ fun RollScreen(
     val pickedGhosts = remember { mutableStateListOf<String>() }
     var showMore by remember { mutableStateOf(false) }
     var renaming by remember { mutableStateOf(false) }
-    var renameText by remember { mutableStateOf(roll.name) }
     var deleting by remember { mutableStateOf(false) }
     var deletingOne by remember { mutableStateOf<PhotoModel?>(null) }
     var show by remember { mutableStateOf(GridFilter.ALL) }
     var naming by remember { mutableStateOf<FilmPart?>(null) }
-    var filmText by remember { mutableStateOf("") }
 
     LaunchedEffect(roll.id, state.phase) {
         state.openRoll(roll)
@@ -102,7 +100,7 @@ fun RollScreen(
                             IconButton(onClick = { showMore = true }) { Icon(Icons.Default.MoreVert, "More") }
                             DropdownMenu(expanded = showMore, onDismissRequest = { showMore = false }) {
                                 DropdownMenuItem(text = { Text("Select / Choose Photos") }, leadingIcon = { Icon(Icons.Default.CheckCircle, null) }, onClick = { showMore = false; selecting = true })
-                                DropdownMenuItem(text = { Text("Rename Roll") }, leadingIcon = { Icon(Icons.Default.Edit, null) }, onClick = { showMore = false; renameText = roll.name; renaming = true })
+                                DropdownMenuItem(text = { Text("Rename Roll") }, leadingIcon = { Icon(Icons.Default.Edit, null) }, onClick = { showMore = false; renaming = true })
                                 DropdownMenuItem(text = { Text("Rotate All") }, leadingIcon = { Icon(Icons.Default.RotateRight, null) }, onClick = { showMore = false; state.rotatePhotos(roll.photos.toList()) })
                                 DropdownMenuItem(text = { Text("Turn All Upright") }, leadingIcon = { Icon(Icons.Default.AutoFixHigh, null) }, enabled = roll.photos.isNotEmpty(), onClick = { showMore = false; state.autoRotate(roll.photos.toList()) })
                                 HorizontalDivider()
@@ -201,7 +199,7 @@ fun RollScreen(
                         film = film,
                         canConvert = state.phase == AppPhase.Ready && roll.coming == 0 && film.names.any { roll.here.containsKey(it) },
                         first = film.id == roll.films.first().id,
-                        onName = { filmText = if (film.named) film.title else ""; naming = film },
+                        onName = { naming = film },
                         onConvert = { convert(film.names.mapNotNull { roll.here[it] }) },
                         onSelect = {
                             selecting = true
@@ -322,23 +320,11 @@ fun RollScreen(
     }
 
     if (renaming) {
-        AlertDialog(
-            onDismissRequest = { renaming = false },
-            title = { Text("Rename Roll") },
-            text = { OutlinedTextField(value = renameText, onValueChange = { renameText = it }, singleLine = true) },
-            confirmButton = { Button(onClick = { state.renameRoll(roll, renameText); renaming = false }) { Text("Rename") } },
-            dismissButton = { TextButton(onClick = { renaming = false }) { Text("Cancel") } }
-        )
+        NameDialog("Rename Roll", roll.name, "Rename", null, { renaming = false }) { state.renameRoll(roll, it) }
     }
 
     naming?.let { film ->
-        AlertDialog(
-            onDismissRequest = { naming = null },
-            title = { Text("Name This Film") },
-            text = { OutlinedTextField(value = filmText, onValueChange = { filmText = it }, singleLine = true, supportingText = { Text("For example the film and where you used it.") }) },
-            confirmButton = { Button(onClick = { state.nameFilm(roll, film.id, filmText); naming = null }) { Text("Save") } },
-            dismissButton = { TextButton(onClick = { naming = null }) { Text("Cancel") } }
-        )
+        NameDialog("Name This Film", if (film.named) film.title else "", "Save", "For example the film and where you used it.", { naming = null }) { state.nameFilm(roll, film.id, it) }
     }
 
     deletingOne?.let { p ->
@@ -435,4 +421,17 @@ private fun FilmHeader(
             }
         }
     }
+}
+
+/** Asks for a name. The text lives in here, so a typed letter redraws only this box and not the whole roll behind it. */
+@Composable
+private fun NameDialog(title: String, start: String, button: String, hint: String?, close: () -> Unit, save: (String) -> Unit) {
+    var text by remember { mutableStateOf(start) }
+    AlertDialog(
+        onDismissRequest = close,
+        title = { Text(title) },
+        text = { OutlinedTextField(value = text, onValueChange = { text = it }, singleLine = true, supportingText = hint?.let { { Text(it) } }) },
+        confirmButton = { Button(onClick = { save(text); close() }) { Text(button) } },
+        dismissButton = { TextButton(onClick = close) { Text("Cancel") } }
+    )
 }

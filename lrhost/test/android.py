@@ -134,8 +134,10 @@ def _():
     wait(lambda: find('Film 1') and find('Film 2'), 'two films')
     wait(lambda: cloud().get('films') == {'E3.RAF': ''}, 'the film on the mini PC', 30)
     tap('Options for Film 2'); tap('Name This Film')
-    adb('shell', 'input', 'text', 'Kodak%sGold')
-    wait(lambda: find('Kodak Gold'), 'every letter of the typed name'); tap('Save')   # a busy emulator types slowly
+    # in small pieces: Android throws away key presses older than 10 s, and the emulator needs about 1 s to draw each letter
+    for piece, so_far in (('Kod', 'Kod'), ('ak', 'Kodak'), ('%sGo', 'Kodak Go'), ('ld', 'Kodak Gold')):
+        adb('shell', 'input', 'text', piece); wait(lambda: find(so_far), f'the typed name up to "{so_far}"', 30)
+    tap('Save')
     wait(lambda: find('Kodak Gold'), 'the name')
     wait(lambda: cloud().get('films') == {'E3.RAF': 'Kodak Gold'}, 'the name on the mini PC', 30)
 
