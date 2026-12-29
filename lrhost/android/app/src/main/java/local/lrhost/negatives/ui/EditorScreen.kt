@@ -87,6 +87,8 @@ fun EditorScreen(
     var showConvertMenu by remember { mutableStateOf(false) }
 
     val glViewRef = remember { mutableStateOf<DevelopSurfaceView?>(null) }
+    val glView = glViewRef.value // appears after the first pass, and is another one after a change of layout: both effects below wait for it
+    var glContexts by remember { mutableIntStateOf(0) }
 
     // Bind GPU upload/drop callbacks + decode active photo (Level 1 -> Level 2 -> Level 3 on zoom) + Pixel 6 Pro neighbor prefetch!
     DisposableEffect(state) {
@@ -103,7 +105,8 @@ fun EditorScreen(
         }
     }
 
-    LaunchedEffect(photo.id, photo.shot) {
+    LaunchedEffect(photo.id, photo.shot, glView, glContexts) {
+        if (glView == null) return@LaunchedEffect
         val eng = state.engine ?: return@LaunchedEffect
         val shot = photo.shot ?: return@LaunchedEffect
         // Instant level 1 from thumb, then sharp level 2 (2200 px), plus predictive neighbor prefetch!
@@ -122,7 +125,7 @@ fun EditorScreen(
 
     // Load Level 3 full 24MP sensor texture when user pinches past 1.8x zoom!
     val quality = remember(photo.id, photo.version) { FilmPrint.rawQuality(photo.settings, false) }
-    LaunchedEffect(photo.id, zoom > 1.8f, quality) {
+    LaunchedEffect(photo.id, zoom > 1.8f, quality, glView, glContexts) {
         if (zoom <= 1.8f) return@LaunchedEffect
         val eng = state.engine ?: return@LaunchedEffect
         val renderer = glViewRef.value?.renderer
@@ -143,8 +146,8 @@ fun EditorScreen(
     else if (tool == EditorTool.CROP) doubleArrayOf(cropL, cropT, cropR, cropB)
     else photo.crop
 
-    LaunchedEffect(photo.id, photo.version, photo.rot, activeFraming, effCrop.contentHashCode(), zoom, panX, panY, bareNegative, redrawTick, plan, compareRef) {
-        val v = glViewRef.value ?: return@LaunchedEffect
+    LaunchedEffect(photo.id, photo.version, photo.rot, activeFraming, effCrop.contentHashCode(), zoom, panX, panY, bareNegative, redrawTick, plan, compareRef, glView) {
+        val v = glView ?: return@LaunchedEffect
         val px = photo.pixels
         val asp = if (px.second > 0) px.first.toDouble() / px.second.toDouble() else 1.5
         v.renderer.currentDraw = DevelopRenderer.DrawRequest(
@@ -308,7 +311,10 @@ fun EditorScreen(
                     // Main 120 Hz OpenGL ES 3.2 Mali-G78 Live Canvas
                     AndroidView(
                         factory = { ctx ->
-                            DevelopSurfaceView(ctx, state.hw).also { glViewRef.value = it }
+                            DevelopSurfaceView(ctx, state.hw).also { v ->
+                                v.renderer.onContextLost = { v.post { glContexts++ } }
+                                glViewRef.value = v
+                            }
                         },
                         modifier = Modifier
                             .fillMaxSize()

@@ -47,6 +47,17 @@ def wait(f, what, secs=60):
         if r: return r
         if time.time() > end: raise RuntimeError(f'{what}: not within {secs} s')
         time.sleep(1)
+def lit():
+    """How much of the picture area is not black, 0..1. Labels cannot tell whether the photo is really drawn."""
+    b = adb('exec-out', 'screencap', text=False); w, h = int.from_bytes(b[:4], 'little'), int.from_bytes(b[4:8], 'little')
+    px = b[len(b) - w * h * 4:]; n = seen = 0
+    for y in range(h * 14 // 100, h * 47 // 100, 23):
+        for x in range(9, w, 31):
+            o = (y * w + x) * 4; n += 1; seen += max(px[o:o + 3]) > 24
+    return seen / n
+def drawn(what):
+    try: return wait(lambda: lit() > .1, f'{what} drawn (not black)', 45)
+    finally: shot(re.sub(r'\W+', '-', what))
 def alive():
     if not adb('shell', 'pidof', APP).strip(): raise RuntimeError('the app is gone')
 def tap(what, secs=30, hold=False):
@@ -152,11 +163,14 @@ def _():
 @step('A photo opens and can be converted')
 def _():
     tap('E1, not downloaded, not edited')
-    wait(lambda: find('Film Lab.*|Convert|Edit'), 'the editor', 120); time.sleep(4); shot('editor'); alive()
+    wait(lambda: find('Film Lab.*|Convert|Edit'), 'the editor', 120); drawn('editor'); alive()
     adb('shell', 'input', 'keyevent', 'BACK'); time.sleep(2)
     wait(lambda: find('E1, not edited'), 'the photo on the phone', 60)
+    tap('E1, not edited') # now it is on the phone and opens at once
+    wait(lambda: find('Film Lab.*'), 'the editor', 60); drawn('editor again')
+    adb('shell', 'input', 'keyevent', 'BACK'); wait(lambda: find('E1, not edited'), 'the grid', 60)
     tap('E1, not edited', hold=True); tap('Convert')
-    wait(lambda: find('Apply|Done'), 'the sliders', 90); time.sleep(3); shot('film-lab'); tap('Apply|Done')
+    wait(lambda: find('Apply|Done'), 'the sliders', 90); drawn('film lab'); tap('Apply|Done')
     v = wait(lambda: (lambda v: v.get('filmLab') and v)(cloud()['photos']['E1.RAF']), 'the conversion on the mini PC', 60)
     assert '"print"' in v['filmLab'], v['filmLab'][:200]
     adb('shell', 'input', 'keyevent', 'BACK'); time.sleep(1)
@@ -166,7 +180,8 @@ def _():
 def _():
     time.sleep(2); adb('shell', 'am', 'force-stop', APP)
     adb('shell', 'am', 'start', '-n', f'{APP}/.MainActivity', check=True)
-    tap('Emulator', 120)
+    wait(lambda: find('Emulator'), 'the roll', 120); time.sleep(6) # a screen that is still opening takes no taps
+    tap('Emulator')
     wait(lambda: find('E1, converted') and find('Kodak Gold') and find('E4, (not downloaded, )?edited'), 'marks and film names', 90)
 
 log = adb('logcat', '-d', timeout=120)

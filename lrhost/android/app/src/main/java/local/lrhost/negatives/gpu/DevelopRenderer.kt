@@ -81,6 +81,10 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
     /** Which photo the one full-size texture shows, and how its colour was made. */
     @Volatile var fullMade: Pair<String, Int>? = null
 
+    /** Called when Android threw the graphics context away and made a new one: every picture has to be sent again. */
+    @Volatile var onContextLost: (() -> Unit)? = null
+    private var hadContext = false
+
     fun hasLevel(photoId: String, minLevel: Int): Boolean = synchronized(texLock) {
         texCache.any { it.id == photoId && it.level >= minLevel }
     }
@@ -119,6 +123,9 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
         NativeBridge.nativeGlUpload3DLutTex(dummyTex3d, floatArrayOf(0f, 0f, 0f), 1, 1, 1, false)
         lastPlanIdentity = null
         synchronized(texLock) { texCache.clear(); lutCache.clear() }
+        fullMade = null
+        if (hadContext) onContextLost?.invoke()
+        hadContext = true
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {

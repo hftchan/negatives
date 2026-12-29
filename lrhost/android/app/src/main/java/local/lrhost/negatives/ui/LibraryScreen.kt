@@ -260,7 +260,7 @@ private fun RollCard(roll: RollModel, onClick: () -> Unit, onLongClick: () -> Un
                         else -> " · ${roll.doneCount} converted"
                     }
             }
-            Text(sub, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+            Text(sub, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2)
         }
     }
 }
