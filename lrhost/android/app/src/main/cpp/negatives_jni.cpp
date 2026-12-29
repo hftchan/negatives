@@ -860,37 +860,16 @@ JNIEXPORT void JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeGlU
     size_t count = static_cast<size_t>(w) * h * d;
     jfloat *src = env->GetFloatArrayElements(jRgb, nullptr);
     if (!src) return;
-    bool unitRange = true;
-    for (size_t i = 0; i < count * 3; i++) {
-        if (!(src[i] >= 0.0f && src[i] <= 1.0f)) { unitRange = false; break; }
-    }
-    // Extension support belongs to the current context, which may be recreated.
-    const char *exts = reinterpret_cast<const char *>(glGetString(GL_EXTENSIONS));
-    const bool hasNorm16 = exts && std::strstr(exts, "GL_EXT_texture_norm16");
-
     glBindTexture(GL_TEXTURE_3D, static_cast<GLuint>(texId));
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    if (unitRange && hasNorm16) {
-        // 16-bit normalized integer LUT (65,535 steps vs 2,048 in FP16 [0.5, 1.0]), matching iOS GPU.swift!
-        std::vector<uint16_t> rgba16(count * 4, 65535);
-        for (size_t i = 0; i < count; i++) {
-            rgba16[4 * i + 0] = static_cast<uint16_t>(src[3 * i + 0] * 65535.0f + 0.5f);
-            rgba16[4 * i + 1] = static_cast<uint16_t>(src[3 * i + 1] * 65535.0f + 0.5f);
-            rgba16[4 * i + 2] = static_cast<uint16_t>(src[3 * i + 2] * 65535.0f + 0.5f);
-        }
-        env->ReleaseFloatArrayElements(jRgb, src, JNI_ABORT);
-        constexpr GLenum kRGBA16_EXT = 0x805B;
-        glTexImage3D(GL_TEXTURE_3D, 0, kRGBA16_EXT, w, h, d, 0, GL_RGBA, GL_UNSIGNED_SHORT, rgba16.data());
-    } else {
-        std::vector<float> rgba(count * 4, 1.0f);
-        for (size_t i = 0; i < count; i++) {
-            rgba[4 * i + 0] = src[3 * i + 0];
-            rgba[4 * i + 1] = src[3 * i + 1];
-            rgba[4 * i + 2] = src[3 * i + 2];
-        }
-        env->ReleaseFloatArrayElements(jRgb, src, JNI_ABORT);
-        glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA16F, w, h, d, 0, GL_RGBA, GL_FLOAT, rgba.data());
-    }
+    // Half floats: every OpenGL ES 3.0 device can filter them. The 16-bit integers of GL_EXT_texture_norm16 are
+    // announced by some drivers that then draw black, and gain at most 1/4096, a sixteenth of one step of the screen.
+    std::vector<float> rgba(count * 4, 1.0f);
+    for (size_t i = 0; i < count; i++) std::memcpy(&rgba[4 * i], src + 3 * i, 3 * sizeof(float));
+    env->ReleaseFloatArrayElements(jRgb, src, JNI_ABORT);
+    while (glGetError() != GL_NO_ERROR) {}
+    glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA16F, w, h, d, 0, GL_RGBA, GL_FLOAT, rgba.data());
+    if (GLenum err = glGetError()) __android_log_print(ANDROID_LOG_ERROR, "Negatives", "colour table %dx%dx%d: OpenGL error 0x%x", w, h, d, err);
     glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
