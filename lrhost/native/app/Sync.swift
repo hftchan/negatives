@@ -352,6 +352,7 @@ enum SyncClient {
       req.setValue("application/octet-stream", forHTTPHeaderField: "Content-Type")
       code = (try await syncSession.upload(for: req, fromFile: fileURL).1 as? HTTPURLResponse)?.statusCode ?? 0
     }
+    if code == 507 { throw DiskFull() }
     // 409: another device has already sent this photo
     guard code == 200 || code == 409 else { throw Fail(code == 0 ? unreachable : "\(name) could not be sent (\(code)).") }
   }
@@ -414,6 +415,9 @@ enum SyncClient {
       catch { problem = error }
     }
     throw problem
+  }
+  struct DiskFull: Error {
+    static let text = "The mini PC's disk is full, so new photos are not being sent. They are safe here. Free some space on it, then tap Sync."
   }
   struct Refused: Error, LocalizedError { let text: String; var errorDescription: String? { text } }
 
@@ -552,10 +556,15 @@ extension Model {
           for photo in r.photos where !r.cloud.contains(photo.name) {
             guard !r.gone, server == destination, canSync else { return false }
             if r.uploadAgain { break } // an edit does not wait for the other originals
+            if serverFull { return false } // edits still go out; photos are tried again at the next sync
             guard r.photos.contains(photo) else { continue }
             try await SyncClient.uploadRaw(rollId: r.id, name: photo.name, fileURL: URL(fileURLWithPath: photo.src.file))
             r.cloud.insert(photo.name)
           }
+        } catch is SyncClient.DiskFull {
+          serverFull = true
+          syncIssue = SyncClient.DiskFull.text
+          if !r.uploadAgain { return false }
         } catch { return false }
       } while r.uploadAgain
       return true
@@ -573,6 +582,7 @@ extension Model {
     guard canSync, !syncingRolls else { return false }
     syncingRolls = true
     syncIssue = nil
+    serverFull = false
     defer { syncingRolls = false }
     func problem(_ text: String) -> Bool {
       syncIssue = text
@@ -644,7 +654,7 @@ extension Model {
           if let task = fetchOriginals(r), !(await task.value) { return false }
         }
       }
-      if unsent > 0 { return problem("Some photos were not sent yet. They are safe here; tap Sync to try again.") }
+      if unsent > 0 { return problem(serverFull ? SyncClient.DiskFull.text : "Some photos were not sent yet. They are safe here; tap Sync to try again.") }
       lastSync = Date()
       if verbose { say("Everything is synced") }
       return true

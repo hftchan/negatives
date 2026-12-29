@@ -38,6 +38,28 @@ const syncDir = cfg.sync || path.join(stateDir, 'sync');
 const rollsDir = path.join(syncDir, 'rolls');
 fs.mkdirSync(rollsDir, { recursive: true });
 
+// Photos stop coming in while this much is still free: a full disk takes the whole computer down, not only the sync
+const keepFree = (cfg.keepFreeGB ?? 5) * 1e9;
+function roomFor(bytes) {
+  const { bavail, bsize } = fs.statfsSync(rollsDir);
+  return bavail * bsize - bytes >= keepFree;
+}
+/** Reads a photo nobody keeps to its end: the app only looks at the answer after sending everything */
+const drain = q => new Promise(ok => {
+  if (q.readableEnded || q.destroyed) return ok();
+  q.on('end', ok).on('error', ok).on('close', ok).resume();
+});
+// Halves of photos from when this program or the computer stopped during an upload
+for (const id of fs.readdirSync(rollsDir)) {
+  const raw = path.join(rollsDir, id, 'raw');
+  if (!fs.existsSync(raw)) continue;
+  for (const f of fs.readdirSync(raw)) {
+    if (!/^\.[0-9a-f-]{36}\.tmp$/.test(f)) continue;
+    const p = path.join(raw, f);
+    if (Date.now() - fs.statSync(p).mtimeMs > 3600e3) fs.rmSync(p, { force: true });
+  }
+}
+
 // ---- Live link to the devices (server-sent events) ----
 const sseClients = new Set();
 function broadcastSync(evt) {
@@ -495,9 +517,14 @@ async function handle(q, s, isPublic) {
       const { rawDir } = rollPaths(id);
       const dest = path.join(rawDir, name);
       if (q.method === 'POST') {
+        const held = fs.existsSync(dest);
+        if (held || !roomFor(Number(q.headers['content-length']) || 0)) {
+          await drain(q);
+          return held ? send(409, 'RAW already exists') : send(507, 'disk full');
+        }
         fs.mkdirSync(rawDir, { recursive: true });
         const tmp = path.join(rawDir, '.' + randomUUID() + '.tmp');
-        let bytes = 0;
+        let bytes = 0, full = false;
         const MAX_RAW = 250 * 1024 * 1024;
         await new Promise((ok, no) => {
           const ws = fs.createWriteStream(tmp, { mode: 0o600 });
@@ -511,8 +538,13 @@ async function handle(q, s, isPublic) {
           q.pipe(ws);
         }).catch(err => {
           fs.rmSync(tmp, { force: true });
-          throw err;
+          if (err.code !== 'ENOSPC') throw err;
+          full = true;
         });
+        if (full) {
+          await drain(q);
+          return send(507, 'disk full');
+        }
         // A stale upload must never replace an original that another client just saved.
         try {
           if (!bytes) return send(400, 'empty RAW');

@@ -304,6 +304,7 @@ class NegativesAppState(val context: Context) {
     var askDialog by mutableStateOf<AskDialog?>(null)
     var allowDialog by mutableStateOf<AllowDialog?>(null)
     var syncIssue by mutableStateOf<String?>(null)
+    private var serverFull = false // the mini PC refused a photo for lack of space
     var syncingRolls by mutableStateOf(false)
     var lastSyncMs by mutableLongStateOf(0L)
     var dcpCount by mutableIntStateOf(0)
@@ -1232,12 +1233,12 @@ class NegativesAppState(val context: Context) {
                         online = true
                         applyMergedRoll(r, JSONObject(String(data, Charsets.UTF_8)))
                         for (photo in r.photos.toList()) {
-                            if (r.cloud[photo.name] == true || r.gone || !canSync || r.uploadAgain) continue
+                            if (r.cloud[photo.name] == true || r.gone || !canSync || r.uploadAgain || serverFull) continue
                             SyncClient.uploadRaw(r.id, photo.name, File(photo.src.file))
                             r.cloud[photo.name] = true
                         }
                     }
-                }
+                }.onFailure { if (it is SyncClient.DiskFull) { serverFull = true; syncIssue = it.message } }
             } while (r.uploadAgain)
         }
     }
@@ -1285,6 +1286,7 @@ class NegativesAppState(val context: Context) {
         if (!canSync || syncingRolls) return false
         syncingRolls = true
         syncIssue = null
+        serverFull = false
         return try {
             for (r in changedPhotos.map { it.roll }.distinct()) saveRollNow(r)
             val (code, data) = SyncClient.request("GET", "/sync/rolls")

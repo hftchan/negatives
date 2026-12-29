@@ -64,6 +64,7 @@ final class FilmLabSession {
   var stopDownloads = false
   var downloadStatus = ""
   var syncIssue: String?
+  @ObservationIgnored var serverFull = false // the mini PC refused a photo for lack of space
   var liveSyncConnected = false
   var copiedFilmLook: FilmLab.Recipe?
   @ObservationIgnored var syncTesting = false

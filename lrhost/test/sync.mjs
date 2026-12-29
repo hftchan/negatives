@@ -3,9 +3,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, writeFileSync, rmSync, statSync, utimesSync, unlinkSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, rmSync, statSync, utimesSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { createServer } from 'node:net';
+import { connect, createServer } from 'node:net';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -243,4 +243,39 @@ test('previews, deleted photos and the trash', { timeout: 15000 }, async t => {
   assert.equal(gotSyncEvt?.sender, 'phone-1');
   const single = await get('roll?id=live1');
   assert.equal(single.photos['A.RAF'].filmLab, '{"warmth":12}');
+});
+
+test('a disk that is almost full takes edits but no photos', { timeout: 15000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'negatives-sync-'));
+  const cfg = { state: join(dir, 'state'), host: '127.0.0.1', port: await port(), keepFreeGB: 1e9 };
+  writeFileSync(join(dir, 'config.json'), JSON.stringify(cfg));
+  const raw = join(dir, 'sync', 'rolls', 'r1', 'raw');
+  mkdirSync(raw, { recursive: true });
+  writeFileSync(join(raw, 'A.RAF'), 'original');
+  const half = join(raw, '.00000000-0000-0000-0000-000000000000.tmp'), busy = join(raw, '.00000000-0000-0000-0000-000000000001.tmp');
+  writeFileSync(half, 'ori'); utimesSync(half, 10, 10);
+  writeFileSync(busy, 'ori');
+  const proc = spawn(process.execPath, [fileURLToPath(new URL('../serve.mjs', import.meta.url)), join(dir, 'config.json')]);
+  t.after(async () => {
+    if (proc.exitCode == null && proc.kill()) await once(proc, 'exit');
+    rmSync(dir, { recursive: true, force: true });
+  });
+  proc.stderr.pipe(process.stderr);
+  await listening(proc, 'private');
+  assert.deepEqual(readdirSync(raw).sort(), ['.00000000-0000-0000-0000-000000000001.tmp', 'A.RAF']);
+  // The app sends HTTP/1.0 and reads nothing before its last byte is out: the answer has to survive that
+  const upload = name => new Promise((ok, no) => {
+    const photo = Buffer.alloc(20e6, 7), s = connect(cfg.port, '127.0.0.1');
+    let seen = '';
+    s.on('error', no).on('close', () => ok(Number(seen.split(' ')[1])));
+    s.on('data', d => { seen += d; });
+    s.write(`POST /sync/raw?roll=r1&name=${name} HTTP/1.0\r\nHost: x\r\nContent-Length: ${photo.length}\r\n\r\n`);
+    s.write(photo);
+  });
+  assert.equal(await upload('B.RAF'), 507);
+  assert.equal(await upload('A.RAF'), 409, 'a photo that is there already is not a lack of space');
+  assert.equal(readFileSync(join(raw, 'A.RAF'), 'utf8'), 'original');
+  assert.equal(readdirSync(raw).length, 2);
+  const r = await fetch('http://127.0.0.1:' + cfg.port + '/sync/roll?id=r1', { method: 'POST', body: JSON.stringify({ id: 'r1', updatedAt: 5, photos: { 'B.RAF': { updatedAt: 5, snap: 'b' } } }) });
+  assert.equal((await r.json()).photos['B.RAF'].snap, 'b');
 });
