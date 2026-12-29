@@ -258,6 +258,7 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
         val zeros = FloatArray(CurveTable.LEN)
         val curves = arrayOf(plan.curve?.data ?: zeros, plan.main?.data ?: zeros, plan.rgb[0].data, plan.rgb[1].data, plan.rgb[2].data)
         for (c in curves) fb.put(c, 0, CurveTable.LEN)
+        if (lastPlanIdentity == null) android.util.Log.d("Negatives", "drawing: film ${plan.plain}, table ${plan.look?.n}, gains ${plan.M[0]} ${plan.M[4]} ${plan.M[8]}, curve ${plan.rgb[0].data[0]} ${plan.rgb[0].data[2048]}")
         curveFloatBuf.rewind()
         GLES32.glActiveTexture(GLES32.GL_TEXTURE3)
         GLES32.glBindTexture(GLES32.GL_TEXTURE_2D, curveTex)

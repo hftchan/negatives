@@ -170,7 +170,10 @@ def _():
     wait(lambda: find('Film Lab.*'), 'the editor', 60); drawn('editor again')
     adb('shell', 'input', 'keyevent', 'BACK'); wait(lambda: find('E1, not edited'), 'the grid', 60)
     tap('E1, not edited', hold=True); tap('Convert')
-    wait(lambda: find('Apply|Done'), 'the sliders', 90); drawn('film lab'); tap('Apply|Done')
+    wait(lambda: find('Apply|Done'), 'the sliders', 90)
+    try: drawn('film lab')
+    except RuntimeError: tap('Classic'); time.sleep(8); shot('film-lab-classic'); raise
+    tap('Apply|Done')
     v = wait(lambda: (lambda v: v.get('filmLab') and v)(cloud()['photos']['E1.RAF']), 'the conversion on the mini PC', 60)
     assert '"print"' in v['filmLab'], v['filmLab'][:200]
     adb('shell', 'input', 'keyevent', 'BACK'); time.sleep(1)
