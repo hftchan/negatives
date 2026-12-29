@@ -134,7 +134,8 @@ def _():
     wait(lambda: find('Film 1') and find('Film 2'), 'two films')
     wait(lambda: cloud().get('films') == {'E3.RAF': ''}, 'the film on the mini PC', 30)
     tap('Options for Film 2'); tap('Name This Film')
-    adb('shell', 'input', 'text', 'Kodak%sGold'); time.sleep(1); tap('Save')
+    adb('shell', 'input', 'text', 'Kodak%sGold')
+    wait(lambda: find('Kodak Gold'), 'every letter of the typed name'); tap('Save')   # a busy emulator types slowly
     wait(lambda: find('Kodak Gold'), 'the name')
     wait(lambda: cloud().get('films') == {'E3.RAF': 'Kodak Gold'}, 'the name on the mini PC', 30)
 
