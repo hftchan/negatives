@@ -124,7 +124,7 @@ struct RollView: View { let roll: Roll; @Environment(Model.self) private var m; 
                 Label("All \(n) · \(ByteCountFormatter.string(fromByteCount: m.missingBytes(roll), countStyle: .file))", systemImage: "arrow.down.circle")
               }.buttonStyle(.bordered).foregroundStyle(.film).disabled(!m.canSync)
             }
-            Text(m.canSync ? "Rough-positive previews. Tap a photo to download & open it, or Choose Photos to pick specific frames." : "Turn off Offline Mode to download.")
+            Text(m.canSync ? "Automatic previews. Tap a photo to download and open it, or Choose Photos to pick some." : "Turn off Offline Mode to download.")
           } else { Text("These photos are still on their way from your other device.") }
         }.font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center).padding(.horizontal, 24).padding(.bottom, 8)
       }

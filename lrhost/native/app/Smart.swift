@@ -92,12 +92,16 @@ extension Model {
 
   // MARK: working it out on this device
   /// For photos the mini PC has said nothing about yet: the films first, which is quick, then which way is up
-  func study(_ r: Roll) { guard !r.studying, !r.gone, !isBackground, phase == .ready else { return }
+  func study(_ r: Roll) { if r.studying { r.studyAgain = true; return }; guard !r.gone, !isBackground, phase == .ready else { return }
     let all = r.photos.filter { $0.eid != nil && $0.shot?.thumb != nil }, plain = all.contains { r.seen[$0.name]?.print == nil }, blind = Upright.shared.works ? all.filter { r.seen[$0.name]?.look == nil } : []
-    guard plain || !blind.isEmpty else { return }; r.studying = true
-    Task { @MainActor in defer { r.studying = false; if !r.gone { sortFilms(r); writeLocalMetadata(r) } }
+    // the edges of the film are cut off the automatic pictures, so they are measured here also when the mini PC sent the print
+    let open = all.filter { !$0.own && box($0.s) == [0, 0, 1, 1] }, eng: Engine = engine
+    guard plain || !blind.isEmpty || !open.isEmpty else { return }; r.studying = true
+    Task { @MainActor in defer { r.studying = false; if !r.gone { sortFilms(r); writeLocalMetadata(r) }; if r.studyAgain { r.studyAgain = false; study(r) } /* photos that came while it was busy */ }
+      let files = open.map(\.src.cache), missing = Set(await Task.detached(priority: .utility) { files.filter { eng.filmEdge($0) == nil } }.value), bare = open.filter { missing.contains($0.src.cache) }
+      if !plain { for p in bare { guard !r.gone, !isBackground, let id = p.eid else { break }; if (try? await engine.scanFilm(id)) != nil, !p.own { redraw(p) } } }
       if plain { var scans: [(NFScan, Int32)] = [], from: [Photo] = []
-        for p in all { guard !r.gone, !isBackground, let id = p.eid else { break }; if let s = try? await engine.scanFilm(id) { scans.append(s); from.append(p) } }
+        for p in all { guard !r.gone, !isBackground, let id = p.eid else { break }; if let s = try? await engine.scanFilm(id) { scans.append(s); from.append(p); if missing.contains(p.src.cache), !p.own, r.seen[p.name]?.print != nil { redraw(p) } } }
         let input = scans, library = input.count <= 6 ? rolls.flatMap { r in r.saved.values.compactMap { $0.filmLab?.print } + r.seen.values.compactMap(\.print) } : []
         if !input.isEmpty { let f = await Task.detached(priority: .utility) { filmPrints(input, known: FilmPrint.films(library)) }.value; guard !r.gone else { return }
           // where the mini PC already numbered some of these photos, the others join the same film

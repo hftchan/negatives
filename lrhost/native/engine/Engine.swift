@@ -102,8 +102,12 @@ final class Engine { static let BIG: Int32 = 2200, SMALL: Int32 = 1100, THUMB: I
       FilmLab.analyze(pic: m, profile: p.prof, neutral: p.neutral, settings: settings, borderBuffer: borderBuffer)
     }
   }
+  /// where the picture is inside the film's edges, if that was measured. Reads a small file the first time
+  func filmEdge(_ cache: String) -> [Double]? {
+    var hit = filmScans.use { $0[cache + ".film"] }
+    if hit == nil, let d = try? Data(contentsOf: URL(fileURLWithPath: cache + ".film2")), let s = NFScan(d) { hit = s; filmScans.use { if $0.count > 600 { $0.removeAll() }; $0[cache + ".film"] = s } }
+    return hit.map { let r = $0.edge.rect; return [Double(r.0), Double(r.1), Double(r.2), Double(r.3)] } }
   /// Film Lab 2: measure one scan (film edge and densities). Kept in memory and next to the photo's other small files
-  func filmEdge(_ cache: String) -> [Double]? { filmScans.use { $0[cache + ".film"] }.map { let r = $0.edge.rect; return [Double(r.0), Double(r.1), Double(r.2), Double(r.3)] } }
   func scanFilm(_ id: Int) async throws -> (NFScan, Int32) {
     let (p, settings, _) = try await snapshot(id), b = box(settings), cropped = b != [0, 0, 1, 1]
     let key = p.src.cache + ".film" + (cropped ? String(format: "-%.3f-%.3f-%.3f-%.3f", b[0], b[1], b[2], b[3]) : "")
