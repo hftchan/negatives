@@ -243,6 +243,11 @@ jobs:
           export PATH="$ANDROID_SDK_ROOT/platform-tools:$PATH"; echo "$ANDROID_SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
           timeout 400 sh -c 'adb wait-for-device; until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 3; done' || { tail -40 emulator.log; exit 1; }
           curl -sf --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8790/sync/ping
+          # now and then the emulator starts without a network; switching it off and on brings it back
+          for i in 1 2 3 4; do
+            adb shell 'printf "GET /sync/ping HTTP/1.0\r\n\r\n" | toybox nc -w 5 10.0.2.2 8790' | grep -q '200' && break
+            echo "no network yet ($i)"; adb shell svc wifi disable; adb shell svc data disable; sleep 3; adb shell svc wifi enable; adb shell svc data enable; sleep 12
+          done
       - name: Use the app
         run: python3 lrhost/test/android.py lrhost/android/app/build/outputs/apk/debug/app-debug.apk sample.raf http://127.0.0.1:8790 out
       - if: always()
