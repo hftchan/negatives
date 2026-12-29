@@ -34,7 +34,7 @@ android {
         buildConfigField("String", "DEFAULT_MINIPC", "\"${minipcAddress.get().replace("\"", "\\\"")}\"")
 
         ndk {
-            abiFilters += listOf("arm64-v8a")
+            abiFilters += listOf(providers.gradleProperty("NEGATIVES_ABI").orElse("arm64-v8a").get()) // x86_64 only for the emulator test
         }
         externalNativeBuild {
             cmake {

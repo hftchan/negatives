@@ -1,0 +1,180 @@
+#!/usr/bin/env python3
+# test/android.py <apk> <raw file> <server url as seen from here> <out dir> : uses the Android app on a running emulator the way a person does
+# (open a roll, turn photos, split films, edit) and checks what the phone and the mini PC really stored after every step.
+import json, os, re, subprocess, sys, time, traceback, urllib.request, xml.etree.ElementTree as ET
+apk, raw, server, out = sys.argv[1:5]
+APP, ROLL = 'local.lrhost.negatives', 'emulator1'
+os.makedirs(out, exist_ok=True)
+results = []
+
+def adb(*a, text=True, check=False, timeout=90):
+    r = subprocess.run(['adb', *a], capture_output=True, timeout=timeout)
+    if check and r.returncode: raise RuntimeError(f"adb {' '.join(a)}: {r.stderr.decode(errors='replace')}{r.stdout.decode(errors='replace')}")
+    return r.stdout.decode(errors='replace') if text else r.stdout
+
+def web(path, body=None):
+    q = urllib.request.Request(server + path, data=body if body is None or isinstance(body, bytes) else json.dumps(body).encode(), method='POST' if body is not None else 'GET')
+    return urllib.request.urlopen(q, timeout=60).read()
+def cloud(): return json.loads(web(f'/sync/roll?id={ROLL}'))
+def phone():
+    t = adb('exec-out', 'run-as', APP, 'cat', f'files/Negatives/d/s/{ROLL}.json')
+    return json.loads(t) if t.startswith('{') else {'photos': {}}
+
+def shot(name):
+    with open(f'{out}/{name}.png', 'wb') as f: f.write(adb('exec-out', 'screencap', '-p', text=False))
+
+def nodes():
+    for _ in range(6):
+        adb('shell', 'uiautomator', 'dump', '/sdcard/u.xml')
+        t = adb('exec-out', 'cat', '/sdcard/u.xml')
+        try:
+            l = []
+            for n in ET.fromstring(t[t.index('<?xml'):]).iter('node'):
+                b = list(map(int, re.findall(r'\d+', n.get('bounds'))))
+                l.append((n.get('text') or '', n.get('content-desc') or '', ((b[0] + b[2]) // 2, (b[1] + b[3]) // 2)))
+            return l
+        except (ValueError, ET.ParseError): time.sleep(1)
+    return []
+def labels(): return [x for t, d, _ in nodes() for x in (t, d) if x]
+def find(what):
+    for t, d, at in nodes():
+        if any(re.fullmatch(what, x) for x in (t, d) if x): return at
+def wait(f, what, secs=60):
+    end = time.time() + secs
+    while True:
+        try: r = f()
+        except (urllib.error.URLError, json.JSONDecodeError, KeyError): r = None
+        if r: return r
+        if time.time() > end: raise RuntimeError(f'{what}: not within {secs} s')
+        time.sleep(1)
+def alive():
+    if not adb('shell', 'pidof', APP).strip(): raise RuntimeError('the app is gone')
+def tap(what, secs=30, hold=False):
+    x, y = map(str, wait(lambda: find(what), f'"{what}" on the screen', secs))
+    if hold: adb('shell', 'input', 'swipe', x, y, x, y, '900')
+    else: adb('shell', 'input', 'tap', x, y)
+    time.sleep(.8)
+
+def step(name):
+    def run(f):
+        t = time.time()
+        try: note = f() or ''; alive(); ok = True
+        except Exception as e: note = f'{type(e).__name__}: {e}'; ok = False; traceback.print_exc()
+        i = len(results) + 1
+        try: shot(f'{i:02d}-' + re.sub(r'\W+', '-', name.lower()))
+        except Exception as e: note += f' (no screenshot: {e})'
+        if not ok:
+            try: note += ' | on screen: ' + ' / '.join(labels()[:30])
+            except Exception: pass
+        results.append((ok, name, note)); print('ok  ' if ok else 'FAIL', name, f'{time.time() - t:.0f}s', note, flush=True)
+    return run
+
+names = [f'E{i}.RAF' for i in range(1, 5)]
+data = open(raw, 'rb').read()
+web(f'/sync/roll?id={ROLL}', {'id': ROLL, 'name': 'Emulator', 'updatedAt': 1000, 'nameUpdatedAt': 1000, 'photos': {n: {'rot': 0, 'turned': False, 'snap': None, 'angle': 0, 'stretch': 0, 'updatedAt': 1000} for n in names}})
+for n in names: web(f'/sync/raw?roll={ROLL}&name={n}', data)
+for k in ('window_animation_scale', 'transition_animation_scale', 'animator_duration_scale'): adb('shell', 'settings', 'put', 'global', k, '0')
+adb('install', '-r', '-g', apk, check=True, timeout=300)
+adb('logcat', '-c')
+
+@step('The app starts and finds the roll on the mini PC')
+def _():
+    adb('shell', 'am', 'start', '-n', f'{APP}/.MainActivity', check=True)
+    wait(lambda: find('Emulator'), 'the roll', 120)
+
+@step('Opening the roll fetches the photos')
+def _():
+    tap('Emulator')
+    wait(lambda: sum(bool(re.match(r'E\d, (not )?edited', x)) for x in labels()) == 4, 'four photos', 240)
+
+@step('It finds out which way is up, the film and an automatic print, and calls none of it an edit')
+def _():
+    def ready():
+        p = phone()['photos']
+        return len(p) == 4 and all(len(v.get('look', [])) == 4 and 'film' in v and v.get('auto') for v in p.values()) and p
+    p = wait(ready, 'what was found out', 300)
+    tops = [max(range(4), key=lambda i: v['look'][i]) for v in p.values()]
+    assert tops == [0] * 4, f'this photo is upright as it is, found {tops}: {p["E1.RAF"]["look"]}'
+    assert all(v['rot'] == 0 and not v['turned'] for v in p.values()), p
+    assert len({v['film'] for v in p.values()}) == 1
+    time.sleep(3)
+    marks = [x for x in labels() if re.match(r'E\d, ', x)]
+    assert all('not edited' in x for x in marks), marks
+    return 'chance of upright ' + str(round(2.718281828 ** p['E1.RAF']['look'][0], 3))
+
+@step('Turning a photo by hand marks it and reaches the mini PC')
+def _():
+    tap('E2, not edited', hold=True); shot('menu'); tap('Rotate')
+    wait(lambda: find('E2, edited'), 'the mark')
+    v = wait(lambda: (lambda v: v['rot'] == 1 and v)(cloud()['photos']['E2.RAF']), 'the turn on the mini PC', 30)
+    assert v['turned'] is True, v
+    assert all(phone()['photos'][n]['rot'] == 0 for n in names if n != 'E2.RAF'), 'the others must stay upright'
+
+@step('Turn Upright puts it back')
+def _():
+    tap('E2, edited', hold=True); tap('Turn Upright')
+    v = wait(lambda: (lambda v: v['rot'] == 0 and v)(cloud()['photos']['E2.RAF']), 'upright on the mini PC', 30)
+    assert v['turned'] is False, v
+    wait(lambda: find('E2, not edited'), 'no mark')
+
+@step('A new film starts where you say, and can be named')
+def _():
+    tap('E3, not edited', hold=True); tap('A New Film Starts Here')
+    wait(lambda: find('Film 1') and find('Film 2'), 'two films')
+    wait(lambda: cloud().get('films') == {'E3.RAF': ''}, 'the film on the mini PC', 30)
+    tap('Options for Film 2'); tap('Name This Film')
+    adb('shell', 'input', 'text', 'Kodak%sGold'); time.sleep(1); tap('Save')
+    wait(lambda: find('Kodak Gold'), 'the name')
+    wait(lambda: cloud().get('films') == {'E3.RAF': 'Kodak Gold'}, 'the name on the mini PC', 30)
+
+@step('An edit from another device shows up by itself')
+def _():
+    v = cloud()['photos']['E4.RAF']
+    v.update(rot=3, turned=True, updatedAt=int(time.time() * 1000) + 1000)
+    web(f'/sync/roll?id={ROLL}&part=1', {'id': ROLL, 'photos': {'E4.RAF': v}})
+    wait(lambda: find('E4, edited'), 'the mark of the other device', 40)
+    assert phone()['photos']['E4.RAF']['rot'] == 3
+
+@step('Only edited photos can be shown')
+def _():
+    tap('More'); shot('more'); tap('Edited')
+    wait(lambda: [x for x in labels() if re.match(r'E\d, ', x)] == ['E4, edited'], 'only E4')
+    tap('More'); tap('All Photos')
+    wait(lambda: find('E1, not edited'), 'all photos')
+
+@step('Without the originals the grid shows previews from the mini PC')
+def _():
+    tap('More'); tap('Remove Downloads Only')
+    wait(lambda: find('E1, not downloaded, not edited') and find('E4, not downloaded, edited'), 'photos on the mini PC', 60)
+    wait(lambda: 'jpg' in adb('exec-out', 'run-as', APP, 'cat', f'files/Negatives/d/p/{ROLL}-v3.json')[:400], 'the previews', 60)
+    time.sleep(3)
+
+@step('A photo opens and can be converted')
+def _():
+    tap('E1, not downloaded, not edited')
+    wait(lambda: find('Film Lab.*|Convert|Edit'), 'the editor', 120); time.sleep(4); shot('editor'); alive()
+    adb('shell', 'input', 'keyevent', 'BACK'); time.sleep(2)
+    wait(lambda: find('E1, not edited'), 'the photo on the phone', 60)
+    tap('E1, not edited', hold=True); tap('Convert')
+    wait(lambda: find('Apply|Done'), 'the sliders', 90); time.sleep(3); shot('film-lab'); tap('Apply|Done')
+    v = wait(lambda: (lambda v: v.get('filmLab') and v)(cloud()['photos']['E1.RAF']), 'the conversion on the mini PC', 60)
+    assert '"print"' in v['filmLab'], v['filmLab'][:200]
+    adb('shell', 'input', 'keyevent', 'BACK'); time.sleep(1)
+    wait(lambda: find('E1, converted'), 'the mark')
+
+@step('Everything is still there after a restart')
+def _():
+    time.sleep(2); adb('shell', 'am', 'force-stop', APP)
+    adb('shell', 'am', 'start', '-n', f'{APP}/.MainActivity', check=True)
+    tap('Emulator', 120)
+    wait(lambda: find('E1, converted') and find('Kodak Gold') and find('E4, (not downloaded, )?edited'), 'marks and film names', 90)
+
+log = adb('logcat', '-d', timeout=120)
+open(f'{out}/logcat.txt', 'w').write(log)
+crash = re.findall(r'(?:FATAL EXCEPTION|Fatal signal|ANR in local).*(?:\n.*){0,14}', log)
+if crash: results.append((False, 'No crash in the log', crash[0][:1500])); print('FAIL crash\n' + '\n'.join(crash)[:6000])
+bad = [r for r in results if not r[0]]
+with open(f'{out}/summary.md', 'w') as f:
+    f.write(f'## Android app on an emulator: {len(results)} steps, {len(bad)} failed\n' + ''.join(f"- {'✅' if ok else '❌'} {n}{': ' + str(note)[:600] if note else ''}\n" for ok, n, note in results))
+print(open(f'{out}/summary.md').read())
+sys.exit(1 if bad else 0)

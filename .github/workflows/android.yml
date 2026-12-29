@@ -3,7 +3,7 @@ name: Android app
 on:
   push:
     branches: [native, main]
-    paths: ['lrhost/android/**', 'lrhost/native/deps.sh', 'lrhost/native/xtrans.py', 'lrhost/native/c/**', 'lrhost/web/*.lua', 'lrhost/tools/get_orient.sh', '.github/workflows/android.yml']
+    paths: ['lrhost/android/**', 'lrhost/native/deps.sh', 'lrhost/native/xtrans.py', 'lrhost/native/c/**', 'lrhost/web/*.lua', 'lrhost/tools/get_orient.sh', 'lrhost/test/android.py', '.github/workflows/android.yml']
   workflow_dispatch:
 permissions:
   contents: read
@@ -150,3 +150,105 @@ jobs:
         with:
           name: android-apk
           path: dist/Negatives-3.7.apk.locked
+
+  # the app used like a person would, on an emulator with a stand-in mini PC next to it (test/android.py)
+  emulator:
+    runs-on: ubuntu-latest
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v4
+      - name: Film Lab 2 constants (not public, see lrhost/licenses/FilmData.txt)
+        env:
+          FILM_DATA: ${{ secrets.FILM_DATA }}
+        run: |
+          [ -n "$FILM_DATA" ] || { echo "::error::The secret FILM_DATA is missing"; exit 1; }
+          printf %s "$FILM_DATA" | openssl base64 -d -A | gunzip > lrhost/native/c/film_data.h
+          grep -q ND_PAPER lrhost/native/c/film_data.h
+      - run: lrhost/tools/get_orient.sh lrhost/native/orient.bin
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+      - uses: android-actions/setup-android@v4
+
+      - name: Install Android 17 (API 37) SDK, Build-Tools, NDK & CMake
+        run: |
+          yes | sdkmanager --licenses >/dev/null 2>&1 || true
+          # Install Android 17 platform (android-37.0 or android-37) + build-tools 37 + latest NDK (16 KB ELF ready) + CMake
+          PLAT=$(sdkmanager --list | grep -oE 'platforms;android-37(\.[0-9]+)?' | sort -V | tail -1 || true)
+          [ -n "$PLAT" ] || PLAT="platforms;android-37"
+          BT=$(sdkmanager --list | grep -oE 'build-tools;37\.[0-9]+\.[0-9]+(-rc[0-9]+)?' | sort -V | tail -1 || true)
+          [ -n "$BT" ] || BT="build-tools;36.0.0"
+          NDK_PKG=$(sdkmanager --list | grep -oE 'ndk;2[89]\.[0-9]+\.[0-9]+' | sort -V | tail -1 || true)
+          [ -n "$NDK_PKG" ] || NDK_PKG="ndk;27.2.12479018"
+          echo "Installing: $PLAT $BT $NDK_PKG cmake;3.22.1"
+          sdkmanager "$PLAT" "$BT" "$NDK_PKG" "cmake;3.22.1"
+          NDK_VER=${NDK_PKG#ndk;}
+          echo "ANDROID_NDK_HOME=$ANDROID_SDK_ROOT/ndk/$NDK_VER" >> "$GITHUB_ENV"
+          echo "ANDROID_BUILD_TOOLS=$ANDROID_SDK_ROOT/build-tools/${BT#build-tools;}" >> "$GITHUB_ENV"
+          ls -la "$ANDROID_SDK_ROOT/platforms" "$ANDROID_SDK_ROOT/ndk"
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 9.9.4
+      - uses: actions/cache/restore@v4
+        id: libs
+        with:
+          path: |
+            android-libs/x86_64/lib
+            android-libs/x86_64/include
+          key: libs-android-x86_64-${{ hashFiles('lrhost/native/deps.sh', 'lrhost/native/xtrans.py') }}
+      - name: Libraries for the emulator
+        if: steps.libs.outputs.cache-hit != 'true'
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq ninja-build autoconf automake libtool pkg-config
+          lrhost/native/deps.sh android-x86_64 android-libs/x86_64
+      - uses: actions/cache/save@v4
+        if: steps.libs.outputs.cache-hit != 'true'
+        with:
+          path: |
+            android-libs/x86_64/lib
+            android-libs/x86_64/include
+          key: libs-android-x86_64-${{ hashFiles('lrhost/native/deps.sh', 'lrhost/native/xtrans.py') }}
+      - name: Build the app for the emulator
+        working-directory: lrhost/android
+        env:
+          NEGATIVES_LIBS_DIR: ${{ github.workspace }}/android-libs
+          NEGATIVES_MINIPC: http://10.0.2.2:8790
+        run: gradle --no-daemon -PNEGATIVES_ABI=x86_64 assembleDebug
+      - uses: actions/cache@v4
+        id: raw
+        with:
+          path: sample.raf
+          key: xt3-24abd27b
+      - name: Fetch a public-domain sample photo (raw.pixls.us, CC0)
+        if: steps.raw.outputs.cache-hit != 'true'
+        run: |
+          curl -sfL --retry 3 -o sample.raf 'https://raw.pixls.us/getfile.php/2784/nice/Fujifilm%20-%20X-T3%20-%2014bit%2014bit%20uncompressed%20(3:2).RAF'
+          echo '24abd27b4a200f3170ea1579672944b807d0eb35bf21422a3937bb644f27f2eb  sample.raf' | sha256sum -c
+      - name: Start the emulator and the stand-in mini PC
+        run: |
+          sudo chmod 666 /dev/kvm
+          sudo apt-get install -y -qq icc-profiles-free imagemagick >/dev/null || { sudo apt-get update -qq; sudo apt-get install -y -qq icc-profiles-free imagemagick >/dev/null; }
+          ICC=$(find /usr/share/color/icc -iname 'srgb*.icc' | head -1); echo "$ICC"
+          node lrhost/test/stand-in.mjs pc sample.raf "$ICC" 8790
+          mkdir -p out; nohup node lrhost/serve.mjs pc/config.json > out/mini-pc.log 2>&1 &
+          IMG='system-images;android-35;google_apis;x86_64'
+          sdkmanager emulator platform-tools "$IMG" >/dev/null
+          echo no | avdmanager create avd -n t -k "$IMG" -d pixel_6_pro
+          nohup "$ANDROID_SDK_ROOT/emulator/emulator" -avd t -no-window -no-audio -no-boot-anim -no-snapshot -gpu swiftshader_indirect -memory 5120 -cores 3 -partition-size 6144 > emulator.log 2>&1 &
+          export PATH="$ANDROID_SDK_ROOT/platform-tools:$PATH"; echo "$ANDROID_SDK_ROOT/platform-tools" >> "$GITHUB_PATH"
+          timeout 400 sh -c 'adb wait-for-device; until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 3; done' || { tail -40 emulator.log; exit 1; }
+          curl -sf --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8790/sync/ping
+      - name: Use the app
+        run: python3 lrhost/test/android.py lrhost/android/app/build/outputs/apk/debug/app-debug.apk sample.raf http://127.0.0.1:8790 out
+      - if: always()
+        run: cat out/summary.md >> "$GITHUB_STEP_SUMMARY" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: android-emulator
+          path: out
