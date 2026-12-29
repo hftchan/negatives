@@ -10,7 +10,7 @@ Everything below was measured unless it is marked **opinion** or **open**.
 - On simulated rolls of films and cameras it had never seen, the average colour error is 5.1 to 5.5 (ΔE2000, lower is better). The first prototype scored 7.1 to 7.6 on the same tests. On deliberately difficult rolls it went from about 10.4 to 6.2–6.7.
 - The older app and Gemini's looks scored 13 to 15 in an earlier, similar test.
 - On 25 real frames, the colour of the same spot moves by 0.8 when the photo is cropped differently. It moved by 5.2 in v1.
-- An earlier prototype beat Negative Lab Pro at its default settings on simulated film: 6.7 against 8.6. Read the caveats before quoting it. The final version was not run against the plug-in again.
+- Against Negative Lab Pro on 48 simulated negatives, with brightness matched, Film Lab 2.3 scores 4.79 and the plug-in 9.95. The best of 339 plug-in settings, tried on 12 of them, scores 8.92 against 4.89. Our constants were tuned with the same simulator, so read the caveats before quoting this.
 - Not solved: real skies are still slightly cyan, and stone in evening sun slightly peach.
 
 ## Why the old versions looked wrong
@@ -32,14 +32,14 @@ One C file does the colour on every device: `native/c/film.c`. Its constants are
 2. **Which film.** A folder is split where the colour of the film edge changes for good. Short runs under 12 photos join their neighbours. On the 336 test scans this found three films.
 3. **Density.** `D = -log10(raw / clear edge)`, per channel, on linear sensor values. No white balance or camera profile first.
 4. **Roll grey line.** Red and blue are bent onto green, `X = a·(1 - exp(-D/0.12)) + b·D + c·D²`. The line and each photo's own light colour are fitted together, ignoring strong colours. Every photo has the same total weight. Light is allowed to vary more along the daylight-to-lamp direction than across it.
-5. **Light.** Half of each photo's own light colour is taken out. The user can change that from 0 to 100 %.
+5. **Light.** Three quarters of each photo's own light colour is taken out (half before 2.3). The user can change that from 0 to 100 %.
 6. **Density to colour.** A formula with 16 terms (squares, cubes and products of the three densities), fitted on natural colours: sky, leaves, skin, stone, brick and general surfaces, in three kinds of light. There are separate versions for Kodak-type film, Japanese Fujifilm and unknown film. The app picks one from the shape of the grey line.
 7. **Look.** "Accurate" uses a gentle tone curve. "Kodak paper" and "Fuji paper" use published curves and dyes of Portra Endura and Crystal Archive. Each paper layer is calibrated so greys stay neutral, as a minilab does, while colours go through the paper's real curves.
 8. **One table.** All of it becomes one gain, one curve and one colour table (33 steps on screen, 49 in files), so the existing renderers needed no new shader code.
 
 **Controls:** exposure, contrast, highlights, shadows, blacks; warmth, tint, light correction; warmth in shadows and in highlights; saturation, skies, stone and skin, greens; three looks; Set Grey.
 
-**Storage:** the edit is one line of 31 numbers, the same on every device, with a check number over the ordinary tone curves. If another tool changes those curves, the film print steps aside. The older conversion stays underneath, so older app versions and Lightroom still show a picture.
+**Storage:** the edit is one line of 36 numbers (31 in the first version), the same on every device, with a check number over the ordinary tone curves. If another tool changes those curves, the film print steps aside. The older conversion stays underneath, so older app versions and Lightroom still show a picture.
 
 ### First prototype, for the record
 
@@ -151,13 +151,15 @@ Caveats:
 
 ## Still wrong
 
+Written for the first Film Lab 2. What 2.3 fixed and what it made worse is under "Film Lab 2.3".
+
 1. **Skies are slightly cyan** on real scans. Hue about 249° in general and 255° with the Kodak version, against an assumed 270–278° for clear daylight. That target is itself a guess, because the real sky was not measured.
 2. **Stone in low evening sun is slightly peach.**
 3. No shadow colour-noise reduction yet.
 4. The two paper looks differ less than people may expect. Much of the difference in raw paper is a grey tint, which a calibrated lab removes.
 5. A photo filled with one colour can still mislead the light estimate. Correct Light and Set Grey are there for that.
 6. Film family detection separates Kodak consumer film from Japanese Fujifilm. It also calls Ektar and most Pro 400H "Kodak".
-7. Fogged, expired and cross-processed film is untested. Black and white is a manual switch.
+7. Fogged, expired and cross-processed film is untested. Black and white is recognised since 2.2 and can still be switched by hand.
 8. No real colour chart on film was ever tested. One photo of a chart on the same film, light and camera would settle more than any further simulation.
 
 ## Film Lab 2.2, Macro Optics & Sensor Forensics
