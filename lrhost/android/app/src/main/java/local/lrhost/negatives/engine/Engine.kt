@@ -686,8 +686,9 @@ class NativeEngine(
         if (mf.exists()) {
             val m = runCatching { JSONObject(mf.readText()) }.getOrNull()
             if (m != null && m.optInt("v") == CV && m.optLong("size") == size) {
-                var t = readCachedPic("${src.cache}.t", m.optJSONArray("thumb"))
-                if (t != null) {
+                val kept = readCachedPic("${src.cache}.t", m.optJSONArray("thumb"))
+                if (kept != null) {
+                    var t: Pic = kept
                     // small pictures from before 3.7 were 320 pixels
                     if (kotlin.math.max(t.w, t.h) < THUMB) readCachedPic("${src.cache}.s", m.optJSONArray("small"))?.let { a ->
                         if (kotlin.math.max(a.w, a.h) > THUMB) runCatching {
