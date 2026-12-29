@@ -438,7 +438,7 @@ int main(int argc, char **argv) {
     printf("Negatives Film Lab 2.3 Native CLI (16-thread AVX2/FMA)\n"
            "Usage:\n"
            "  negatives-cli --self-test\n"
-           "  negatives-cli develop <in.raf> <out.tif|out.ppm> [--look accurate|kodak|fuji] [--style 0..9]\n"
+           "  negatives-cli develop <in.raf> <out.tif|out.ppm> [--look accurate|kodak|fuji] [--style 0..10, 10 is NLP-like]\n"
            "                        [--detail 0..100] [--ca] [--flat] [--dust 0..1] [--bw] [--exposure EV] [--contrast -1..1] [--highlights -1..1] [--shadows -1..1] [--bits 8|16]\n"
            "                        [--sensor roll.cal]   sensor dust and faulty pixels the mini PC measured for this roll\n");
     return 0;
