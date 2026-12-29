@@ -53,6 +53,9 @@ int nf_scan(const uint16_t *im, int w, int h, const float *crop, NFScan *out);
 int nf_film(const NFScan *s, const int *camera, int n, NFPhoto *out, int *film);
 /* the same, remembering: known holds one photo of every film learned before from eight photos or more */
 int nf_film_known(const NFScan *s, const int *camera, int n, const NFPhoto *known, int nk, NFPhoto *out, int *film);
+/* Which roll each photo is on, in the order they were taken. Finer than film above: two rolls of the same make usually differ a little in the colour of
+   the clear film edge. film: from nf_film, may be null. Gives the number of rolls. Rolls developed together can look the same; those stay together */
+int nf_rolls(const NFScan *s, const int *film, int n, int *roll);
 /* The same thing as a row of numbers, which is how it is stored and synced: [0] is the renderer version, then the fields through detail */
 #define NF_VERSION 3
 #define NF_VALUES 36

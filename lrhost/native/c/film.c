@@ -249,6 +249,11 @@ void nf_grey(NFPhoto *p, const float d[3]) {
 static const NDModel *model(const NFPhoto *p) { int m = p->model < 0 || p->model > 5 ? 0 : p->model; return &ND_MODEL[m / 3][m % 3]; }
 
 /* Film Lab 2: Adaptive Print Exposure & Darkroom Multigrade Contrast in true scene-EV space */
+#ifndef HARD
+#define HARD 1.85f                                              // black and white: how far past the usual paper contrast an automatic print may go
+#define NIGHT .6f                                               // black and white: how much darker (stops) a photo that is mostly shadow stays
+#define OPEN .9f                                                // black and white: the middle of the picture is never much further than this (stops) under middle grey
+#endif
 void nf_expose(const float *g, NFPhoto *p) {
   const NDModel *M = model(p);
   float v[NF_GRID]; int n = 0;
@@ -263,20 +268,23 @@ void nf_expose(const float *g, NFPhoto *p) {
   float ev_base = d_to_ev(M, p->bw, 0.f);
   float lo = pct(v, n, .015f), md = pct(v, n, .50f), hi = pct(v, n, .990f), hi995 = pct(v, n, .995f);
   float lo_c = fmaxf(lo, ev_base - .15f);
-  float span = fmaxf(hi - lo_c, 1.8f);
-  float f = p->bw ? cl(5.8f / span, .70f, 1.35f) : cl(5.7f / span, .88f, 1.15f);
+  float span = fmaxf(hi - lo_c, p->bw ? .5f : 1.8f);
+  // Black and white: a thin or flat negative goes on harder paper, up to about grade 5, as a printer would do. An empty frame has nothing to stretch
+  float f = p->bw ? cl(5.8f / span, .70f, 1.35f + HARD * cl((hi - lo_c - .35f) / .35f, 0.f, 1.f)) : cl(5.7f / span, .88f, 1.15f), hard = p->bw ? fmaxf(f / 1.35f, 1.f) : 1.f;
   float ev_piv = .5f * (lo_c + hi);
   // Highlight headroom guard for small intense light sources / skylights
   if (hi995 - ev_piv > 3.20f / f) ev_piv = fmaxf(ev_piv, hi995 - 3.35f / f);
   // Opaque film holders can dominate the densest percentiles. Limit their
   // influence before the separate low-key adjustment.
-  ev_piv = fminf(ev_piv, md + 1.5f);
+  ev_piv = fminf(ev_piv, md + 1.5f / hard);
   // Low-key / night preservation (keeps night skies & moody interiors dark while gently lifting normal daylight midtones)
   float skew = (md - lo_c) / span;
   float lk = cl((.38f - skew) / .16f, 0.f, 1.f);
   float near_base = cl((ev_base + 1.5f - lo_c) / 1.2f, 0.f, 1.f);
   float dark_scene = lk * near_base;
-  ev_piv += 1.05f * dark_scene;
+  ev_piv += (p->bw ? NIGHT / hard : 1.05f) * dark_scene;
+  // Black and white: the middle of the picture stays readable even when most of the film is nearly clear; the brightest parts give way a little
+  if (p->bw) { float m = f * (md - ev_piv), least = -(OPEN + .6f * dark_scene); if (m < least) ev_piv -= .85f * (least - m) / f; }
   // Daylight prints a little brighter, so that whites are white
   if (!p->bw) ev_piv -= LIFT * (1.f - dark_scene);
 
@@ -697,6 +705,41 @@ int nf_film_known(const NFScan *s, const int *cam, int n, const NFPhoto *known, 
     a = end; }
   free(cut); free(v);
   free(t); free(ok); return films;
+}
+/* ---- which roll a photo is on ----
+   Rolls of the same make still differ a little: every roll leaves the bath with its own film base colour. nf_film only splits where the colour science
+   must change, so this looks for much smaller steps: the split of the whole row that explains all film edges best, where a photo with a bad edge counts little */
+enum { ROLL_LEAST = 10, ROLL_MOST = 250 };
+#define ROLL_COST 60.f
+#define ROLL_STEP .008f
+#define ROLL_NOISE .003f
+static int by_float(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return (x > y) - (x < y); }
+static float middle(const float *t, int a, int b, float *v) { int n = b - a; for (int i = 0; i < n; i++) v[i] = t[2 * (a + i)]; qsort(v, (size_t)n, sizeof *v, by_float); return n & 1 ? v[n / 2] : .5f * (v[n / 2 - 1] + v[n / 2]); }
+/* t: red and blue of the film edge for m photos. cut gets the first photo of each roll and m after the last; gives the number of rolls */
+static int roll_cuts(const float *t, int m, int *cut) {
+  cut[0] = 0; cut[1] = m; if (m < 2 * ROLL_LEAST) return 1;
+  float *best = malloc(sizeof(float) * (m + 1)), *v = malloc(sizeof(float) * 2 * (m + 1)); int *from = malloc(sizeof(int) * (m + 1)), k = 1; if (!best || !v || !from) { free(best); free(v); free(from); return 1; }
+  float noise[2]; for (int c = 0; c < 2; c++) { for (int i = 0; i + 1 < m; i++) v[i] = fabsf(t[2 * i + 2 + c] - t[2 * i + c]); noise[c] = fmaxf(ROLL_NOISE, 1.05f * pct(v, m - 1, .5f)); }
+  for (int b = 0; b <= m; b++) { best[b] = b ? 1e30f : -ROLL_COST; from[b] = 0; }
+  for (int a = 0; a + ROLL_LEAST <= m; a++) { if (best[a] > 1e29f) continue; int n = 0; float *s[2] = {v, v + m + 1};
+    for (int b = a; b < m && n < ROLL_MOST; b++) { for (int c = 0; c < 2; c++) { float x = t[2 * b + c]; int i = n; while (i > 0 && s[c][i - 1] > x) { s[c][i] = s[c][i - 1]; i--; } s[c][i] = x; } n++;
+      if (n < ROLL_LEAST) continue; float q[2], sum = best[a] + ROLL_COST; for (int c = 0; c < 2; c++) q[c] = n & 1 ? s[c][n / 2] : .5f * (s[c][n / 2 - 1] + s[c][n / 2]);
+      for (int i = a; i <= b && sum < best[b + 1]; i++) { float x = (t[2 * i] - q[0]) / noise[0], y = (t[2 * i + 1] - q[1]) / noise[1]; sum += fminf(x * x, 9) + fminf(y * y, 9); }
+      if (sum < best[b + 1]) { best[b + 1] = sum; from[b + 1] = a; } } }
+  k = 0; for (int b = m; b > 0; b = from[b]) k++;
+  { int i = k; cut[k] = m; for (int b = m; b > 0; b = from[b]) cut[--i] = from[b]; }
+  while (k > 1) { float low = 9; int at = 0; for (int i = 0; i + 1 < k; i++) { float d = 0; for (int c = 0; c < 2; c++) d = fmaxf(d, fabsf(middle(t + c, cut[i], cut[i + 1], v) - middle(t + c, cut[i + 1], cut[i + 2], v))); if (d < low) { low = d; at = i + 1; } }
+    if (low >= ROLL_STEP) break; memmove(cut + at, cut + at + 1, sizeof(int) * (size_t)(k - at)); k--; }
+  free(best); free(v); free(from); return k;
+}
+int nf_rolls(const NFScan *s, const int *film, int n, int *roll) {
+  if (n < 1) return 0;
+  float *t = malloc(sizeof(float) * 2 * (n + 1)); int *at = malloc(sizeof(int) * (n + 1)), *cut = malloc(sizeof(int) * (n + 2)), rolls = 0; if (!t || !at || !cut) { free(t); free(at); free(cut); for (int i = 0; i < n; i++) roll[i] = film ? film[i] : 0; return film ? film[n - 1] + 1 : 1; }
+  for (int a = 0; a < n;) { int end = a + 1, m = 0; while (end < n && (!film || film[end] == film[a])) end++;
+    for (int i = a; i < end; i++) if (mask(&s[i].edge, t + 2 * m) && isfinite(t[2 * m]) && isfinite(t[2 * m + 1])) at[m++] = i;
+    int k = m ? roll_cuts(t, m, cut) : 1, c = 0; for (int i = a; i < end; i++) { while (c + 1 < k && i >= at[cut[c + 1]]) c++; roll[i] = rolls + c; }
+    rolls += k; a = end; }
+  free(t); free(at); free(cut); return rolls;
 }
 static float encd(float x) { return x <= .0031308f ? 12.92f * x : 1.055f * powf(x, 1 / 2.4f) - .055f; }
 static double decd(double x) { return x <= .04045 ? x / 12.92 : pow((x + .055) / 1.055, 2.4); }

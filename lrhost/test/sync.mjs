@@ -67,7 +67,7 @@ test('phone ↔ tablet roll, edits and RAW handoff', { timeout: 15000 }, async t
   const final = await tablet.preferences(settings);
   assert.equal(final[preset].value, null);
   assert.equal(final['editor.grid'].value, 'Fine');
-  const first = { updatedAt: 10, snap: 'edit A', rot: 1, angle: 7.5, stretch: -12,
+  const first = { updatedAt: 10, snap: 'edit A', rot: 1, turned: true, angle: 7.5, stretch: -12,
     versions: JSON.stringify([{ name: 'Daylight' }]), filmLab: JSON.stringify({ warmth: 6 }) };
   await phone.save({ [name]: first, [other]: { updatedAt: 10, rot: 0 } }, 10);
   await phone.upload();
@@ -148,7 +148,25 @@ test('previews, deleted photos and the trash', { timeout: 15000 }, async t => {
   assert.deepEqual(await get('previews?roll=none'), {});
   const userThumb = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(180, 9)]);
   await post('thumb?roll=r1&name=A.RAF', userThumb);
+  // a picture from a device is only shown for a photo that you edited yourself
+  assert.deepEqual(await get('previews?roll=r1&invert=1'), { 'A.RAF': thumb.toString('base64') });
+  await roll({ 'A.RAF': { updatedAt: 6, filmLab: 'x', rot: 1 } }, 6);
   assert.deepEqual(await get('previews?roll=r1&invert=1'), { 'A.RAF': userThumb.toString('base64') });
+  const asked = await post('previews?roll=r1&invert=1', JSON.stringify({ have: {} }));
+  assert.equal(asked.photos['A.RAF'].jpg, userThumb.toString('base64'));
+  assert.equal(asked.photos['A.RAF'].tag[0], 'u');
+  assert.deepEqual((await post('previews?roll=r1&invert=1', JSON.stringify({ have: { 'A.RAF': asked.photos['A.RAF'].tag, 'B.RAF': asked.photos['B.RAF']?.tag } }))).photos, {}, 'nothing twice');
+
+  // turned by you: old apps do not say so, new ones do
+  assert.equal((await get('rolls')).rolls[0].photos['A.RAF'].turned, true);
+  assert.equal((await roll({ 'A.RAF': { updatedAt: 7, rot: 2, turned: false } }, 7)).photos['A.RAF'].turned, false);
+
+  // names of the films in a roll: the newest win, and a device that knows nothing of them changes nothing
+  const films = (films, filmsUpdatedAt) => post('roll?id=r1', JSON.stringify({ id: 'r1', name: 'Film', updatedAt: 7, nameUpdatedAt: 1, photos: {}, films, filmsUpdatedAt }));
+  assert.deepEqual((await films({ 'A.RAF': ' Fujifilm 400 ', '../x': 'no', 'B.RAF': 7 }, 20)).films, { 'A.RAF': 'Fujifilm 400' });
+  assert.deepEqual((await films({ 'A.RAF': 'old' }, 19)).films, { 'A.RAF': 'Fujifilm 400' });
+  assert.deepEqual((await roll({}, 8)).films, { 'A.RAF': 'Fujifilm 400' });
+  assert.deepEqual((await films({}, 21)).films, {});
 
   // one photo deleted on one device; an old copy from the other must not bring it back, a newer edit must
   await roll({ 'B.RAF': { updatedAt: 9, deletedAt: 9 } }, 9);

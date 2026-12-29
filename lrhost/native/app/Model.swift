@@ -2,7 +2,7 @@
 import SwiftUI
 import AVFoundation
 import UniformTypeIdentifiers
-@Observable final class Photo: Identifiable, Hashable { let id: String, src: Source, roll: Roll; var shot: Shot?; var s: Obj = FULL { didSet { version &+= 1 } }; var version = 0; var rot = 0; var snap: String?
+@Observable final class Photo: Identifiable, Hashable { let id: String, src: Source, roll: Roll; var shot: Shot?; var s: Obj = FULL { didSet { version &+= 1 } }; var version = 0; var rot = 0; /* what you changed (no_touched) */ var touch: Int32 = 0; var snap: String?
   var framing = Framing()
   var versions: [EditVersion] = []
   var filmLab: FilmLab.Recipe?
@@ -15,6 +15,24 @@ import UniformTypeIdentifiers
   /// pixels of the finished picture, turned upright
   var pixels: (Int, Int) { guard let h = shot else { return (0, 0) }; let w = Int(crop.width * Double(h.w)), k = Int(crop.height * Double(h.h)); return rot & 1 == 1 ? (k, w) : (w, k) } }
 @Observable final class Roll: Identifiable, Hashable { let id: String; var name: String; var photos: [Photo] = []; @ObservationIgnored var saved: [String: (rot: Int, snap: String?, framing: Framing, versions: [EditVersion], filmLab: FilmLab.Recipe?, updatedAt: Int64)] = [:]; @ObservationIgnored var gone = false; var coming = 0; var opened = false; var updatedAt: Int64 = 0
+  /// what was found out without you, which photos you turned yourself, and the films in this roll (Smart.swift)
+  @ObservationIgnored var seen: [String: Seen] = [:]
+  var turned = Set<String>()
+  var films: [FilmPart] = []
+  var turns = 0
+  /// the photos on this device by name
+  var here: [String: Photo] = [:]
+  @ObservationIgnored var filmNames: [String: String] = [:]
+  @ObservationIgnored var filmNamesAt: Int64 = 0
+  @ObservationIgnored var marks: [String: (at: Int64, mark: Mark)] = [:]
+  @ObservationIgnored var studying = false
+  @ObservationIgnored var refresh: Task<Void, Never>?
+  func take(_ l: [String: Model.Preview]) { for (n, p) in l { if let d = p.jpg { previews[n] = d }; previewTags[n] = p.tag; previewRot[n] = p.rot } }
+  @ObservationIgnored var previewTags: [String: String] = [:]
+  /// how a picture of your own edit was turned when it was drawn
+  @ObservationIgnored var previewRot: [String: Int] = [:]
+  /// every photo by name, in the order they were scanned
+  var order: [String] { Set(photos.map(\.name)).union(ghosts).sorted { $0.localizedStandardCompare($1) == .orderedAscending } }
   /// photos without their original on this device; what the mini PC has; what is being fetched
   var ghosts: [String] = []
   var cloud = Set<String>()
@@ -132,14 +150,15 @@ final class FilmLabSession {
       engine?.net.add { let n = self.engine.loadDCPPack(); DispatchQueue.main.async { self.dcpCount = n } }
     }
   }
-  private func restore() { let F = FileManager.default; for f in ((try? F.contentsOfDirectory(atPath: Model.dir("d/s"))) ?? []).sorted() where f.hasSuffix(".json") { guard let j = try? J(parse: Data(contentsOf: URL(fileURLWithPath: Model.dir("d/s/" + f)))), let id = j["id"].string else { continue }; let r = Roll(id, j["name"].string ?? "Roll"); r.updatedAt = Int64(j["updatedAt"].number ?? 0); r.nameUpdatedAt = Int64(j["nameUpdatedAt"].number ?? 0); for (k, v) in (j["photos"].object.map { o in o.keys.map { ($0, o[$0]!) } } ?? []) { if let t = v["deletedAt"].number, t > 0 { r.removed[k] = Int64(t); continue }; let versions = v["versions"].string.flatMap { try? JSONDecoder().decode([EditVersion].self, from: Data($0.utf8)) } ?? []
+  private func restore() { let F = FileManager.default; for f in ((try? F.contentsOfDirectory(atPath: Model.dir("d/s"))) ?? []).sorted() where f.hasSuffix(".json") { guard let j = try? J(parse: Data(contentsOf: URL(fileURLWithPath: Model.dir("d/s/" + f)))), let id = j["id"].string else { continue }; let r = Roll(id, j["name"].string ?? "Roll"); r.updatedAt = Int64(j["updatedAt"].number ?? 0); r.nameUpdatedAt = Int64(j["nameUpdatedAt"].number ?? 0); r.takeFilmNames(j); for (k, v) in (j["photos"].object.map { o in o.keys.map { ($0, o[$0]!) } } ?? []) { if let t = v["deletedAt"].number, t > 0 { r.removed[k] = Int64(t); continue }; let versions = v["versions"].string.flatMap { try? JSONDecoder().decode([EditVersion].self, from: Data($0.utf8)) } ?? []
       let fl = v["filmLab"].string.flatMap { try? JSONDecoder().decode(FilmLab.Recipe.self, from: Data($0.utf8)) }
+      r.seen[k] = Seen(v); if v["turned"].bool ?? ((v["rot"].int ?? 0) != 0) { r.turned.insert(k) }
       r.saved[k] = (v["rot"].int ?? 0, v["snap"].string, Framing(angle: v["angle"].number ?? 0, stretch: v["stretch"].number ?? 0), versions, fl, Int64(v["updatedAt"].number ?? 0)) }; rolls.append(r); if !r.saved.isEmpty { loadPreviews(r) } }
     for id in ((try? F.contentsOfDirectory(atPath: Model.dir("d/raw"))) ?? []).sorted() where !rolls.contains(where: { $0.id == id }) && !id.hasPrefix(".") { rolls.append(Roll(id, nextName())) }
     for r in rolls { let d = Model.dir("d/raw/" + r.id); for f in (try? F.contentsOfDirectory(atPath: d)) ?? [] where f.hasPrefix(".") { try? F.removeItem(atPath: d + "/" + f) /* a download the last run did not finish */ }; scan(r) }; for r in rolls where r.photos.isEmpty && r.saved.isEmpty { delete(r) }; rolls.sort { max($0.updatedAt, 0) > max($1.updatedAt, 0) || ($0.updatedAt == $1.updatedAt && $0.id > $1.id) } }
   private func nextName() -> String { var n = 1; while rolls.contains(where: { $0.name == "Roll \(n)" }) { n += 1 }; return "Roll \(n)" }
   /// photos that are in storage but not in the roll yet
-  @discardableResult func scan(_ r: Roll) -> [Photo] { let have = Set(r.photos.map(\.name)), new = ((try? FileManager.default.contentsOfDirectory(atPath: Model.dir("d/raw/" + r.id))) ?? []).filter { !$0.hasPrefix(".") && !have.contains($0) }.map { n -> Photo in let p = Photo(r, n); if let s = r.saved[n] { p.rot = s.rot; p.snap = s.snap; p.framing = s.framing; p.versions = s.versions; p.filmLab = s.filmLab }; p.thumb = UIImage(contentsOfFile: p.src.cache + ".jpg"); p.done = p.snap.map(Model.converted) ?? false; return p }; r.photos = (r.photos + new).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }; for p in new { if let t = r.removed.removeValue(forKey: p.name) { r.saved[p.name] = (0, nil, Framing(), [], nil, t + 1) /* imported again */ } }; tally(r); return new }
+  @discardableResult func scan(_ r: Roll) -> [Photo] { let have = Set(r.photos.map(\.name)), new = ((try? FileManager.default.contentsOfDirectory(atPath: Model.dir("d/raw/" + r.id))) ?? []).filter { !$0.hasPrefix(".") && !have.contains($0) }.map { n -> Photo in let p = Photo(r, n); if let s = r.saved[n] { p.rot = s.rot; p.snap = s.snap; p.framing = s.framing; p.versions = s.versions; p.filmLab = s.filmLab }; p.thumb = UIImage(contentsOfFile: p.src.cache + ".jpg"); p.done = p.snap.map(Model.converted) ?? false; p.judge(); return p }; r.photos = (r.photos + new).sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }; for p in new { if let t = r.removed.removeValue(forKey: p.name) { r.saved[p.name] = (0, nil, Framing(), [], nil, t + 1) /* imported again */; r.turned.remove(p.name) } }; tally(r); return new }
   /// a saved edit that has a converted curve: the red curve no longer starts at 0
   static func converted(_ snap: String) -> Bool { guard let a = snap.range(of: "ToneCurvePV2012Red\"]={") else { return false }; return converted(snap[a.upperBound...].prefix { $0 != "}" }.split(separator: ",").compactMap { Double($0.split(separator: "=").last ?? "") }) }
   static func converted(_ c: [Double]) -> Bool { c.count > 4 || (c.first ?? 0) > 0 }
@@ -147,12 +166,12 @@ final class FilmLabSession {
   func open(_ r: Roll) { guard phase == .ready else { return }; r.opened = true; fetchCalibration(r); fetchIfSmall(r); loadLocalPhotos(r) }
   func loadLocalPhotos(_ r: Roll) { let l = r.photos.filter { $0.shot == nil && $0.failed == nil }; for p in l { p.failed = nil; load(p) } }
   @ObservationIgnored private var inFlight = Set<String>(); @ObservationIgnored private var batch = (n: 0, t: 0.0)
-  private func load(_ p: Photo) { guard inFlight.insert(p.id).inserted else { return }; if batch.n == 0 { batch.t = ms() }; batch.n += 1; Keeper.shared.work("load", true); p.roll.coming += 1; let fresh = p.snap == nil, before = p.snap, turned = p.rot; Task { @MainActor in do { let s = try await engine.add(p.src, rot: fresh ? nil : p.rot, snap: p.snap); if p.roll.gone || !p.roll.photos.contains(p) /* deleted while it was read */ { engine.remove(s.id) } else {
+  private func load(_ p: Photo) { guard inFlight.insert(p.id).inserted else { return }; if batch.n == 0 { batch.t = ms() }; batch.n += 1; Keeper.shared.work("load", true); p.roll.coming += 1; let fresh = p.snap == nil, before = p.snap, turned = p.rot; Task { @MainActor in do { let s = try await engine.add(p.src, rot: fresh && p.roll.seen[p.name]?.look == nil ? nil : p.rot, snap: p.snap); if p.roll.gone || !p.roll.photos.contains(p) /* deleted while it was read */ { engine.remove(s.id) } else {
       // an edit from another device, or a turn, that came while the photo was still being read
       let newer = p.snap != before || (!fresh && p.rot != turned)
       p.shot = s; if !newer { p.rot = s.rot }; byID[s.id] = p; if let e = early.removeValue(forKey: s.id) { took(p, e) } else { redraw(p) }
       if newer, let snap = p.snap { try? await engine.restoreEdit(s.id, snap, rotation: p.rot); redraw(p); if current === p { NotificationCenter.default.post(name: .redraw, object: p) }; if changed.contains(p) { keep(p) } } else { await baseline(p, s.id, before) } } } catch { let t = error.localizedDescription; p.failed = t; say("\(p.name): \(t)"); if t.contains("not a camera"), !p.roll.cloud.contains(p.name) { remove(p) } }
-      inFlight.remove(p.id); p.roll.coming -= 1; if inFlight.isEmpty { measure("loaded", ["photos": J(batch.n), "ms": J(Int(ms() - batch.t))]); batch = (0, 0); Keeper.shared.work("load", false) } } }
+      inFlight.remove(p.id); p.roll.coming -= 1; if inFlight.isEmpty { measure("loaded", ["photos": J(batch.n), "ms": J(Int(ms() - batch.t))]); batch = (0, 0); Keeper.shared.work("load", false) }; if p.roll.coming == 0 { upright(p.roll); study(p.roll) } } }
   /// How a photo looks before you touch it. It keeps its old time, so opening a roll never replaces an edit you made on another device.
   @MainActor private func baseline(_ p: Photo, _ id: Int, _ before: String?) async {
     let snap = await engine.snap([id])[id], r = p.roll
@@ -176,10 +195,10 @@ final class FilmLabSession {
     guard let h = p.shot else { return nil }; let u = lookId(p.s); if !u.isEmpty, looksCache[u] == nil { let s = p.s; looksCache[u] = .some(nil); Task { @MainActor in let l = await engine.look(for: s); looksCache[u] = .some(l); for q in byID.values where lookId(q.s) == u { q.plan = nil; q.version &+= 1; redraw(q) }; NotificationCenter.default.post(name: .redraw, object: nil) } }
     let l = looksCache[u] ?? nil, q = Plan(h.profile, h.neutral, p.s, l); p.plan = (p.version, l, q); return q }
   /// small pictures for the grids: debounced while live editing so CPU never fights 120 Hz Metal preview
-  func redraw(_ p: Photo) { guard !isBackground, !p.dirty, p.shot?.thumb != nil else { return }; p.dirty = true; DispatchQueue.main.asyncAfter(deadline: .now() + (!editingFilm ? 0.02 : 0.35)) { [self] in p.dirty = false; guard !isBackground, let pic = p.shot?.thumb, let q = plan(p) else { return }; let b = box(p.s), rot = p.rot, framing = p.framing, live = editingFilm, file = p.src.cache + ".jpg", ver = p.version, shouldUpload = !live && p.done && canSync && syncable(p.roll.id) && p.thumbUploadedVersion != ver, rollId = p.roll.id, name = p.name; drawing.add { let im = UIImage(pixels: render(pic, q, b, size: nil, space: .sRGB, stride: 4), rot: rot)?.framed(framing); let jpeg = !live ? im?.jpegData(compressionQuality: 0.82) : nil; if let jpeg { try? jpeg.write(to: URL(fileURLWithPath: file)) }; DispatchQueue.main.async { p.thumb = im; if shouldUpload, let jpeg, !p.roll.gone { p.thumbUploadedVersion = ver; p.roll.previews[name] = jpeg; Task { try? await SyncClient.uploadThumb(rollId: rollId, name: name, jpeg: jpeg) } } } } } }
+  func redraw(_ p: Photo) { p.judge(); guard !isBackground, !p.dirty, p.shot?.thumb != nil else { return }; p.dirty = true; DispatchQueue.main.asyncAfter(deadline: .now() + (!editingFilm ? 0.02 : 0.35)) { [self] in p.dirty = false; guard !isBackground, let pic = p.shot?.thumb, let q = plan(p) else { return }; let b = box(p.s), rot = p.rot, framing = p.framing, live = editingFilm, file = p.src.cache + ".jpg", ver = p.version, own = p.own, print = p.roll.seen[p.name]?.print, h = p.shot!, edge = own ? nil : engine.filmEdge(p.src.cache), shouldUpload = !live && own && canSync && syncable(p.roll.id) && p.thumbUploadedVersion != ver, rollId = p.roll.id, name = p.name; drawing.add { let im = UIImage(pixels: own ? render(pic, q, b, size: nil, space: .sRGB, stride: 4) : automatic(pic, q, h.profile, h.neutral, print: print, crop: b, edge: edge), rot: rot)?.framed(framing); let jpeg = !live ? im?.jpegData(compressionQuality: 0.82) : nil; if let jpeg { try? jpeg.write(to: URL(fileURLWithPath: file)) }; DispatchQueue.main.async { p.thumb = im; if shouldUpload, let jpeg, !p.roll.gone { p.thumbUploadedVersion = ver; p.roll.previews[name] = jpeg; p.roll.previewRot[name] = rot; p.roll.previewTags[name] = nil; Task { try? await SyncClient.uploadThumb(rollId: rollId, name: name, jpeg: im?.level.jpegData(compressionQuality: 0.82) ?? jpeg, rot: rot) } } } } } }
   // MARK: edits
   func prepare(_ l: [Photo], _ s: Obj) { let ids = l.compactMap(\.eid); for p in l { p.s.merge(s); redraw(p) }; engine.prepare(ids, s); l.forEach(keep) }
-  func rotate(_ l: [Photo]) { for p in l { p.rot = (p.rot + 1) & 3; if let i = p.eid { engine.rotate(i, p.rot) }; redraw(p); keep(p) } }
+  func rotate(_ l: [Photo]) { for p in l { p.rot = (p.rot + 1) & 3; p.roll.turned.insert(p.name); if let i = p.eid { engine.rotate(i, p.rot) }; redraw(p); keep(p) }; for r in Set(l.map(\.roll)) { upright(r) } }
   func pickBorder(_ p: Photo, _ x: Double, _ y: Double, all: Bool) { guard let i = p.eid else { return }; Task { @MainActor in do { let s = try await engine.pickWhite(i, x, y), l = all ? p.roll.photos.filter { $0.shot != nil } : [p]; prepare(l, s); UIImpactFeedbackGenerator(style: .medium).impactOccurred(); say("White balance \(Int(num(s, "Temperature"))) K, tint \(Int(num(s, "Tint")))" + (l.count > 1 ? " for \(l.count) photos" : "")) } catch { say(error.localizedDescription) } } }
   func convert(_ l: [Photo], active: Photo) {
     let ids = l.compactMap(\.eid)
@@ -404,7 +423,7 @@ final class FilmLabSession {
     if touched { pushRollToServer(r) }
   }
   @MainActor func flush() async { guard !editingFilm else { return }; for r in Set(changed.map(\.roll)) { await save(r) } }
-  func writeLocalMetadata(_ r: Roll) { guard !r.gone else { return }; var o = Obj(); for k in r.saved.keys.sorted() { let v = r.saved[k]!; var entry: Obj = ["rot": J(v.rot), "snap": v.snap.map { .str($0) } ?? .null,
+  func writeLocalMetadata(_ r: Roll) { guard !r.gone else { return }; var o = Obj(); for k in r.saved.keys.sorted() { let v = r.saved[k]!; var entry: Obj = ["rot": J(v.rot), "turned": .bool(r.turned.contains(k)), "snap": v.snap.map { .str($0) } ?? .null,
         "angle": .num(v.framing.angle), "stretch": .num(v.framing.stretch), "updatedAt": .num(Double(v.updatedAt))]
       if !v.versions.isEmpty, let data = try? JSONEncoder().encode(v.versions) {
         entry["versions"] = .str(String(decoding: data, as: UTF8.self))
@@ -412,7 +431,7 @@ final class FilmLabSession {
       if let fl = v.filmLab, let data = try? JSONEncoder().encode(fl) {
         entry["filmLab"] = .str(String(decoding: data, as: UTF8.self))
       }
-      o[k] = .obj(entry) }; for (k, t) in r.removed { o[k] = .obj(["deletedAt": .num(Double(t)), "updatedAt": .num(Double(t))]) }; do { try Data(J.obj(["id": .str(r.id), "name": .str(r.name), "nameUpdatedAt": .num(Double(r.nameUpdatedAt)), "updatedAt": .num(Double(r.updatedAt)), "photos": .obj(o)]).text.utf8).write(to: URL(fileURLWithPath: Model.dir("d/s/\(r.id).json")), options: .atomic) } catch { say("Your edits could not be saved: " + error.localizedDescription) } }
+      r.seen[k]?.write(to: &entry); o[k] = .obj(entry) }; for (k, t) in r.removed { o[k] = .obj(["deletedAt": .num(Double(t)), "updatedAt": .num(Double(t))]) }; do { try Data(J.obj(["id": .str(r.id), "name": .str(r.name), "nameUpdatedAt": .num(Double(r.nameUpdatedAt)), "updatedAt": .num(Double(r.updatedAt)), "films": .obj(r.filmObj), "filmsUpdatedAt": .num(Double(r.filmNamesAt)), "photos": .obj(o)]).text.utf8).write(to: URL(fileURLWithPath: Model.dir("d/s/\(r.id).json")), options: .atomic) } catch { say("Your edits could not be saved: " + error.localizedDescription) } }
   @MainActor func saveVersion(_ p: Photo, name: String) async throws {
     guard !editingFilm, let id = p.eid, let snap = await engine.snap([id])[id],
           !editingFilm, !p.roll.gone else { throw Fail("Finish editing before saving a version.") }
@@ -431,7 +450,7 @@ final class FilmLabSession {
     await save(p.roll)
   }
   func rename(_ r: Roll, _ n: String) { let t = n.trimmingCharacters(in: .whitespacesAndNewlines); if !t.isEmpty { r.name = String(t.prefix(60)); r.nameUpdatedAt = max(r.nameUpdatedAt + 1, Int64(Date().timeIntervalSince1970 * 1000)); r.updatedAt = max(r.updatedAt, r.nameUpdatedAt); writeLocalMetadata(r); pushRollToServer(r) } }
-  func delete(_ r: Roll) { pauseDownloads(r); r.gone = true; if path.contains(.roll(r)) { path = [] }; if current?.roll == r { current = nil }; for p in r.photos { if let i = p.eid { engine.remove(i); byID[i] = nil }; GPU.shared?.drop(p.id) }; rolls.removeAll { $0 == r }; for d in ["s/\(r.id).json", "raw/\(r.id)", "c/\(r.id)", "out/\(r.id)", "p/\(r.id).json", "p/\(r.id)-v2.json"] { try? FileManager.default.removeItem(atPath: Model.dir("d/" + d)) } }
+  func delete(_ r: Roll) { pauseDownloads(r); r.gone = true; if path.contains(.roll(r)) { path = [] }; if current?.roll == r { current = nil }; for p in r.photos { if let i = p.eid { engine.remove(i); byID[i] = nil }; GPU.shared?.drop(p.id) }; rolls.removeAll { $0 == r }; for d in ["s/\(r.id).json", "raw/\(r.id)", "c/\(r.id)", "out/\(r.id)", "p/\(r.id).json", "p/\(r.id)-v2.json", "p/\(r.id)-v3.json"] { try? FileManager.default.removeItem(atPath: Model.dir("d/" + d)) } }
   /// takes a photo off this device
   func discard(_ p: Photo) { let r = p.roll; if current == p { let k = r.photos.firstIndex(of: p) ?? 0, l = r.photos.count > 1 ? r.photos[k + 1 < r.photos.count ? k + 1 : k - 1] : nil; current = l; if l == nil, path.last == .editor(r) { path.removeLast() } }; if let i = p.eid { engine.remove(i); byID[i] = nil }; changed.remove(p); r.photos.removeAll { $0 == p }; GPU.shared?.drop(p.id); try? FileManager.default.removeItem(atPath: p.src.file); for e in ["json", "s", "t", "jpg", "film1", "film2"] { try? FileManager.default.removeItem(atPath: p.src.cache + "." + e) } }
   func remove(_ p: Photo) { let r = p.roll; if r.photos.count <= 1, r.ghosts.isEmpty { return deleteEverywhere(r) }; discard(p); r.removed[p.name] = max(Model.stamp, (r.saved[p.name]?.updatedAt ?? 0) + 1); r.saved[p.name] = nil; r.updatedAt = Model.stamp; tally(r); writeLocalMetadata(r); pushRollToServer(r) }
@@ -456,7 +475,9 @@ extension Notification.Name { static let redraw = Notification.Name("redraw"), t
 extension Obj { func only(_ l: [String]) -> Obj { var o = Obj(); for k in l { o[k] = self[k] }; return o }
   /// quick check that nothing changed: same text
   func same(_ o: Obj) -> Bool { J.obj(self).text == J.obj(o).text } }
-extension UIImage { convenience init?(pixels p: Pixels, rot: Int = 0) { guard let c = CGImage.rgbx(p.a, p.w, p.h, 8, CGColorSpace(name: CGColorSpace.sRGB)!) else { return nil }; self.init(cgImage: c, scale: 1, orientation: [.up, .right, .down, .left][rot & 3]) } }
+extension UIImage { /// turned for real, for readers that do not look at the note in the file
+  var level: UIImage { if imageOrientation == .up { return self }; let f = UIGraphicsImageRendererFormat(); f.scale = 1; f.opaque = true; return UIGraphicsImageRenderer(size: size, format: f).image { _ in draw(in: CGRect(origin: .zero, size: size)) } }
+  convenience init?(pixels p: Pixels, rot: Int = 0) { guard let c = CGImage.rgbx(p.a, p.w, p.h, 8, CGColorSpace(name: CGColorSpace.sRGB)!) else { return nil }; self.init(cgImage: c, scale: 1, orientation: [.up, .right, .down, .left][rot & 3]) } }
 /// While something is being loaded, converted, downloaded or written, keeps the app alive behind other apps via silent audio.
 final class Keeper { static let shared = Keeper(); private var on = Set<String>(), quiet: AVAudioPlayer?
   func work(_ k: String, _ b: Bool) {

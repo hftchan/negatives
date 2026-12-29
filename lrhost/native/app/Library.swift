@@ -24,7 +24,7 @@ struct RollCard: View { let roll: Roll
     let n = roll.totalCount
     if roll.photos.isEmpty && !roll.ghosts.isEmpty { return "\(n) photo\(n == 1 ? "" : "s") · on the mini PC" }
     if !roll.ghosts.isEmpty { return "\(roll.photos.count) of \(n) on this device" }
-    return "\(n) photo" + (n == 1 ? "" : "s") + (roll.done == 0 ? "" : roll.done == n ? " · all converted" : " · \(roll.done) converted")
+    return "\(n) photo" + (n == 1 ? "" : "s") + (roll.films.count > 1 ? " · \(roll.films.count) films" : "") + (roll.done == 0 ? "" : roll.done == n ? " · all converted" : " · \(roll.done) converted")
   }
   @ViewBuilder private var mosaic: some View { let p = Array(roll.photos.prefix(4)), n = min(4, roll.totalCount); if n == 4 { VStack(spacing: 2) { ForEach(0..<2, id: \.self) { y in HStack(spacing: 2) { ForEach(0..<2, id: \.self) { x in tile(p, 2 * y + x) } } } } } else if n > 0 { tile(p, 0) } else { Image(systemName: "film").font(.largeTitle).foregroundStyle(.tertiary) } } }
 extension RollCard {
@@ -33,15 +33,15 @@ extension RollCard {
   }
 }
 /// A photo whose original is still on the mini PC: rough-positive contact-sheet preview
-struct GhostThumb: View { let roll: Roll, name: String; var badge = false; var selected: Bool? = nil
+struct GhostThumb: View { let roll: Roll, name: String; var mark = Mark.none; var badge = false; var selected: Bool? = nil
   var body: some View {
     Color.card.overlay {
       if let d = roll.previews[name], let im = UIImage(data: d) {
-        Image(uiImage: im).resizable().interpolation(.high).scaledToFill().rotationEffect(.degrees(Double(roll.saved[name]?.rot ?? 0) * 90))
+        Image(uiImage: im).resizable().interpolation(.high).scaledToFill().rotationEffect(.degrees(Double((roll.saved[name]?.rot ?? 0) - (roll.previewRot[name] ?? 0) + roll.turns * 0) * 90))
       } else { Image(systemName: "photo").foregroundStyle(.tertiary) }
     }.clipped().overlay {
       if selected == true { Color.black.opacity(0.35) }
-    }.overlay(alignment: .bottomTrailing) {
+    }.overlay(alignment: .bottomLeading) { MarkBadge(mark: mark) }.overlay(alignment: .bottomTrailing) {
       if let on = selected {
         Image(systemName: on ? "checkmark.circle.fill" : "circle")
           .symbolRenderingMode(.palette)
@@ -96,12 +96,14 @@ struct AddressView: View { @Environment(Model.self) private var m; @State privat
     } }.padding(28).frame(maxWidth: 460) }
   private func go() { bad = !m.setServer(a); if !bad { on = false } } }
 /// The photos of one roll
-struct RollView: View { let roll: Roll; @Environment(Model.self) private var m; @Environment(\.dismiss) private var dismiss; @State private var selecting = false; @State private var picked = Set<Photo>(); @State private var pickedGhosts = Set<String>(); @State private var renaming = false; @State private var name = ""; @State private var deleting = false
+struct RollView: View { let roll: Roll; @Environment(Model.self) private var m; @Environment(\.dismiss) private var dismiss; @State private var selecting = false; @State private var picked = Set<Photo>(); @State private var pickedGhosts = Set<String>(); @State private var renaming = false; @State private var name = ""; @State private var deleting = false; @State private var show = GridFilter.all; @State private var naming: FilmPart?
   private let columns = [GridItem(.adaptive(minimum: 112), spacing: 3)]; private var chosen: [Photo] { selecting ? roll.photos.filter(picked.contains) : roll.photos }
   private var downloadableGhosts: [String] { roll.ghosts.filter(roll.cloud.contains) }
   private var totalSelected: Int { picked.count + pickedGhosts.count }
   private var allSelectableCount: Int { roll.photos.count + downloadableGhosts.count }
-  var body: some View { ScrollView { LazyVGrid(columns: columns, spacing: 3) { ForEach(roll.photos) { p in cell(p) }; ForEach(roll.ghosts, id: \.self) { ghost($0) } }.padding(.bottom, 12)
+  var body: some View { ScrollView { LazyVGrid(columns: columns, spacing: 3) { ForEach(roll.films) { f in let l = shown(f.names)
+        if !l.isEmpty { Section { ForEach(l, id: \.self) { n in if let p = roll.here[n] { cell(p) } else { ghost(n) } } } header: { if roll.films.count > 1 || f.named { filmHeader(f) } } } } }.padding(.bottom, 12)
+      if show != .all, roll.films.allSatisfy({ shown($0.names).isEmpty }) { ContentUnavailableView(show == .edited ? "No Edited Photos" : "Every Photo Is Edited", systemImage: "slider.horizontal.3").padding(.vertical, 40) }
       if m.downloadingRolls.contains(roll.id) {
         let total = max(1, roll.downloadBatchTotal > 0 ? roll.downloadBatchTotal : roll.totalCount)
         let done = roll.downloadBatchTotal > 0 ? min(roll.downloadBatchDone, total) : roll.photos.count
@@ -128,8 +130,9 @@ struct RollView: View { let roll: Roll; @Environment(Model.self) private var m; 
       }
       Text(footer).font(.footnote).foregroundStyle(.secondary).padding(.bottom, 24) }
       .navigationTitle(selecting ? (totalSelected == 0 ? "Select Photos" : "\(totalSelected) Selected") : roll.name).navigationBarTitleDisplayMode(.inline).navigationBarBackButtonHidden(selecting)
-      .toolbar { if selecting { ToolbarItem(placement: .topBarLeading) { Button(totalSelected == allSelectableCount && allSelectableCount > 0 ? "None" : "All") { if totalSelected == allSelectableCount { picked = []; pickedGhosts = [] } else { picked = Set(roll.photos); pickedGhosts = Set(downloadableGhosts) } } }; ToolbarItem(placement: .topBarTrailing) { Button("Done") { leave() }.bold() } } else { ToolbarItemGroup(placement: .topBarTrailing) { AddMenu(roll: roll) { Label("Add Photos", systemImage: "plus") }; Menu { Button("Select", systemImage: "checkmark.circle") { selecting = true }; Button("Rename", systemImage: "pencil") { name = roll.name; renaming = true }; Button("Rotate All", systemImage: "rotate.right") { m.rotate(roll.photos) }; Menu("Analyse Roll", systemImage: "waveform.badge.magnifyingglass") { Button("Sensor Dust and Exposure", systemImage: "cpu") { m.runRollAnalysis(roll, engine: "native") }; Divider(); Button("Ask Neon", systemImage: "sparkles") { m.runRollAnalysis(roll, engine: "neon") }; Button("Ask Astra", systemImage: "wand.and.stars") { m.runRollAnalysis(roll, engine: "astra") }; Button("Ask Opus", systemImage: "brain") { m.runRollAnalysis(roll, engine: "opus") }; Divider(); Button("Show Result", systemImage: "doc.text.magnifyingglass") { m.showAnalysis(roll) } }.disabled(!m.canSync); Divider(); Button("Delete Roll", systemImage: "trash", role: .destructive) { deleting = true } } label: { Label("More", systemImage: "ellipsis.circle") } } } }
+      .toolbar { if selecting { ToolbarItem(placement: .topBarLeading) { Button(totalSelected == allSelectableCount && allSelectableCount > 0 ? "None" : "All") { if totalSelected == allSelectableCount { picked = []; pickedGhosts = [] } else { picked = Set(roll.photos); pickedGhosts = Set(downloadableGhosts) } } }; ToolbarItem(placement: .topBarTrailing) { Button("Done") { leave() }.bold() } } else { ToolbarItemGroup(placement: .topBarTrailing) { AddMenu(roll: roll) { Label("Add Photos", systemImage: "plus") }; Menu { Button("Select", systemImage: "checkmark.circle") { selecting = true }; Button("Rename", systemImage: "pencil") { name = roll.name; renaming = true }; Button("Rotate All", systemImage: "rotate.right") { m.rotate(roll.photos) }; Button("Turn All Upright", systemImage: "wand.and.rays") { m.autoRotate(roll.photos) }.disabled(roll.photos.isEmpty); Picker("Show", selection: $show) { ForEach(GridFilter.allCases) { Text($0.rawValue).tag($0) } }.pickerStyle(.inline); Menu("Analyse Roll", systemImage: "waveform.badge.magnifyingglass") { Button("Sensor Dust and Exposure", systemImage: "cpu") { m.runRollAnalysis(roll, engine: "native") }; Divider(); Button("Ask Neon", systemImage: "sparkles") { m.runRollAnalysis(roll, engine: "neon") }; Button("Ask Astra", systemImage: "wand.and.stars") { m.runRollAnalysis(roll, engine: "astra") }; Button("Ask Opus", systemImage: "brain") { m.runRollAnalysis(roll, engine: "opus") }; Divider(); Button("Show Result", systemImage: "doc.text.magnifyingglass") { m.showAnalysis(roll) } }.disabled(!m.canSync); Divider(); Button("Delete Roll", systemImage: "trash", role: .destructive) { deleting = true } } label: { Label("More", systemImage: "ellipsis.circle") } } } }
       .alert("Rename Roll", isPresented: $renaming) { TextField("Name", text: $name); Button("Cancel", role: .cancel) {}; Button("Rename") { m.rename(roll, name) } }
+      .alert("Name This Film", isPresented: Binding(get: { naming != nil }, set: { if !$0 { naming = nil } })) { TextField("Film", text: $name); Button("Cancel", role: .cancel) {}; Button("Save") { if let f = naming { m.nameFilm(roll, f.id, name) } } } message: { Text("For example the film and where you used it.") }
       .confirmationDialog(selecting ? "Delete \(picked.count) photo\(picked.count == 1 ? "" : "s")?" : "Delete “\(roll.name)”?", isPresented: $deleting, titleVisibility: .visible) { Button("Delete", role: .destructive) { withAnimation { if selecting { chosen.forEach(m.remove); leave() } else { m.deleteEverywhere(roll) } } }; if !selecting, !roll.photos.isEmpty, !roll.cloud.isEmpty { Button("Remove Downloads Only") { withAnimation { m.removeDownloads(roll) } } } } message: { Text(DeleteText.of(m)) }
       .safeAreaInset(edge: .bottom) {
         VStack(spacing: 6) {
@@ -168,7 +171,8 @@ struct RollView: View { let roll: Roll; @Environment(Model.self) private var m; 
       }
       .onReceive(NotificationCenter.default.publisher(for: .tool)) { if $0.object as? String == "select" { selecting = true; picked = Set(roll.photos.prefix(3)) } else { leave() } }
       .onAppear { m.current = nil; m.open(roll); m.syncIfOld() }.onChange(of: m.phase) { m.open(roll) } }
-  private var footer: String { roll.photos.isEmpty && !roll.ghosts.isEmpty ? "" : roll.coming > 0 ? "Adding \(roll.coming)…" : "\(roll.photos.count) photo\(roll.photos.count == 1 ? "" : "s")" + (roll.done > 0 ? ", \(roll.done) converted" : "") }
+  private var footer: String { roll.photos.isEmpty && !roll.ghosts.isEmpty ? "" : roll.coming > 0 ? "Adding \(roll.coming)…" : "\(roll.photos.count) photo\(roll.photos.count == 1 ? "" : "s")" + (roll.done > 0 ? ", \(roll.done) converted" : "") + (untouched > 0 && untouched < roll.films.reduce(0) { $0 + $1.names.count } ? ", \(untouched) not edited" : "") }
+  private var untouched: Int { roll.films.reduce(0) { $0 + $1.names.filter { !mark($0).touched }.count } }
   private var cannotConvert: Bool { chosen.isEmpty || m.phase != .ready || roll.coming > 0 || (!selecting && m.downloadingRolls.contains(roll.id)) }
   private func ghost(_ name: String) -> some View {
     let on = pickedGhosts.contains(name)
@@ -180,15 +184,25 @@ struct RollView: View { let roll: Roll; @Environment(Model.self) private var m; 
         m.fetchOriginals(roll, first: name)
       }
     } label: {
-      GhostThumb(roll: roll, name: name, badge: true, selected: selecting ? on : nil).aspectRatio(1, contentMode: .fit)
+      GhostThumb(roll: roll, name: name, mark: mark(name), badge: true, selected: selecting ? on : nil).aspectRatio(1, contentMode: .fit)
     }
       .buttonStyle(.plain).contentShape(Rectangle()).disabled(!roll.cloud.contains(name))
-      .accessibilityLabel((name as NSString).deletingPathExtension + ", not downloaded").accessibilityIdentifier("ghost")
+      .accessibilityLabel((name as NSString).deletingPathExtension + ", not downloaded" + MarkBadge.words(mark(name))).accessibilityIdentifier("ghost")
   }
+  private func mark(_ n: String) -> Mark { if let p = roll.here[n] { return p.mark }; _ = roll.turns; return m.ghostMark(roll, n) }
+  private func shown(_ l: [String]) -> [String] { show == .all ? l : l.filter { mark($0).touched == (show == .edited) } }
+  /// the line above each film of the roll
+  private func filmHeader(_ f: FilmPart) -> some View { let photos = f.names.compactMap { roll.here[$0] }
+    return HStack(alignment: .firstTextBaseline, spacing: 8) { VStack(alignment: .leading, spacing: 1) { Text(f.title).font(.headline); Text(f.detail).font(.footnote).foregroundStyle(.secondary) }.accessibilityElement(children: .combine).accessibilityAddTraits(.isHeader); Spacer()
+      Menu { Button("Name This Film", systemImage: "pencil") { name = f.named ? f.title : ""; naming = f }
+        Button("Convert This Film", systemImage: "wand.and.stars") { convert(photos) }.disabled(photos.isEmpty || m.phase != .ready || roll.coming > 0)
+        Button("Select These", systemImage: "checkmark.circle") { selecting = true; picked = Set(photos); pickedGhosts = Set(f.names.filter { roll.here[$0] == nil && roll.cloud.contains($0) }) }
+        if f.id != roll.films.first?.id { Button("Join With the Film Before", systemImage: "arrow.triangle.merge") { m.joinFilm(roll, f.id) } } } label: { Image(systemName: "ellipsis").frame(width: 44, height: 30).contentShape(Rectangle()) }.accessibilityLabel("Options for " + f.title) }
+      .padding(.horizontal, 12).padding(.top, 16).padding(.bottom, 6) }
   private func leave() { selecting = false; picked = []; pickedGhosts = [] }
   private func convert(_ l: [Photo]) { guard let f = l.first else { return }; m.edit(f); m.convert(l, active: f) }
-  private func cell(_ p: Photo) -> some View { let on = picked.contains(p); return Button { if selecting { if on { picked.remove(p) } else { picked.insert(p) } } else { m.edit(p) } } label: { Thumb(photo: p).aspectRatio(1, contentMode: .fit).overlay { if selecting, on { Color.black.opacity(0.35) } }.overlay(alignment: .bottomTrailing) { if selecting { Image(systemName: on ? "checkmark.circle.fill" : "circle").symbolRenderingMode(.palette).foregroundStyle(on ? .black : .white, on ? .film : .clear).font(.title3).shadow(radius: 2).padding(6) } else if p.done { Image(systemName: "checkmark").font(.system(size: 9, weight: .black)).foregroundStyle(.black).padding(4).background(.film, in: Circle()).padding(6) } } }.buttonStyle(.plain).contentShape(Rectangle()).accessibilityLabel(p.title + (p.done ? ", converted" : "")).accessibilityIdentifier("photo")
-      .contextMenu { Button("Convert", systemImage: "wand.and.stars") { convert([p]) }.disabled(p.eid == nil); Button("Rotate", systemImage: "rotate.right") { m.rotate([p]) }; Button("Export…", systemImage: "square.and.arrow.up") { m.choosing = [p] }.disabled(p.eid == nil); Divider(); Button("Delete", systemImage: "trash", role: .destructive) { withAnimation { m.remove(p) } } } preview: { if let t = p.thumb { Image(uiImage: t).resizable().scaledToFit().frame(width: 320) } } } }
+  private func cell(_ p: Photo) -> some View { let on = picked.contains(p); return Button { if selecting { if on { picked.remove(p) } else { picked.insert(p) } } else { m.edit(p) } } label: { Thumb(photo: p).aspectRatio(1, contentMode: .fit).overlay { if selecting, on { Color.black.opacity(0.35) } }.overlay(alignment: .bottomTrailing) { if selecting { Image(systemName: on ? "checkmark.circle.fill" : "circle").symbolRenderingMode(.palette).foregroundStyle(on ? .black : .white, on ? .film : .clear).font(.title3).shadow(radius: 2).padding(6) } }.overlay(alignment: .bottomLeading) { MarkBadge(mark: p.mark) } }.buttonStyle(.plain).contentShape(Rectangle()).accessibilityLabel(p.title + MarkBadge.words(p.mark)).accessibilityIdentifier("photo")
+      .contextMenu { Button("Convert", systemImage: "wand.and.stars") { convert([p]) }.disabled(p.eid == nil); Button("Rotate", systemImage: "rotate.right") { m.rotate([p]) }; Button("Turn Upright", systemImage: "wand.and.rays") { m.autoRotate([p]) }; if !roll.films.contains(where: { $0.id == p.name }) { Button("A New Film Starts Here", systemImage: "film") { m.startFilm(roll, at: p.name) } }; Button("Export…", systemImage: "square.and.arrow.up") { m.choosing = [p] }.disabled(p.eid == nil); Divider(); Button("Delete", systemImage: "trash", role: .destructive) { withAnimation { m.remove(p) } } } preview: { if let t = p.thumb { Image(uiImage: t).resizable().scaledToFit().frame(width: 320) } } } }
 extension Model { func edit(_ p: Photo) { current = p; if path.last != .editor(p.roll) { path.append(.editor(p.roll)) } } }
 struct BarLabel: LabelStyle { let short: Bool; @ViewBuilder func makeBody(configuration c: Configuration) -> some View { if short { c.icon } else { HStack(spacing: 7) { c.icon; c.title } } } }
 enum DeleteText { static func of(_ m: Model) -> String {

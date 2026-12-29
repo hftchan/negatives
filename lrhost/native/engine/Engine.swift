@@ -1,7 +1,7 @@
 // Runs the plug-in: its Lua on one thread, raw files and ImageMagick on others. Everything public is called from the main thread and answers there.
 import Foundation
 enum Event { case error(String), toast(String), progress(String), busy(Bool), select(Int), open(String), ask(J), window(J), update([J]), closeWindow, settings(Int, Obj), allow(Int, String) }
-struct Shot { let id: Int, info: Info, profile: Profile, neutral: [Double], rot: Int, w: Int, h: Int, thumb: Pic? }
+struct Shot { let id: Int, info: Info, profile: Profile, neutral: [Double], rot: Int, w: Int, h: Int, thumb: Pic?; /* white balance as shot: temperature, tint */ var wb = [0.0, 0] }
 /// where a photo's file and the small pictures made from it are
 struct Source: Hashable { let file: String, cache: String; var name: String { (file as NSString).lastPathComponent } }
 struct ExportNames {
@@ -35,7 +35,7 @@ private func hostCall(_ op: UnsafePointer<CChar>?, _ a: UnsafePointer<CChar>?, _
 private func normCam(_ s: String) -> String { String(s.lowercased().unicodeScalars.filter { ($0.value >= 97 && $0.value <= 122) || ($0.value >= 48 && $0.value <= 57) || $0.value == 43 }) }
 private func fnv64(_ d: Data) -> String { var h: UInt64 = 1469598103934665603; d.withUnsafeBytes { for b in $0 { h = (h ^ UInt64(b)) &* 1099511628211 } }; return String(format: "%016llx", h) }
 
-final class Engine { static let BIG: Int32 = 2200, SMALL: Int32 = 1100, THUMB: Int32 = 320, CV = 3
+final class Engine { static let BIG: Int32 = 2200, SMALL: Int32 = 1100, THUMB: Int32 = 480, CV = 3
   final class Photo { let name: String, src: Source, info: Info, prof: Profile, neutral: [Double]; var small: Pic?, settings = Obj(), rot: Int, gone = false; init(_ s: Source, _ i: Info, _ p: Profile, _ n: [Double], _ r: Int) { name = s.name; src = s; info = i; prof = p; neutral = n; rot = r } }
   private enum LookState { case loading, none, some(Look) }
   private final class CachedRaw { let path: String, h: OpaquePointer, info: Info, j: J; let lock = NSLock(); init(_ path: String, _ h: OpaquePointer, _ info: Info, _ j: J) { self.path = path; self.h = h; self.info = info; self.j = j }; deinit { nr_raw_close(h) } }
@@ -103,6 +103,7 @@ final class Engine { static let BIG: Int32 = 2200, SMALL: Int32 = 1100, THUMB: I
     }
   }
   /// Film Lab 2: measure one scan (film edge and densities). Kept in memory and next to the photo's other small files
+  func filmEdge(_ cache: String) -> [Double]? { filmScans.use { $0[cache + ".film"] }.map { let r = $0.edge.rect; return [Double(r.0), Double(r.1), Double(r.2), Double(r.3)] } }
   func scanFilm(_ id: Int) async throws -> (NFScan, Int32) {
     let (p, settings, _) = try await snapshot(id), b = box(settings), cropped = b != [0, 0, 1, 1]
     let key = p.src.cache + ".film" + (cropped ? String(format: "-%.3f-%.3f-%.3f-%.3f", b[0], b[1], b[2], b[3]) : "")
@@ -283,12 +284,15 @@ final class Engine { static let BIG: Int32 = 2200, SMALL: Int32 = 1100, THUMB: I
   private func read(_ s: Source) throws -> Read { let size = ((try? FileManager.default.attributesOfItem(atPath: s.file))?[.size] as? NSNumber)?.intValue ?? 0
     func camera(_ ex: J, _ i: Info) -> String { ex["unique"].string ?? i.make + " " + i.model }
     func camXYZ(_ j: J) -> [Double] { (j["cam_xyz"].array ?? []).compactMap(\.number) }
-    if let m = try? J(parse: Data(contentsOf: URL(fileURLWithPath: s.cache + ".json"))), m["v"].int == Engine.CV, m["size"].int == size, let t = readPic(s.cache + ".t", m["thumb"]) { let i = Info(m["i"]); return Read(info: i, ex: m["ex"], prof: try profile(camera(m["ex"], i), camXYZ: camXYZ(m["i"])), small: nil, thumb: t) }
+    if let m = try? J(parse: Data(contentsOf: URL(fileURLWithPath: s.cache + ".json"))), m["v"].int == Engine.CV, m["size"].int == size, var t = readPic(s.cache + ".t", m["thumb"]) {
+      // a smaller one from an earlier version: made again from the cached preview, without reading the raw file
+      if max(t.w, t.h) < Int(Engine.THUMB), let a = readPic(s.cache + ".s", m["small"]), max(a.w, a.h) > Int(Engine.THUMB), let b = try? picShrink(a, Engine.THUMB), var o = m.object, (try? b.writeCache(to: URL(fileURLWithPath: s.cache + ".t"))) != nil { o["thumb"] = .arr([J(b.w), J(b.h)]); try? Data(J.obj(o).text.utf8).write(to: URL(fileURLWithPath: s.cache + ".json"), options: .atomic); t = b }
+      let i = Info(m["i"]); return Read(info: i, ex: m["ex"], prof: try profile(camera(m["ex"], i), camXYZ: camXYZ(m["i"])), small: nil, thumb: t) }
     return try withRaw(s.file) { r, j in let ex = exifCamera(s.file), p = try profile(camera(ex, r.info), camXYZ: camXYZ(j)), a = try shrink(r.h, r.info, Engine.SMALL), t = try picShrink(a, Engine.THUMB); try? FileManager.default.createDirectory(atPath: (s.cache as NSString).deletingLastPathComponent, withIntermediateDirectories: true); let u = { (e: String) in URL(fileURLWithPath: s.cache + e) }; let meta = Data(J.obj(["v": J(Engine.CV), "size": J(size), "ex": ex, "i": j, "small": .arr([J(a.w), J(a.h)]), "thumb": .arr([J(t.w), J(t.h)])]).text.utf8); do { try t.writeCache(to: u(".t")); try meta.write(to: u(".json"), options: .atomic) } catch {}; self.io.add { if FileManager.default.fileExists(atPath: s.file) { try? a.writeCache(to: u(".s")) } }; return Read(info: r.info, ex: ex, prof: p, small: a, thumb: t) } }
   // MARK: photos
   func add(_ s: Source, rot: Int?, snap: String?) async throws -> Shot { let r = try await raw.run { try self.read(s) }; return try await on { [self] in let i = r.info, n = i.neutral, tt = xy2tt(r.prof.neutral2xy(n)), p = Photo(s, i, r.prof, n, rot ?? [3: 2, 5: 3, 6: 1][i.flip] ?? 0), f = { (v: Double) in J.num((v + 0.5).rounded(.down)) }; p.small = r.small; photos.append(p)
       let id = Int(try eval("return tostring(LR.add(" + J.obj(["name": .str(p.name), "width": J(i.crop[2]), "height": J(i.crop[3]), "make": .str(r.ex["make"].string ?? i.make), "model": .str(r.ex["model"].string ?? i.model), "iso": .num(i.iso), "aperture": .num(i.aperture), "shutter": .num(i.shutter), "focal": .num(i.focal), "lens": .str(i.lens), "temperature": f(tt[0]), "tint": f(tt[1])]).lua + "))")) ?? photos.count
-      if r.small != nil { _ = small(id) }; if let t = snap { _ = try eval("LR.unsnap(\(id)," + J.luaString(t) + ")") }; return Shot(id: id, info: i, profile: r.prof, neutral: n, rot: p.rot, w: i.crop[2], h: i.crop[3], thumb: r.thumb) } }
+      if r.small != nil { _ = small(id) }; if let t = snap { _ = try eval("LR.unsnap(\(id)," + J.luaString(t) + ")") }; return Shot(id: id, info: i, profile: r.prof, neutral: n, rot: p.rot, w: i.crop[2], h: i.crop[3], thumb: r.thumb, wb: tt.map { ($0 + 0.5).rounded(.down) }) } }
   func pixels(_ s: Source) async throws -> Pic { try await raw.run(urgent: true) { try self.withRaw(s.file) { r, _ in try self.shrink(r.h, r.info, Engine.BIG) } } }
   func select(_ ids: [Int], active: Int) async { _ = try? await on { _ = try self.eval("LR.select{\(ids.map(String.init).joined(separator: ","))} LR.catalog.active=LR.catalog.photos[\(active)]") } }
   func snap(_ ids: [Int]) async -> [Int: String] { (try? await on { try Dictionary(uniqueKeysWithValues: ids.map { ($0, try self.eval("return LR.snap(\($0))")) }) }) ?? [:] }

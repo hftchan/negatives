@@ -308,8 +308,8 @@ struct EditorView: View {
                   Button { go(q) } label: {
                     Thumb(photo: q).frame(width: side, height: side).clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
                       .overlay { RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(q == p ? Color.film : .clear, lineWidth: 2) }
-                      .overlay(alignment: .bottomTrailing) { if q.done { Circle().fill(.film).frame(width: 6, height: 6).padding(5) } }
-                  }.buttonStyle(.plain).hoverEffect(.highlight).id(q.id).accessibilityLabel(q.title)
+                      .overlay(alignment: .bottomTrailing) { if q.mark.touched { Circle().fill(q.done ? .film : .white).frame(width: 6, height: 6).shadow(radius: 1).padding(5) } }
+                  }.buttonStyle(.plain).hoverEffect(.highlight).id(q.id).accessibilityLabel(q.title + MarkBadge.words(q.mark))
                     .contextMenu { Button("Pin for Comparison", systemImage: "pin") { pin(q) }.disabled(q.shot == nil) }
                 }
               }.padding(.horizontal, 10)

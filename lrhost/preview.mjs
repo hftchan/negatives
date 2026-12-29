@@ -1,5 +1,5 @@
 // Clean-room rough-positive contact-sheet thumbnail generator for synced film negatives.
-// Extracts the camera JPEG inside a RAW file, resizes to 320 px, and applies Beer-Lambert optical density
+// Extracts the camera JPEG inside a RAW file, resizes to 480 px, and applies Beer-Lambert optical density
 // inversion + smart film-holder border exclusion + RA-4 print curve so users can browse a positive contact
 // sheet before choosing which 30 MB RAW files to download.
 import fs from 'node:fs';
@@ -185,38 +185,36 @@ export function roughInvertRGB(w, h, rgb) {
   return out;
 }
 
-/** Generate (or load cached) rough-positive 320px JPEG contact-sheet thumbnail for a RAW file. */
-export async function positivePreview(rawFile, cacheDir, name) {
-  const userThumb = path.join(cacheDir, name + '.user.jpg');
-  if (fs.existsSync(userThumb)) return fs.promises.readFile(userThumb);
+/** The camera's own picture of a RAW file, 480 px, the way the sensor saw it: { w, h, rgb } */
+export async function embeddedPicture(rawFile) {
+  const jpeg = await extractEmbeddedJpeg(rawFile);
+  if (!jpeg) return null;
+  return parsePPM(await runMagick(['-define', 'jpeg:size=1000x1000', 'jpeg:-', '-thumbnail', '480x480>', '-colorspace', 'sRGB', '-depth', '8', 'ppm:-'], jpeg));
+}
 
-  const autoThumb = path.join(cacheDir, name + '.auto.jpg');
+export const autoThumb = (dir, name) => path.join(dir, name + '.auto2.jpg');
+export const userThumb = (dir, name) => path.join(dir, name + '.user.jpg');
+export async function saveJpeg({ w, h, rgb }, dir, name) {
+  const jpg = await runMagick(['ppm:-', '-strip', '-sampling-factor', '4:2:0', '-quality', '78', 'jpeg:-'], Buffer.concat([Buffer.from(`P6\n${w} ${h}\n255\n`, 'latin1'), rgb]));
+  if (!jpg || jpg.length < 200) return null;
+  await fs.promises.mkdir(dir, { recursive: true });
+  const to = autoThumb(dir, name), tmp = to + '.' + process.pid + Math.random().toString(36).slice(2) + '.tmp';
+  await fs.promises.writeFile(tmp, jpg);
+  await fs.promises.rename(tmp, to);
+  await fs.promises.rm(path.join(dir, name + '.auto.jpg'), { force: true }); // the smaller one of an earlier version
+  return jpg;
+}
+
+/** The automatic positive of a RAW file, from the cache or made now. positive: the native version, when this machine has it */
+export async function positivePreview(rawFile, cacheDir, name, positive) {
   const st = await fs.promises.stat(rawFile).catch(() => null);
-  if (!st || !st.isFile()) return null;
-
-  if (fs.existsSync(autoThumb)) {
-    const ast = await fs.promises.stat(autoThumb).catch(() => null);
-    if (ast && ast.mtimeMs >= st.mtimeMs && ast.size > 200) {
-      return fs.promises.readFile(autoThumb);
-    }
-  }
-
-  const embedded = await extractEmbeddedJpeg(rawFile);
-  if (!embedded) return null;
-
+  if (!st?.isFile()) return null;
+  const at = autoThumb(cacheDir, name), have = await fs.promises.stat(at).catch(() => null);
+  if (have && have.mtimeMs >= st.mtimeMs && have.size > 200) return fs.promises.readFile(at);
   try {
-    const ppmBuf = await runMagick(['jpeg:-', '-auto-orient', '-thumbnail', '320x320>', '-colorspace', 'sRGB', '-depth', '8', 'ppm:-'], embedded);
-    const parsed = parsePPM(ppmBuf);
-    if (!parsed) return null;
-    const inv = roughInvertRGB(parsed.w, parsed.h, parsed.rgb);
-    const header = Buffer.from(`P6\n${parsed.w} ${parsed.h}\n255\n`, 'latin1');
-    const jpg = await runMagick(['ppm:-', '-strip', '-quality', '76', 'jpeg:-'], Buffer.concat([header, inv]));
-    if (!jpg || jpg.length < 200) return null;
-    await fs.promises.mkdir(cacheDir, { recursive: true });
-    const tmp = autoThumb + '.' + process.pid + '.tmp';
-    await fs.promises.writeFile(tmp, jpg);
-    await fs.promises.rename(tmp, autoThumb);
-    return jpg;
+    let p = await positive?.(rawFile).catch(() => null);
+    if (!p) { p = await embeddedPicture(rawFile); if (p) p.rgb = roughInvertRGB(p.w, p.h, p.rgb); }
+    return p ? await saveJpeg(p, cacheDir, name) : null;
   } catch {
     return null;
   }

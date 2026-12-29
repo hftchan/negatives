@@ -356,8 +356,9 @@ enum SyncClient {
     guard code == 200 || code == 409 else { throw Fail(code == 0 ? unreachable : "\(name) could not be sent (\(code)).") }
   }
 
-  static func uploadThumb(rollId: String, name: String, jpeg: Data) async throws {
-    let path = "/sync/thumb?roll=\(enc(rollId))&name=\(enc(name))"
+  /// rot: how the photo was turned when this was drawn
+  static func uploadThumb(rollId: String, name: String, jpeg: Data, rot: Int) async throws {
+    let path = "/sync/thumb?roll=\(enc(rollId))&name=\(enc(name))&rot=\(rot & 3)"
     let (url, plain) = try address(path)
     if plain {
       _ = try await blocking {
@@ -494,6 +495,7 @@ extension Model {
       var entry: Obj = [
         "versions": .null, "filmLab": .null,
         "rot": J(v?.rot ?? 0),
+        "turned": .bool(r.turned.contains(name)),
         "snap": (v?.snap).map { .str($0) } ?? .null,
         "angle": .num(v?.framing.angle ?? 0),
         "stretch": .num(v?.framing.stretch ?? 0),
@@ -513,6 +515,8 @@ extension Model {
       "name": .str(r.name),
       "updatedAt": .num(Double(max(r.updatedAt, 1))),
       "nameUpdatedAt": .num(Double(r.nameUpdatedAt)),
+      "films": .obj(r.filmObj),
+      "filmsUpdatedAt": .num(Double(r.filmNamesAt)),
       "photos": .obj(photos),
     ]
   }
@@ -670,12 +674,13 @@ extension Model {
     r.updatedAt = max(r.updatedAt, Int64(remote["updatedAt"].number ?? 0))
     guard let photos = remote["photos"].object else { return changedAny }
 
-    var cloud = Set<String>(), needsReload: [(Photo, String, Int)] = []
+    var cloud = Set<String>(), needsReload: [(Photo, String, Int)] = [], learned = r.takeFilmNames(remote)
     let loaded = Dictionary(r.photos.map { ($0.name, $0) }, uniquingKeysWith: { a, _ in a })
     for name in photos.keys where !name.isEmpty && !name.hasPrefix(".") && !name.contains("/") && !name.contains("\\") {
       guard let v = photos[name] else { continue }
       if v["hasRaw"].bool == true { cloud.insert(name) }
       if let n = v["size"].number { r.sizes[name] = Int64(n) }
+      if r.seen[name, default: Seen()].take(Seen(v)) { learned = true; if let p = loaded[name], !p.own { redraw(p) } }
       let time = Int64(v["updatedAt"].number ?? 0), mine = r.saved[name]
       if let photo = loaded[name], hasPendingEdit(photo) { continue }
       if (v["deletedAt"].number ?? 0) > 0 {
@@ -695,6 +700,8 @@ extension Model {
       let versions = v["versions"].string.flatMap { try? JSONDecoder().decode([EditVersion].self, from: Data($0.utf8)) } ?? []
       let filmLab = v["filmLab"].string.flatMap { try? JSONDecoder().decode(FilmLab.Recipe.self, from: Data($0.utf8)) }
       r.saved[name] = (rot, snap, framing, versions, filmLab, time)
+      // apps from before 3.7 do not say whether you turned it: then any turn counts
+      if v["turned"].bool ?? (rot != 0) { r.turned.insert(name) } else { r.turned.remove(name) }
       changedAny = true
       if let p = loaded[name] {
         let before = p.rot
@@ -715,12 +722,13 @@ extension Model {
     if remote["partial"].bool == true { cloud.formUnion(r.cloud) } // only some photos were asked for
     if r.cloud != cloud { r.cloud = cloud }
     tally(r)
-    if changedAny { writeLocalMetadata(r) }
+    if learned { sortFilms(r) }
+    if learned || changedAny { upright(r); writeLocalMetadata(r) }
     if !needsReload.isEmpty {
       Task { @MainActor in
-        for (p, snap, rot) in needsReload {
+        for (p, snap, _) in needsReload {
           guard let id = p.eid, p.snap == snap, !self.hasPendingEdit(p) else { continue }
-          try? await self.engine.restoreEdit(id, snap, rotation: rot)
+          try? await self.engine.restoreEdit(id, snap, rotation: p.rot)
           self.redraw(p)
           if self.current === p { NotificationCenter.default.post(name: .redraw, object: p) }
         }
@@ -734,28 +742,47 @@ extension Model {
   func tally(_ r: Roll) {
     let here = Set(r.photos.map(\.name))
     let list = r.saved.keys.filter { !here.contains($0) }.sorted { $0.localizedStandardCompare($1) == .orderedAscending }
-    guard r.ghosts != list else { return }
-    if list.contains(where: { r.previews[$0] == nil }) { r.previewsTried = false }
-    r.ghosts = list
+    if r.ghosts != list { if list.contains(where: { r.previews[$0] == nil }) { r.previewsTried = false }; r.ghosts = list }
+    sortFilms(r)
   }
-  private func previewFile(_ r: Roll) -> URL { URL(fileURLWithPath: Model.dir("d/p/" + r.id + "-v2.json")) }
+  private func previewFile(_ r: Roll) -> URL { URL(fileURLWithPath: Model.dir("d/p/" + r.id + "-v3.json")) }
   func loadPreviews(_ r: Roll) {
     let file = previewFile(r)
     Task { @MainActor in
-      let found = await Task.detached { (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode([String: Data].self, from: $0) } }.value
-      if let found, r.previews.isEmpty { r.previews = found }
+      let found = await Task.detached { (try? Data(contentsOf: file)).flatMap { try? JSONDecoder().decode([String: Preview].self, from: $0) } }.value
+      if let found, r.previews.isEmpty { r.take(found) }
     }
   }
-  /// One small request for the whole roll: rough-positive 320px contact-sheet thumbnails (~12 KB each).
+  struct Preview: Codable { var jpg: Data?, tag: String?, rot: Int? }
+  private struct PreviewAnswer: Decodable { let photos: [String: Preview], more: Bool }
+  /// The small pictures this device does not have yet, some at a time: the automatic print, or your own edit from another device.
   @MainActor func fetchPreviews(_ r: Roll) async {
-    guard canSync, let (code, data) = try? await SyncClient.request(path: "/sync/previews?roll=" + enc(r.id) + "&invert=1", timeout: 120), code == 200,
-          let found = await Task.detached(operation: { try? JSONDecoder().decode([String: Data].self, from: data) }).value, !r.gone else { return }
-    r.previewsTried = true
-    r.previews = found
-    let file = previewFile(r)
-    try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
-    try? data.write(to: file, options: .atomic)
-    try? FileManager.default.removeItem(atPath: Model.dir("d/p/" + r.id + ".json"))
+    guard canSync else { return }
+    var got = false
+    for _ in 0..<60 {
+      let body = try? JSONEncoder().encode(["have": r.previewTags])
+      guard !r.gone, let (code, data) = try? await SyncClient.request(method: "POST", path: "/sync/previews?roll=" + enc(r.id) + "&invert=1", body: body ?? Data("{}".utf8), timeout: 120), code == 200 else { break }
+      let answer = await Task.detached { () -> PreviewAnswer? in
+        if let a = try? JSONDecoder().decode(PreviewAnswer.self, from: data) { return a }
+        return (try? JSONDecoder().decode([String: Data].self, from: data)).map { PreviewAnswer(photos: $0.mapValues { Preview(jpg: $0) }, more: false) } // a mini PC from before 3.7
+      }.value
+      guard let answer, !r.gone else { break }
+      r.previewsTried = true
+      if !answer.photos.isEmpty { r.take(answer.photos); got = true }
+      if !answer.more { break }
+    }
+    guard got, !r.gone else { return }
+    let file = previewFile(r), all = r.previews.reduce(into: [String: Preview]()) { $0[$1.key] = Preview(jpg: $1.value, tag: r.previewTags[$1.key], rot: r.previewRot[$1.key]) }
+    await Task.detached(priority: .utility) {
+      try? FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
+      if let d = try? JSONEncoder().encode(all) { try? d.write(to: file, options: .atomic) }
+    }.value
+    for e in [".json", "-v2.json"] { try? FileManager.default.removeItem(atPath: Model.dir("d/p/" + r.id + e)) }
+  }
+  /// another device changed a photo, or the mini PC finished its automatic prints: soon, and once for many
+  func refreshPreviews(_ r: Roll) {
+    r.refresh?.cancel()
+    r.refresh = Task { @MainActor in try? await Task.sleep(nanoseconds: 1_500_000_000); if !Task.isCancelled, !r.gone, !r.ghosts.isEmpty { await fetchPreviews(r) } }
   }
 
   func missing(_ r: Roll) -> [String] { r.ghosts.filter(r.cloud.contains) }
@@ -1026,7 +1053,7 @@ extension Model {
     guard canSync, let (code, data) = try? await SyncClient.request(path: "/sync/roll?id=" + enc(id) + some, timeout: 20),
           code == 200, let merged = try? J(parse: data), merged["id"].string == id else { return }
     if known == nil || merged["deletedAt"].number != nil { await syncAll(); return } // new and deleted rolls: the full sync knows what to do
-    if let known { applyMergedRoll(known, remote: merged) }
+    if let known { applyMergedRoll(known, remote: merged); refreshPreviews(known) }
   }
 
   // MARK: measurements of a roll

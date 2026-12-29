@@ -10,7 +10,8 @@ import path from 'node:path';
 import zlib from 'node:zlib';
 import { randomUUID, randomBytes, createHash, timingSafeEqual } from 'node:crypto';
 import { pack } from './pack.mjs';
-import { positivePreview } from './preview.mjs';
+import { positivePreview, autoThumb, userThumb } from './preview.mjs';
+import { orientation, ownLook } from './orient.mjs';
 
 const cfgPath = process.argv[2] || 'config.json';
 const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
@@ -184,6 +185,8 @@ function buildDcpPack() {
 const ROLL_RE = /^[A-Za-z0-9_-][A-Za-z0-9._-]{0,79}$/;
 const validName = n => typeof n === 'string' && n.length > 0 && n.length <= 180 && !n.startsWith('.') && !/[\/\\\0]/.test(n) && n !== '..';
 
+const readJSON = f => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return null; } };
+
 function rollPaths(id) {
   const dir = path.join(rollsDir, id);
   return { dir, meta: path.join(dir, 'meta.json'), rawDir: path.join(dir, 'raw'), thumbsDir: path.join(dir, 'thumbs') };
@@ -224,13 +227,18 @@ function writeRollMeta(id, obj) {
 function mergeRoll(id, incoming) {
   const before = readRollMeta(id);
   const cur = before || { id, name: incoming.name || id, updatedAt: 0, nameUpdatedAt: 0, photos: {} };
-  const { name, nameUpdatedAt, deletedAt, updatedAt } = cur;
+  const { name, nameUpdatedAt, deletedAt, updatedAt, filmsUpdatedAt } = cur;
   const changed = [];
   const inNameTs = Number(incoming.nameUpdatedAt ?? incoming.updatedAt ?? 0);
   const curNameTs = Number(cur.nameUpdatedAt ?? cur.updatedAt ?? 0);
   if (typeof incoming.name === 'string' && incoming.name.trim() && inNameTs > curNameTs) {
     cur.name = incoming.name.trim().slice(0, 80);
     cur.nameUpdatedAt = inNameTs;
+  }
+  // where you say a film starts and what it is called: { photo name: film name, '' for a start without a name, '-' for no start here }
+  if (incoming.films && typeof incoming.films === 'object' && Number(incoming.filmsUpdatedAt) > Number(cur.filmsUpdatedAt || 0)) {
+    cur.films = Object.fromEntries(Object.entries(incoming.films).filter(([n, t]) => validName(n) && typeof t === 'string').slice(0, 1000).map(([n, t]) => [n, t.trim().slice(0, 60)]));
+    cur.filmsUpdatedAt = Number(incoming.filmsUpdatedAt);
   }
   if (incoming.deletedAt && Number(incoming.deletedAt) >= Number(cur.updatedAt || 0)) {
     cur.deletedAt = Number(incoming.deletedAt);
@@ -249,6 +257,8 @@ function mergeRoll(id, incoming) {
       cur.photos[fname] = {
         ...prev,
         rot: Number.isFinite(p.rot) ? (p.rot & 3) : (prev?.rot ?? 0),
+        // turned by hand? Apps from before 3.7 do not say: then a new rotation means yes
+        turned: typeof p.turned === 'boolean' ? p.turned : prev?.turned || (Number.isFinite(p.rot) && (p.rot & 3) !== (prev?.rot ?? 0)) || undefined,
         snap: p.snap !== undefined ? p.snap : (prev?.snap ?? null),
         angle: Number.isFinite(p.angle) ? p.angle : (prev?.angle ?? 0),
         stretch: Number.isFinite(p.stretch) ? p.stretch : (prev?.stretch ?? 0),
@@ -262,8 +272,8 @@ function mergeRoll(id, incoming) {
     }
     if (inTs > maxTs) maxTs = inTs;
   }
-  cur.updatedAt = Math.max(maxTs, cur.nameUpdatedAt || 0, Number(incoming.updatedAt || 0), cur.deletedAt || 0);
-  const whole = !before || name !== cur.name || deletedAt !== cur.deletedAt;
+  cur.updatedAt = Math.max(maxTs, cur.nameUpdatedAt || 0, cur.filmsUpdatedAt || 0, Number(incoming.updatedAt || 0), cur.deletedAt || 0);
+  const whole = !before || name !== cur.name || deletedAt !== cur.deletedAt || filmsUpdatedAt !== cur.filmsUpdatedAt;
   if (whole || changed.length || updatedAt !== cur.updatedAt || nameUpdatedAt !== cur.nameUpdatedAt) {
     writeRollMeta(id, cur);
   }
@@ -293,6 +303,8 @@ function listAllRolls() {
 }
 
 const rolls = analysis({ cfg, rollPaths, broadcast: broadcastSync });
+const upright = orientation({ cfg, stateDir, rollsDir, rollPaths, broadcast: broadcastSync });
+upright.check();
 
 // The small picture a Fujifilm raw file carries inside its preview (about 9 KB): shows a roll before its originals are fetched
 const previews = new Map();
@@ -412,8 +424,8 @@ async function handle(q, s, isPublic) {
       const j = rolls.status(id);
       return j ? send(200, JSON.stringify(j), TY.json) : send(404, 'no analysis yet');
     }
-    if (u.pathname === '/sync/ping') return send(200, JSON.stringify({ ok: true, sync: true, sse: true, sensorcal: true, engines: ENGINES, rolls: listAllRolls().length }), TY.json);
-    if (u.pathname === '/sync/rolls') return send(200, JSON.stringify({ rolls: listAllRolls() }), TY.json);
+    if (u.pathname === '/sync/ping') return send(200, JSON.stringify({ ok: true, sync: true, sse: true, sensorcal: true, orient: upright.on, previews: 3, engines: ENGINES, rolls: listAllRolls().length }), TY.json);
+    if (u.pathname === '/sync/rolls') return send(200, JSON.stringify({ rolls: listAllRolls().map(upright.add) }), TY.json);
     if (u.pathname === '/sync/roll') {
       const id = u.searchParams.get('id') || '';
       if (!ROLL_RE.test(id)) return send(400, 'bad roll id');
@@ -422,11 +434,11 @@ async function handle(q, s, isPublic) {
         const { merged, changed, whole } = mergeRoll(id, incoming);
         // a retry or an echo is not news for the other devices
         if (whole || changed.length) broadcastSync({ type: 'roll', id, updatedAt: merged.updatedAt || Date.now(), sender: q.headers['x-client-id'] || '', ...(!whole && changed.length <= 40 && { photos: changed }) });
-        return send(200, JSON.stringify(u.searchParams.get('part') === '1' ? part(merged, Object.keys(incoming.photos || {})) : merged), TY.json);
+        return send(200, JSON.stringify(upright.add(u.searchParams.get('part') === '1' ? part(merged, Object.keys(incoming.photos || {})) : merged)), TY.json);
       }
       let m = readRollMeta(id);
       if (m && u.searchParams.has('photo')) m = part(m, u.searchParams.getAll('photo'));
-      return m ? send(200, JSON.stringify(m), TY.json) : send(404, 'no roll');
+      return m ? send(200, JSON.stringify(upright.add(m)), TY.json) : send(404, 'no roll');
     }
     if (u.pathname === '/sync/previews') {
       const id = u.searchParams.get('roll') || '';
@@ -434,13 +446,33 @@ async function handle(q, s, isPublic) {
       const invert = u.searchParams.get('invert') === '1';
       const { rawDir, thumbsDir } = rollPaths(id), out = {};
       const names = fs.existsSync(rawDir) ? fs.readdirSync(rawDir).filter(validName) : [];
+      const edits = readRollMeta(id)?.photos || {}, own = n => ownLook(edits[n]) && fs.existsSync(userThumb(thumbsDir, n));
+      if (q.method === 'POST') {
+        // the device says which pictures it has; it gets the others, some at a time. rot: how your own edit was turned when it was drawn
+        const { have = {} } = JSON.parse((await body(q, 4e6)).toString('utf8') || '{}'), rots = readJSON(path.join(thumbsDir, 'own.json')) || {}, tags = {}, need = [];
+        for (const n of names.sort()) {
+          const mine = own(n), st = fs.statSync(mine ? userThumb(thumbsDir, n) : autoThumb(thumbsDir, n), { throwIfNoEntry: false });
+          tags[n] = (mine ? 'u' : 'a') + Math.floor(st?.mtimeMs || 0);
+          if (have[n] !== tags[n]) need.push(n);
+        }
+        const now = need.slice(0, 48);
+        const worker = async () => {
+          for (let n; (n = now.shift());) {
+            const mine = tags[n][0] === 'u', b = mine ? await fs.promises.readFile(userThumb(thumbsDir, n)).catch(() => null) : await positivePreview(path.join(rawDir, n), thumbsDir, n, upright.positive).catch(() => null);
+            const st = fs.statSync(mine ? userThumb(thumbsDir, n) : autoThumb(thumbsDir, n), { throwIfNoEntry: false }), t = b || await preview(path.join(rawDir, n)).catch(() => null);
+            out[n] = { jpg: t ? t.toString('base64') : null, tag: tags[n][0] + Math.floor(st?.mtimeMs || 0), ...(mine && { rot: rots[n] ?? edits[n]?.rot ?? 0 }) };
+          }
+        };
+        await Promise.all([worker(), worker(), worker()]);
+        return send(200, JSON.stringify({ photos: out, more: need.length > 48 }), TY.json);
+      }
       if (invert) {
         let idx = 0;
         const worker = async () => {
           while (idx < names.length) {
             const n = names[idx++];
             const file = path.join(rawDir, n);
-            const t = (await positivePreview(file, thumbsDir, n).catch(() => null))
+            const t = (own(n) && await fs.promises.readFile(userThumb(thumbsDir, n)).catch(() => null)) || (await positivePreview(file, thumbsDir, n, upright.positive).catch(() => null))
               || (await preview(file).catch(() => null));
             if (t) out[n] = t.toString('base64');
           }
@@ -462,7 +494,8 @@ async function handle(q, s, isPublic) {
       if (b.length < 100 || b[0] !== 0xff || b[1] !== 0xd8) return send(400, 'bad jpeg');
       const { thumbsDir } = rollPaths(id);
       fs.mkdirSync(thumbsDir, { recursive: true });
-      const dest = path.join(thumbsDir, name + '.user.jpg');
+      const dest = userThumb(thumbsDir, name), list = path.join(thumbsDir, 'own.json');
+      if (/^[0-3]$/.test(u.searchParams.get('rot') || '')) fs.writeFileSync(list, JSON.stringify({ ...readJSON(list), [name]: Number(u.searchParams.get('rot')) }), { mode: 0o600 });
       const tmp = dest + '.' + randomUUID() + '.tmp';
       fs.writeFileSync(tmp, b, { mode: 0o600 });
       fs.renameSync(tmp, dest);
@@ -473,6 +506,7 @@ async function handle(q, s, isPublic) {
       if (!ROLL_RE.test(id)) return send(400, 'bad roll id');
       const { dir, meta, rawDir } = rollPaths(id);
       // The self-test's own roll leaves nothing behind
+      upright.forget(id);
       if (id === 'synctest') { fs.rmSync(dir, { recursive: true, force: true }); return send(200, JSON.stringify({ ok: true, deletedAt: Date.now() }), TY.json); }
       const cur = readRollMeta(id) || { id, name: id, photos: {} };
       const at = Date.now();
@@ -530,7 +564,8 @@ async function handle(q, s, isPublic) {
         m.photos[name].hasRaw = true;
         writeRollMeta(id, m);
         const { thumbsDir } = rollPaths(id);
-        positivePreview(dest, thumbsDir, name).catch(() => {});
+        if (upright.on) upright.check(id);
+        else positivePreview(dest, thumbsDir, name).catch(() => {});
         return send(200, JSON.stringify({ ok: true, size: bytes }), TY.json);
       }
       if (!fs.existsSync(dest)) return send(404, 'no raw');
@@ -618,6 +653,21 @@ async function handle(q, s, isPublic) {
       fs.writeFileSync(path.join(d, n), b);
       return send(200, 'ok');
     }
+    // The comparison site: many small files in one folder. Names with a hash never change, so they are kept
+    const site = /^\/files\/lab\/((?:[\w-][\w.-]*\/){0,2}[\w-][\w.-]*)$/.exec(u.pathname);
+    if (cfg.files && (u.pathname === '/files/lab' || u.pathname === '/files/lab/')) { s.writeHead(302, { location: (u.pathname.endsWith('/') ? '' : 'lab/') + 'index.html' }); return s.end(); }
+    if (site && cfg.files) {
+      const f = path.join(cfg.files, 'lab', site[1]), ext = site[1].split('.').pop().toLowerCase();
+      const type = { html: 'text/html; charset=utf-8', css: 'text/css; charset=utf-8', js: 'text/javascript; charset=utf-8', json: 'application/json; charset=utf-8', csv: 'text/csv; charset=utf-8', bin: 'application/octet-stream', wasm: 'application/wasm', webp: 'image/webp', avif: 'image/avif', jpg: 'image/jpeg', png: 'image/png', svg: 'image/svg+xml', mp4: 'video/mp4' }[ext];
+      if (!type || !fs.statSync(f, { throwIfNoEntry: false })?.isFile()) return send(404, 'not found');
+      s.setHeader('X-Content-Type-Options', 'nosniff');
+      s.setHeader('Access-Control-Allow-Origin', '*'); // its pages have no origin of their own (sandbox)
+      if (ext === 'html' || ext === 'svg') {
+        s.setHeader('Content-Security-Policy', "sandbox allow-scripts allow-downloads; default-src 'none'; img-src 'self' data: blob:; media-src 'self'; connect-src 'self'; font-src 'self'; worker-src 'self' blob:; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; base-uri 'none'; form-action 'none'");
+        s.setHeader('Referrer-Policy', 'no-referrer');
+      }
+      return streamFile(q, s, f, type, null, /\.[0-9a-f]{8,}\.\w+$/.test(site[1]) ? 'public, max-age=31536000, immutable' : 'no-cache');
+    }
     const m = /^\/files\/([\w.-]+)$/.exec(u.pathname);
     if (m && cfg.files && !m[1].startsWith('.')) {
       const f = path.join(cfg.files, m[1]);
@@ -645,11 +695,11 @@ async function handle(q, s, isPublic) {
   }
 }
 
-function streamFile(q, s, filePath, contentType, disposition) {
+function streamFile(q, s, filePath, contentType, disposition, cache = 'no-cache') {
   const st = fs.statSync(filePath);
   const size = st.size;
   q.socket?.setNoDelay?.(true);
-  const base = { 'content-type': contentType, 'accept-ranges': 'bytes', 'cache-control': 'no-cache' };
+  const base = { 'content-type': contentType, 'accept-ranges': 'bytes', 'cache-control': cache };
   if (disposition) base['content-disposition'] = disposition;
   const range = q.headers.range;
   if (range && /^bytes=\d*-\d*$/.test(range)) {

@@ -93,3 +93,4 @@ void nr_net_flush(void);
 #endif
 #include "film.h"
 #include "optics.h"
+#include "orient.h"

@@ -70,10 +70,11 @@ func rawQuality(_ s: Obj, best: Bool) -> Int32 { FilmPrint(settings: s).map { NR
 extension Info { /// cameras with the sensor the colours were tuned on
   var filmCamera: Int32 { ["X-T4", "X-T3", "X-T30", "X-T30 II", "X-PRO3", "X100V", "X-S10", "X-E4"].contains(model.uppercased().replacingOccurrences(of: "FUJIFILM ", with: "")) ? 1 : 0 } }
 /// learn the film from these scans, in the order they were taken, and make a print of each
-/// known: films learned before, for when there are only a few photos now
-func filmPrints(_ scans: [(NFScan, Int32)], known: [FilmPrint] = []) -> (prints: [FilmPrint], films: [Int]) {
+/// known: films learned before, for when there are only a few photos now. rolls: which roll of film each photo is on
+func filmPrints(_ scans: [(NFScan, Int32)], known: [FilmPrint] = []) -> (prints: [FilmPrint], rolls: [Int]) {
   var out = [NFPhoto](repeating: NFPhoto(), count: scans.count), film = [Int32](repeating: 0, count: scans.count); let old = known.compactMap(\.photo)
-  _ = nf_film_known(scans.map(\.0), scans.map(\.1), Int32(scans.count), old, Int32(old.count), &out, &film); return (out.map(FilmPrint.init), film.map(Int.init)) }
+  _ = nf_film_known(scans.map(\.0), scans.map(\.1), Int32(scans.count), old, Int32(old.count), &out, &film)
+  var roll = film; _ = nf_rolls(scans.map(\.0), film, Int32(scans.count), &roll); return (out.map(FilmPrint.init), roll.map(Int.init)) }
 /// one scan's film edge and densities, small enough to keep
 extension NFScan { var data: Data { withUnsafeBytes(of: self) { Data($0) } }
   init?(_ d: Data) { guard d.count == MemoryLayout<NFScan>.size else { return nil }; self.init(); _ = withUnsafeMutableBytes(of: &self) { d.copyBytes(to: $0) } } }
