@@ -92,7 +92,7 @@ fun FilmLabPanelView(photo: PhotoModel, state: NegativesAppState, modifier: Modi
                 }
             }
         }
-        if (print != null && tab != LabTab.CURVE) HistogramView(photo, state, isBW, Modifier.padding(start = 14.dp, end = 14.dp, top = 6.dp))
+        if (print != null && tab != LabTab.CURVE && tab != LabTab.REPAIR) HistogramView(photo, state, isBW, Modifier.padding(start = 14.dp, end = 14.dp, top = 6.dp))
 
         val scroll = rememberScrollState()
         LaunchedEffect(tab) { scroll.scrollTo(0); state.greyPick = false; state.dustTool = null; state.hairFrom = null; state.lightAt = null }
@@ -452,6 +452,13 @@ private fun DustByHand(photo: PhotoModel, state: NegativesAppState) {
                 shape = SegmentedButtonDefaults.itemShape(i, 3)) { Text(label) }
         }
     }
+    state.dustTool?.let { t ->
+        Text(when {
+            t == NegativesAppState.DustTool.DOT -> "Zoom in and tap the dust. Tap a ring to bring that spot back."
+            state.hairFrom == null -> "Zoom in and tap one end of the hair. For a curved hair, do it in pieces."
+            else -> "Now tap the other end."
+        }, style = MaterialTheme.typography.bodySmall)
+    }
     if (marks.list.isNotEmpty()) {
         Text(if (marks.list.size == 1) "1 mark removed" else "${marks.list.size} marks removed", style = MaterialTheme.typography.bodySmall)
         Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -459,14 +466,7 @@ private fun DustByHand(photo: PhotoModel, state: NegativesAppState) {
             OutlinedButton(onClick = { state.setDust(photo, DustMarks()) }) { Text("Bring All Back") }
         }
     }
-    state.dustTool?.let { t ->
-        Text(when {
-            t == NegativesAppState.DustTool.DOT -> "Zoom in and tap the dust. Tap a ring to bring that spot back."
-            state.hairFrom == null -> "Zoom in and tap one end of the hair. For a curved hair, do it in pieces."
-            else -> "Now tap the other end."
-        }, style = MaterialTheme.typography.bodySmall)
-        LabSlider("Size", state.dustSize, 5.0..40.0, 14.0) { v -> state.dustSize = v }
-    }
+    if (state.dustTool != null) LabSlider("Size", state.dustSize, 5.0..40.0, 14.0) { v -> state.dustSize = v }
 }
 
 @Composable
