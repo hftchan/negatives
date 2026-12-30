@@ -16,6 +16,7 @@ struct FilmLabPanel: View {
     case tone = "Tone"
     case color = "Color"
     case split = "Split"
+    case repair = "Repair"
     var id: String { rawValue }
   }
 
@@ -41,7 +42,7 @@ struct FilmLabPanel: View {
     VStack(spacing: 0) {
       Picker("", selection: $tab) {
         ForEach(Tab.allCases) { t in
-          if !(isBW && (t == .color || t == .split)) && !(print != nil && t == .split) {
+          if !(print == nil && t == .repair) && !(isBW && (t == .color || t == .split)) && !(print != nil && t == .split) {
             Text(t.rawValue).tag(t)
           }
         }
@@ -52,7 +53,9 @@ struct FilmLabPanel: View {
       .onChange(of: isBW) { _, bw in
         if bw && (tab == .color || tab == .split) { tab = .tone }
       }
-      .onChange(of: print != nil) { _, new in if new && tab == .split { tab = .color } }
+      .onChange(of: print != nil) { _, new in if new && tab == .split { tab = isBW ? .tone : .color }; if !new && tab == .repair { tab = .film } }
+      .onChange(of: photo.version) { _, _ in report = "" }
+      .onChange(of: photo.id) { _, _ in report = "" }
       .onDisappear { m.greyPick = false }
       .onReceive(NotificationCenter.default.publisher(for: .tool)) { if let t = ($0.object as? String).flatMap(Tab.init(rawValue:)) { tab = t } }
 
@@ -65,12 +68,15 @@ struct FilmLabPanel: View {
           case .tone: if print != nil { toneTab2 } else { toneTab }
           case .color: if print != nil { colorTab2 } else { colorTab }
           case .split: splitTab
+          case .repair: repairTab
           }
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 12)
       }
 
+      .id(tab)
+      .onChange(of: tab) { _, _ in m.greyPick = false }
       Divider().opacity(0.5)
 
       HStack(spacing: 10) {
@@ -141,7 +147,7 @@ struct FilmLabPanel: View {
       if q.old {
         VStack(alignment: .leading, spacing: 6) {
           Button { m.renewFilmLab() } label: { Label("Use New Colours", systemImage: "sparkles").frame(maxWidth: .infinity) }.buttonStyle(.borderedProminent).foregroundStyle(.black)
-          Text("Converted with an earlier version. The new one has truer dark colours, whiter whites and less colour cast. Your sliders stay.").font(.caption).foregroundStyle(.secondary)
+          Text("This edit uses the earlier tone controls. Update selected photos for the new highlight response. Your sliders stay.").font(.caption).foregroundStyle(.secondary)
         }
       }
       filmType
@@ -171,7 +177,8 @@ struct FilmLabPanel: View {
     slider("Exposure", .exposure, scale: 50)
     slider("Contrast", .contrast)
     Divider().opacity(0.4)
-    slider("Highlights", .highlights)
+    slider("Highlights", .highlights, left: "Recover", right: "Brighten")
+    if print?.old == true { Button("Update tone controls for this photo") { change { $0.renew() } }.buttonStyle(.bordered) }
     slider("Shadows", .shadows)
     slider("Whites", .whites, left: "Faded", right: "Bright")
     slider("Blacks", .blacks, left: "Deep", right: "Faded")
@@ -184,7 +191,56 @@ struct FilmLabPanel: View {
       slider("Shadow Toning", .shadowWarmth, left: "Cold", right: "Sepia")
       slider("Highlight Toning", .highlightWarmth, left: "Cold", right: "Sepia") }
   }
+  @State private var report = ""
+  @State private var checking = false
+  private func repairPicker(_ title: String, _ s: FilmPrint.Slider) -> some View {
+    VStack(alignment: .leading, spacing: 5) {
+      Text(title).font(.subheadline)
+      Picker(title, selection: bind(s, scale: 1)) {
+        Text("Off").tag(-1.0); Text("Auto").tag(0.0); Text("On").tag(1.0)
+      }.pickerStyle(.segmented)
+    }
+  }
+  private func inspectScan() {
+    guard let engine = m.engine, let info = photo.shot?.info else { return }
+    let file = photo.src.file, settings = photo.s, version = photo.version
+    let quality = fileQuality(settings, best: true, clean: ExportOptions.load().clean, period: info.period)
+    checking = true
+    Task { @MainActor in
+      defer { checking = false }
+      do {
+        let r = try await engine.raw.run {
+          try engine.withRaw(file) { h, _ -> NRScanReport in
+            var w: Int32 = 0, height: Int32 = 0, scale = [Float](repeating: 0, count: 3), out = NRScanReport()
+            guard nr_raw_full(h.h, quality, &w, &height, &scale) != nil, nr_raw_report(h.h, &out) != 0 else { throw Fail("Could not check this scan") }
+            return out
+          }
+        }
+        guard photo.version == version else { return }
+        report = "Sensor map • \(r.spots) spots, \(r.calibrated) pixels corrected\nThis frame • \(r.hot) isolated pixel candidates, \(r.dust) dust marks repaired" + (r.lens != 0 ? "\nLens fringes corrected" : "")
+      } catch { report = error.localizedDescription }
+    }
+  }
+  @ViewBuilder private var repairTab: some View {
+    if let info = photo.shot?.info, let q = print {
+      Label(info.model + (info.period == 6 ? " · X-Trans" : " · Bayer"), systemImage: "camera").font(.subheadline.bold())
+      repairPicker("Dust and hairs", .dust)
+      repairPicker("Lens colour fringes", .fringe)
+      Text("Auto follows Clean up film scans for X-Trans. On and Off override it. Zoom in to check repairs on the full scan. Dust removal protects detailed areas.").font(.caption).foregroundStyle(.secondary)
+      slider("Colour noise", .chroma, 0...100, unit: "%")
+      slider("Smooth grain", .grain, 0...100, unit: "%")
+      Text("Use Colour noise for coloured speckles. Leave Smooth grain at zero to keep the film texture.").font(.caption).foregroundStyle(.secondary)
+      if info.period == 6 {
+        LabSlider(title: "Scan Detail", value: Binding(get: { q.detail.rounded() }, set: { v in change { $0.detail = v } }), range: 0...100, defaultValue: FilmPrint.usualDetail, unit: "%")
+      }
+      Text(info.period == 2 && q.old ? "Update this conversion for automatic Bayer pixel repair." : "Isolated sensor pixels are checked during development. The roll map corrects recurring spots when available.").font(.caption).foregroundStyle(.secondary)
+      Button(checking ? "Checking…" : "Check this scan") { inspectScan() }.buttonStyle(.bordered).disabled(checking)
+      if !report.isEmpty { Text(report).font(.caption.monospacedDigit()) }
+      Button("Reset repairs") { change { $0[.dust] = 0; $0[.fringe] = 0; $0[.chroma] = 0; $0[.grain] = 0; $0.detail = FilmPrint.usualDetail } }
+    }
+  }
   @ViewBuilder private var colorTab2: some View {
+    HStack { Button("Neutral") { change { $0[.warmth] = 0 } }; Button("Warm +10") { change { $0[.warmth] = 0.1 } } }.buttonStyle(.bordered)
     slider("Warmth", .warmth, left: "Blue", right: "Yellow")
     slider("Tint", .tint, left: "Green", right: "Magenta")
     slider("Correct Light", .light, 0...100, unit: "%", left: "Keep the mood", right: "Neutral")

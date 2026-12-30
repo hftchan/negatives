@@ -202,18 +202,22 @@ class EngineParityTest {
         assertNull(FilmPrint.of(JSONObject(s.toString()).put("ToneCurvePV2012Red", arr(0.0, 255.0, 255.0, 0.0))))
         assertNull(FilmPrint.of(JSONObject(s.toString()).put(FilmPrint.KEY, "")))
         assertNull(FilmPrint.parse("1 2 3"))
-        for (version in listOf("2", "3")) {
+        for (version in listOf("2", "3", "4")) {
             val current = version + sharedPrint.drop(1)
             assertEquals(current, FilmPrint.parse(current)!!.text)
-            assertEquals(version != "3", FilmPrint.parse(current)!!.old)
+            assertEquals(version != "4", FilmPrint.parse(current)!!.old)
         }
-        assertNull(FilmPrint.parse("4" + sharedPrint.drop(1)))
+        assertNull(FilmPrint.parse("5" + sharedPrint.drop(1)))
         assertNull(FilmPrint.parse("2.5" + sharedPrint.drop(1)))
         for ((index, bad) in listOf(1 to "0", 12 to "-1", 12 to "6", 13 to "0.5", 14 to "2", 15 to "20", 17 to "0", 18 to "NaN")) {
             val fields = sharedPrint.split(' ').toMutableList()
             fields[index] = bad
             assertNull(FilmPrint.parse(fields.joinToString(" ")))
         }
+        val fx = "4" + sharedPrint.drop(1) + " 0 0 0 0 0 1 -1 0.6 0.15"
+        val repaired = FilmPrint.parse(fx)!!
+        assertEquals(fx, repaired.text)
+        assertEquals(72 + 512 + 4096 + 60 * 32768 + 15 * 4194304, FilmPrint.fileQuality(JSONObject(s.toString()).also { repaired.write(it) }, true, true))
         // the newest sliders, and rows of the first version
         val newer = "$sharedPrint 0.4 -0.5 0.1 -0.2 0.25"
         assertEquals(newer, FilmPrint.parse(newer)!!.text)

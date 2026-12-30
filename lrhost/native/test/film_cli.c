@@ -23,7 +23,7 @@ static int film(int n) {
   if (n < 1 || n > 5000) return 0;
   NFScan *s = calloc((size_t)n, sizeof *s); int *cam = calloc((size_t)n * 2, sizeof(int)); NFPhoto *p = calloc((size_t)n, sizeof *p); char l[4096]; int ok = s && cam && p;
   for (int i = 0; i < n; i++) { int at = 0; if (!fgets(l, sizeof l, stdin)) { ok = 0; break; } l[strcspn(l, "\r\n")] = 0; if (!ok) continue; if (sscanf(l, "%d %n", cam + i, &at) < 1 || !at) continue; FILE *f = fopen(l + at, "rb"); if (f) { if (fread(s + i, sizeof *s, 1, f) != 1) memset(s + i, 0, sizeof *s); fclose(f); } }
-  if (ok) { nf_film(s, cam, n, p, cam + n); nf_rolls(s, cam + n, n, cam + n); for (int i = 0; i < n; i++) { double v[NF_VALUES]; nf_save(p + i, v); printf("%d %.4f %.4f %.4f %.4f", cam[n + i], s[i].edge.rect[0], s[i].edge.rect[1], s[i].edge.rect[2], s[i].edge.rect[3]); for (int k = 0; k < NF_VALUES; k++) printf(" %.6g", v[k]); printf("\n"); } }
+  if (ok) { nf_film(s, cam, n, p, cam + n); for (int i = 0; i < n; i++) { double v[NF_VALUES]; nf_save(p + i, v); printf("%d %.4f %.4f %.4f %.4f", cam[n + i], s[i].edge.rect[0], s[i].edge.rect[1], s[i].edge.rect[2], s[i].edge.rect[3]); for (int k = 0; k < NF_VALUES; k++) printf(" %.6g", v[k]); printf("\n"); } }
   free(s); free(cam); free(p); return ok;
 }
 static int draw(const char *pic, const char *to, char *text) {

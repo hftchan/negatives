@@ -80,7 +80,7 @@ export function orientation({ cfg, stateDir, rollsDir, rollPaths, broadcast }) {
     try {
       for (let i = 0; i < all.length && !stopped; i++) {
         const n = all[i], p = r.photos[n], v = lines[i].split(' '), group = Number(v[0]), edge = v.slice(1, 5).map(Number), values = v.slice(5);
-        if (values.length !== 36 || ![group, ...edge, ...values.map(Number)].every(Number.isFinite)) continue;
+        if (![36, 40].includes(values.length) || ![group, ...edge, ...values.map(Number)].every(Number.isFinite)) continue;
         if (p.film !== group) { p.film = group; news(n); }
         // learned from few photos before, and many more now: print it again
         if (p.auto && !(p.of < 12 && all.length >= 2 * p.of)) continue;

@@ -21,13 +21,16 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import local.lrhost.negatives.engine.NativeBridge
 import local.lrhost.negatives.engine.FilmLab
 import local.lrhost.negatives.engine.FilmPrint
 import local.lrhost.negatives.state.NegativesAppState
 import local.lrhost.negatives.state.PhotoModel
 import kotlin.math.roundToInt
 
-private enum class LabTab(val label: String) { FILM("Film"), TONE("Tone"), COLOR("Color"), SPLIT("Split") }
+private enum class LabTab(val label: String) { FILM("Film"), TONE("Tone"), COLOR("Color"), SPLIT("Split"), REPAIR("Repair") }
 
 @Composable
 fun FilmLabPanelView(photo: PhotoModel, state: NegativesAppState, modifier: Modifier = Modifier) {
@@ -40,7 +43,8 @@ fun FilmLabPanelView(photo: PhotoModel, state: NegativesAppState, modifier: Modi
     val print = remember(recipe.print) { FilmPrint.parse(recipe.print) }
 
     LaunchedEffect(isBW, print != null) {
-        if (isBW && (tab == LabTab.COLOR || tab == LabTab.SPLIT)) tab = LabTab.TONE
+        if (print == null && tab == LabTab.REPAIR) tab = LabTab.FILM
+        else if (isBW && (tab == LabTab.COLOR || tab == LabTab.SPLIT)) tab = LabTab.TONE
         else if (print != null && tab == LabTab.SPLIT) tab = LabTab.COLOR
     }
     DisposableEffect(Unit) { onDispose { state.greyPick = false } }
@@ -71,15 +75,17 @@ fun FilmLabPanelView(photo: PhotoModel, state: NegativesAppState, modifier: Modi
     }
 
     Column(modifier = modifier.background(FilmSurface)) {
-        val visibleTabs = LabTab.entries.filter { !(isBW && (it == LabTab.COLOR || it == LabTab.SPLIT)) && !(print != null && it == LabTab.SPLIT) }
+        val visibleTabs = LabTab.entries.filter { !(print == null && it == LabTab.REPAIR) && !(isBW && (it == LabTab.COLOR || it == LabTab.SPLIT)) && !(print != null && it == LabTab.SPLIT) }
         PrimaryTabRow(selectedTabIndex = visibleTabs.indexOf(tab).coerceAtLeast(0), containerColor = FilmSurface) {
             visibleTabs.forEach { t ->
                 Tab(selected = tab == t, onClick = { tab = t }, text = { Text(t.label) })
             }
         }
 
+        val scroll = rememberScrollState()
+        LaunchedEffect(tab) { scroll.scrollTo(0); state.greyPick = false }
         Column(
-            modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()).padding(horizontal = 14.dp, vertical = 10.dp),
+            modifier = Modifier.weight(1f).verticalScroll(scroll).padding(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             if (tab == LabTab.FILM) {
@@ -94,9 +100,10 @@ fun FilmLabPanelView(photo: PhotoModel, state: NegativesAppState, modifier: Modi
                 Button(onClick = { state.renewFilmLab() }, enabled = !analyzing, modifier = Modifier.fillMaxWidth()) {
                     Icon(Icons.Default.AutoAwesome, null, modifier = Modifier.size(16.dp)); Spacer(Modifier.width(6.dp)); Text("Use New Colours")
                 }
-                Text("Converted with an earlier version. The new one has truer dark colours, whiter whites and less colour cast. Your sliders stay.", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("This edit uses the earlier tone controls. Update selected photos for the new highlight response. Your sliders stay.", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            if (print != null) FilmLab2Tab(tab, print, isBW, analyzing, state.greyPick, ::change,
+            if (tab == LabTab.REPAIR && print != null) Repairs(photo, state, print, ::change)
+            else if (print != null) FilmLab2Tab(tab, print, isBW, analyzing, state.greyPick, ::change,
                 filmType = { ft -> mutate { r -> r.copy(filmType = ft, print = FilmPrint.parse(r.print)?.withBw(ft == FilmLab.FilmType.BW)?.text) } },
                 pickGrey = { state.greyPick = !state.greyPick },
                 relearn = ::triggerReanalyze,
@@ -188,6 +195,7 @@ fun FilmLabPanelView(photo: PhotoModel, state: NegativesAppState, modifier: Modi
                     }) { Text("Reset Color Balance") }
                 }
 
+                LabTab.REPAIR -> Unit
                 LabTab.SPLIT -> {
                     Text("Shadows", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     LabSlider("Blue / Yellow", recipe.shadowWarmth, -50.0..50.0, 0.0) { v -> mutate { it.copy(shadowWarmth = v) } }
@@ -333,7 +341,8 @@ private fun FilmLab2Tab(
             slider("Exposure", FilmPrint.Slider.EXPOSURE, scale = 50.0)
             slider("Contrast", FilmPrint.Slider.CONTRAST)
             HorizontalDivider(color = line)
-            slider("Highlights", FilmPrint.Slider.HIGHLIGHTS)
+            slider("Highlights", FilmPrint.Slider.HIGHLIGHTS, left = "Recover", right = "Brighten")
+            if (print.old) OutlinedButton(onClick = { change { it.renewed() } }) { Text("Update tone controls for this photo") }
             slider("Shadows", FilmPrint.Slider.SHADOWS)
             slider("Whites", FilmPrint.Slider.WHITES, left = "Faded", right = "Bright")
             slider("Blacks", FilmPrint.Slider.BLACKS, left = "Deep", right = "Faded")
@@ -350,6 +359,10 @@ private fun FilmLab2Tab(
         }
 
         else -> {
+            Row {
+                TextButton(onClick = { change { it.with(FilmPrint.Slider.WARMTH, 0.0) } }) { Text("Neutral") }
+                TextButton(onClick = { change { it.with(FilmPrint.Slider.WARMTH, 0.1) } }) { Text("Warm +10") }
+            }
             slider("Warmth", FilmPrint.Slider.WARMTH, left = "Blue", right = "Yellow")
             slider("Tint", FilmPrint.Slider.TINT, left = "Green", right = "Magenta")
             slider("Correct Light", FilmPrint.Slider.LIGHT, 0.0..100.0, unit = "%", left = "Keep the mood", right = "Neutral")
@@ -405,4 +418,45 @@ private fun LabSlider(
             }
         }
     }
+}
+
+@Composable
+private fun Repairs(photo: PhotoModel, state: NegativesAppState, p: FilmPrint, change: ((FilmPrint) -> FilmPrint) -> Unit) {
+    val info = photo.shot?.info ?: return
+    val scope = rememberCoroutineScope()
+    var report by remember(photo.id, p.text) { mutableStateOf("") }
+    var busy by remember { mutableStateOf(false) }
+    Text(info.model + if (info.period == 6) " · X-Trans" else " · Bayer", fontWeight = FontWeight.Bold)
+    for ((s, title) in listOf(FilmPrint.Slider.DUST to "Dust and hairs", FilmPrint.Slider.FRINGE to "Lens colour fringes")) {
+        Text(title)
+        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+            listOf("Off", "Auto", "On").forEachIndexed { i, label ->
+                SegmentedButton(selected = p[s] == i - 1.0, onClick = { change { it.with(s, i - 1.0) } },
+                    shape = SegmentedButtonDefaults.itemShape(i, 3)) { Text(label) }
+            }
+        }
+    }
+    Text("Auto follows Clean up film scans on X-Trans. Zoom in to check the full scan. Dust removal protects detailed areas.", style = MaterialTheme.typography.bodySmall)
+    for ((s, title) in listOf(FilmPrint.Slider.CHROMA to "Colour noise", FilmPrint.Slider.GRAIN to "Smooth grain")) {
+        LabSlider(title, p[s]*100, 0.0..100.0, 0.0, "%") { v -> change { it.with(s, v/100) } }
+    }
+    if (info.period == 6) LabSlider("Scan Detail", p.detail, 0.0..100.0, 70.0, "%") { v -> change { it.withDetail(v) } }
+    Text("Leave Smooth grain at zero to keep texture. Isolated sensor pixels are checked on X-Trans and updated Bayer conversions.", style = MaterialTheme.typography.bodySmall)
+    OutlinedButton(enabled = !busy, onClick = {
+        val quality = FilmPrint.fileQuality(photo.settings, true, state.exportOptions.clean, info.period)
+        busy = true
+        scope.launch {
+            try {
+                val r = withContext(Dispatchers.IO) {
+                    state.engine?.withRaw(photo.src.file) { h, _, _ -> NativeBridge.nativeScanReport(h, quality) }
+                }
+                report = if (r == null) "Scan unavailable" else "Sensor map • ${r[0]} spots, ${r[1]} pixels corrected\nThis frame • ${r[2]} isolated pixel candidates, ${r[3]} dust marks repaired" + if (r[4] != 0) "\nLens fringes corrected" else ""
+            } catch (e: kotlinx.coroutines.CancellationException) { throw e }
+            catch (e: Exception) { report = e.message ?: "Scan unavailable" }
+            finally { busy = false }
+        }
+    }) { Text(if (busy) "Checking…" else "Check this scan") }
+    if (report.isNotEmpty()) Text(report)
+    TextButton(onClick = { change { it.with(FilmPrint.Slider.DUST, 0.0).with(FilmPrint.Slider.FRINGE, 0.0)
+        .with(FilmPrint.Slider.CHROMA, 0.0).with(FilmPrint.Slider.GRAIN, 0.0).withDetail(70.0) } }) { Text("Reset repairs") }
 }

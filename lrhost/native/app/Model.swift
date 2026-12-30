@@ -243,18 +243,24 @@ final class FilmLabSession {
   /// Sliders already set on a photo are kept.
   @MainActor func learnFilm(_ l: [Photo]) async {
     guard let session = filmLabSession, let roll = l.first?.roll else { return }
-    let all = roll.photos.filter { $0.eid != nil }.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }, want = Set(l.map(\.id))
-    let at = all.indices.filter { want.contains(all[$0].id) }
-    guard let first = at.first, let last = at.last else { return }
-    // the film is learned from at least 40 photos in a row when there are that many
-    let spare = max(0, 40 - (last - first + 1)), lo = max(0, first - spare / 2), hi = min(all.count - 1, max(last, lo + 39)), use = Array(all[max(0, min(lo, hi - 39))...hi])
+    let want = Set(l.map(\.id))
+    let parts = Dictionary(roll.films.flatMap { part in part.names.map { ($0, part.id) } }, uniquingKeysWith: { a, _ in a })
+    let groups = Dictionary(grouping: l) { parts[$0.name] ?? "" }
+    if groups.count > 1 {
+      for group in groups.values { guard filmLabSession === session else { return }; await learnFilm(group) }
+      return
+    }
+    let section = groups.keys.first ?? ""
+    let use = roll.photos.filter { $0.eid != nil && (parts[$0.name] ?? "") == section }
+      .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
     var scans: [(NFScan, Int32)] = [], from: [Photo] = []
     for (k, p) in use.enumerated() {
       guard filmLabSession === session, let id = p.eid else { return }
       progress = "Learning the film, photo \(k + 1) of \(use.count)…"
       do { scans.append(try await engine.scanFilm(id)); from.append(p) } catch { if want.contains(p.id) { say("\(p.name): \(error.localizedDescription)") } }
     }
-    let input = scans, library = rolls.flatMap { r in r.saved.values.compactMap { $0.filmLab?.print } }
+    guard !scans.isEmpty else { return }
+    let input = scans, library = scans.count <= 6 ? roll.films.first(where: { $0.id == section })?.names.compactMap { roll.seen[$0]?.print } ?? [] : []
     let r = await Task.detached(priority: .userInitiated) { filmPrints(input, known: input.count <= 6 ? FilmPrint.films(library) : []) }.value
     guard filmLabSession === session else { return }
     for (p, fresh) in zip(from, r.prints) where want.contains(p.id) {
@@ -267,7 +273,7 @@ final class FilmLabSession {
   }
   /// the user tapped something that should be grey
   func pickGrey(_ p: Photo, _ x: Double, _ y: Double) { guard let id = p.eid, var recipe = p.filmLab, var q = recipe.print.flatMap(FilmPrint.init(text:)) else { return }
-    Task { @MainActor in do { q.grey(at: try await engine.filmColour(id, x, y)); recipe.print = q.text; updateFilmLab(p, recipe: recipe); UIImpactFeedbackGenerator(style: .medium).impactOccurred() } catch { say(error.localizedDescription) } } }
+    let session = filmLabSession, version = p.version; Task { @MainActor in do { let sample = try await engine.filmColour(id, x, y); guard filmLabSession === session, p.version == version else { return }; q.grey(at: sample); recipe.print = q.text; updateFilmLab(p, recipe: recipe); UIImpactFeedbackGenerator(style: .medium).impactOccurred() } catch { say(error.localizedDescription) } } }
   func updateFilmLab(_ p: Photo, recipe: FilmLab.Recipe) {
     p.filmLab = recipe
     let dev = FilmLab.developSettings(for: recipe)

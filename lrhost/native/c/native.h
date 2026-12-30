@@ -34,8 +34,17 @@ uint8_t *nr_raw_pack(NRRaw *, int tw, int th, uint32_t **tiles, int *ntiles, siz
 const uint16_t *nr_raw_full(NRRaw *, int best, int *w, int *h, float scale[3]);     // every pixel in colour: 4 x 16 bit, value * scale = camera colour; valid until close
 int nr_xtrans(const uint16_t *raw, int pitch, int w, int h, const unsigned char cfa[6][6], const unsigned black[6][6], const float mul[3], const float cam[3][3], int passes, uint16_t *out);   // X-Trans sensor values to 4 x 16 bit; 0: not possible
 int nr_bayer(const uint16_t *raw, int pitch, int w, int h, const unsigned char cfa[2][2], const unsigned black[2][2], const float mul[3], int best, uint16_t *out);  // Bayer sensor values to 4 x 16 bit; 0: not possible
+#define NR_TEXTURE 512 // v4 grain-aware detail response
 #define NR_CLEAN 1024                                       // added to `best`, for finished files from X-Trans film scans: also lens colour fringes, dust and hairs (nr_clean in optics.h)
 #define NR_GREY 2048                                        // with NR_CLEAN: a black and white film
+// Per-photo processing bits. Keep in step with Film.swift and Film.kt.
+#define NR_DUST 4096
+#define NR_FRINGE 8192
+#define NR_BAYER_FIX 16384
+#define NR_CHROMA_STEP 32768
+#define NR_GRAIN_STEP 4194304
+typedef struct { int hot, calibrated, spots, dust, lens; } NRScanReport;
+int nr_raw_report(NRRaw *, NRScanReport *out);
 #define NR_FILM 2                                           // for `best` of nr_raw_full: this plus 0 to 100 (how much of the lens blur is taken out) gives the scanned-film method below, where the sensor allows it
 int nr_xfilm(const NRSensor *, float detail, uint16_t *out);  // X-Trans sensor values of a film scan to 4 x 16 bit; detail 0 to 1; 0: not possible
 #define NR_HOT 4096

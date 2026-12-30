@@ -195,14 +195,14 @@ func precondition(_ ok: @autoclosure () throws -> Bool, _ what: String = "", lin
       var wire: Obj = ["ToneCurvePV2012": .arr([0, 0, 255, 255]), "ToneCurvePV2012Red": .arr([0, 255, 12.3, 250.1, 255, 0.4]), "ToneCurvePV2012Green": .arr([0, 254.9, 255, 0]), "ToneCurvePV2012Blue": .arr([0, 255, 128, 100.2, 255, 0]), "NegativesFilm": .str("269793 " + shared)]
       precondition(FilmPrint(settings: wire)?.text == shared && FilmPrint(text: shared)!.film == "Kodak film", "the shared edit"); FilmPrint(text: shared)!.write(to: &wire); precondition(wire["NegativesFilm"]?.string == "269793 " + shared)
       let newer = shared + " 0.4 -0.5 0.1 -0.2 0.25"; precondition(FilmPrint(text: newer)?.text == newer && FilmPrint(text: newer)![.highlightTint] == -0.2 && FilmPrint(text: shared + " 0 0 0 0 0")?.text == shared && FilmPrint(text: shared + " 0") == nil, "the newest sliders")
-      for (index, bad) in [(0, "4"), (0, "2.5"), (1, "0"), (12, "-1"), (12, "6"), (13, "0.5"), (14, "2"), (15, "20"), (17, "0"), (18, "NaN")] {
+      for (index, bad) in [(0, "5"), (0, "2.5"), (1, "0"), (12, "-1"), (12, "6"), (13, "0.5"), (14, "2"), (15, "20"), (17, "0"), (18, "NaN")] {
         var fields = shared.components(separatedBy: " ")
         fields[index] = bad
         precondition(FilmPrint(text: fields.joined(separator: " ")) == nil, "invalid print field \(index)")
       }
       let (prints, films) = filmPrints([(scan, 1), (scan, 1), (scan, 0)])
       precondition(prints.count == 3 && films == [0, 0, 1], "another camera is another film")
-      precondition(prints[0].v[0] == 3 && !prints[0].old && FilmPrint(text: shared)!.v[0] == 1, "recipe versions")
+      precondition(prints[0].v[0] == 4 && !prints[0].old && FilmPrint(text: shared)!.v[0] == 1, "recipe versions")
       // an edit from an earlier version keeps its colours until it is moved over, and then keeps its sliders
       do {
         var two = FilmPrint(text: "2" + prints[0].text.dropFirst())!; precondition(two.old && two.v[0] == 2); two[.light] = 0.5; two[.warmth] = 0.25; let before = two.bake(9)!.lut; var now = two; now.renew(); precondition(!now.old && now[.light] == 0.75 && now[.warmth] == 0.25 && zip(now.v[1...12], two.v[1...12]).allSatisfy { abs($0 - $1) < 1e-6 } && now.bake(9)!.lut != before, "move to the new colours")
@@ -217,6 +217,13 @@ func precondition(_ ok: @autoclosure () throws -> Bool, _ what: String = "", lin
       let again = FilmPrint(text: q.text)!; precondition(again.text == q.text && again.look == .kodak && abs(again[.warmth] - 0.25) < 1e-6)
       var other = prints[1]; other.copyLook(from: q); precondition(other[.exposure] == -0.5 && other.look == .kodak && other.v[1...3] == prints[1].v[1...3] && other.v[16] == prints[1].v[16])
       q.reset(); precondition(q.text == prints[0].text)
+      var repaired = q
+      repaired[.dust] = 1; repaired[.fringe] = -1; repaired[.chroma] = 0.6; repaired[.grain] = 0.15
+      repaired.style(2); repaired.write(to: &wire)
+      precondition(FilmPrint(settings: wire)?.text == repaired.text)
+      let fx = NR_DUST + 60 * NR_CHROMA_STEP + 15 * NR_GRAIN_STEP
+      precondition(fileQuality(wire, best: true, clean: true) == NR_FILM + 70 + fx + NR_TEXTURE)
+      precondition(fileQuality(wire, best: false, clean: false, period: 2) == NR_FILM + 70 + fx + NR_BAYER_FIX)
       let (same, _) = filmPrints([(scan, 1), (scan, 1), (scan, 0)]); precondition(same == prints, "the same film gives the same result")
       // styles, the user's own styles, and matching another photo
       precondition(FilmPrint.styles(bw: false) == ["Natural", "Soft", "Punchy", "Matte", "Cinema", "Golden", "Airy", "Film", "Rich", "Flat", "NLP-like"] && FilmPrint.styles(bw: true).contains("Sepia"))
@@ -227,7 +234,7 @@ func precondition(_ ok: @autoclosure () throws -> Bool, _ what: String = "", lin
       var toned = prints[1]; toned.bw = false; toned[.warmth] = 0.5; toned.bw = true; precondition(toned[.warmth] == 0); toned.style(4); let sepia = toned.bake(9)!.lut, plainBW = { var p = toned; p.style(0); return p.bake(9)!.lut }(); let greys = (1..<8).map { 3 * ($0 * 81 + $0 * 9 + $0) }; precondition(greys.allSatisfy { abs(plainBW[$0] - plainBW[$0 + 2]) < 1e-3 } && greys.contains { sepia[$0] > sepia[$0 + 2] + 0.02 }, "toning")
       print("PASS Film Lab 2 styles, own styles, match, toning")
       // Scan Detail: which way full-size colour is made, flat colour exact whatever the pattern's place, uneven pixels evened, and the whole file goes through
-      var asked = FULL; prints[0].write(to: &asked); precondition(rawQuality(asked, best: true) == NR_FILM + 70 && rawQuality(FULL, best: true) == 1 && rawQuality(FULL, best: false) == 0)
+      var asked = FULL; prints[0].write(to: &asked); precondition(rawQuality(asked, best: true) == NR_FILM + 70 + NR_TEXTURE && rawQuality(FULL, best: true) == 1 && rawQuality(FULL, best: false) == 0)
       var sharp = prints[0]; sharp.detail = 100; precondition(sharp.detail == 100); sharp.style(2); precondition(abs(sharp.detail - 100) < 1e-3, "a style leaves the detail"); sharp.detail = 0; precondition(sharp.detail == 0); var dim = prints[0].v; dim[1] = 0.2125; dim[2] = 0.2; dim[3] = 0.1; precondition(abs(FilmPrint(text: dim.map { String($0) }.joined(separator: " "))!.room - 2) < 1e-5, "exposure tip")
       try filmDetail(args[1])
       // a film learned from a whole roll is remembered for a single photo of it; another camera, or too few photos, is not

@@ -281,6 +281,16 @@ JNIEXPORT jobjectArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_n
     return out;
 }
 
+JNIEXPORT jintArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeScanReport(JNIEnv *env, jclass, jlong handle, jint quality) {
+    NRRaw *raw = reinterpret_cast<NRRaw *>(handle);
+    int w, h; float sc[3]; NRScanReport r{};
+    if (!raw || !nr_raw_full(raw, quality, &w, &h, sc) || !nr_raw_report(raw, &r)) return nullptr;
+    jint v[] = {r.spots, r.calibrated, r.hot, r.dust, r.lens};
+    jintArray out = env->NewIntArray(5);
+    if (out) env->SetIntArrayRegion(out, 0, 5, v);
+    return out;
+}
+
 JNIEXPORT void JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeRawClose(JNIEnv *, jclass, jlong handle) {
     if (handle) nr_raw_close(reinterpret_cast<NRRaw *>(handle));
 }
@@ -916,9 +926,7 @@ JNIEXPORT jdoubleArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_n
     std::vector<int> film(n);
     nf_film_known(scans.data(), cameras.data(), n, known.data(), static_cast<int>(known.size()), photos.data(), film.data());
     if (jRolls && env->GetArrayLength(jRolls) == n) {
-        std::vector<int> rolls(film);
-        nf_rolls(scans.data(), film.data(), n, rolls.data());
-        env->SetIntArrayRegion(jRolls, 0, n, rolls.data());
+        env->SetIntArrayRegion(jRolls, 0, n, film.data());
     }
     std::vector<double> v(static_cast<size_t>(n) * NF_VALUES);
     for (jsize i = 0; i < n; i++) nf_save(&photos[i], v.data() + static_cast<size_t>(i) * NF_VALUES);

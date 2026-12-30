@@ -871,15 +871,15 @@ class NegativesAppState(val context: Context) {
     suspend fun learnFilm(list: List<PhotoModel>) {
         val session = filmLabSession ?: return
         val roll = list.firstOrNull()?.roll ?: return
-        val all = roll.photos.filter { it.eid != null }.sortedWith { a, b -> compareNames(a.name, b.name) }
+        val parts = roll.films.flatMap { part -> part.names.map { it to part.id } }.toMap()
+        val groups = list.groupBy { parts[it.name] }
+        if (groups.size > 1) {
+            for (group in groups.values) { if (filmLabSession !== session) return; learnFilm(group) }
+            return
+        }
+        val section = groups.keys.first()
         val want = list.mapTo(HashSet()) { it.id }
-        val at = all.indices.filter { all[it].id in want }
-        val first = at.firstOrNull() ?: return
-        val last = at.last()
-        // the film is learned from at least 40 photos in a row when there are that many
-        val lo = max(0, first - max(0, 40 - (last - first + 1)) / 2)
-        val hi = min(all.size - 1, max(last, lo + 39))
-        val use = all.subList(max(0, min(lo, hi - 39)), hi + 1).toList()
+        val use = roll.photos.filter { it.eid != null && parts[it.name] == section }.sortedWith { a, b -> compareNames(a.name, b.name) }
         val scans = ArrayList<ByteArray>(); val cameras = ArrayList<Int>(); val from = ArrayList<PhotoModel>()
         for ((k, p) in use.withIndex()) {
             if (filmLabSession !== session) return
@@ -891,7 +891,7 @@ class NegativesAppState(val context: Context) {
         }
         if (scans.isEmpty()) return
         // a few photos alone say little about the film: remember the films learned before
-        val library = if (scans.size <= 6) rolls.flatMap { r -> r.saved.values.mapNotNull { it.filmLab?.print } } else emptyList()
+        val library = if (scans.size <= 6) roll.films.find { it.id == section }?.names?.mapNotNull { roll.seen[it]?.print }.orEmpty() else emptyList()
         val prints = runCatching { withContext(Dispatchers.Default) { FilmPrint.learn(scans, cameras, FilmPrint.films(library)) } }
             .onFailure { say(it.message ?: "The film could not be measured") }.getOrNull() ?: return
         if (filmLabSession !== session) return

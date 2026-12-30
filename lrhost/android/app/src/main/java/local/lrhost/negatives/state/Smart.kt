@@ -50,7 +50,7 @@ data class FilmPart(val id: String, val title: String, val detail: String, val n
             if (q.isEmpty()) return null
             if (q.count { it.bw } * 2 > q.size) return "Black and white"
             val m = q.filter { !it.bw }.groupingBy { it.maker }.eachCount().maxByOrNull { it.value }?.key ?: 0
-            return listOf("Colour film", "Made by Kodak", "Made by Fujifilm in Japan")[m]
+            return listOf("Colour film", "Likely Kodak family", "Likely Fujifilm family")[m]
         }
     }
 }
@@ -158,7 +158,7 @@ fun NegativesAppState.sortFilms(r: RollModel) {
     val parts = names.indices.groupBy({ part[it] }, { names[it] }).toSortedMap().map { (k, l) ->
         val own = r.filmNames[l.first()]?.takeIf { it.isNotEmpty() && it != "-" }
         val kind = FilmPart.kind(l.mapNotNull { r.seen[it]?.print })
-        FilmPart(l.first(), own ?: "Film ${k + 1}", listOfNotNull(kind, "${l.size} photo" + if (l.size == 1) "" else "s").joinToString(" · "), l, own != null)
+        FilmPart(l.first(), own ?: "Roll ${k + 1}", listOfNotNull(kind, "${l.size} photo" + if (l.size == 1) "" else "s").joinToString(" · "), l, own != null)
     }
     if (parts != r.films) r.films = parts
 }

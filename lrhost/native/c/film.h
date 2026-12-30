@@ -29,7 +29,8 @@ typedef struct {
   float lookLess;                                           // 0..1: how much of the paper's own character is left out
   float whites, shadowTint, highlightTint;                  // -1..1: faded or glowing whites; green to magenta in only the dark or bright part
   float detail;                                             // -1..: how much lens blur is taken out of a full-size picture, 0.7 * (1 + detail). Not colour: used by raw.cpp
-  int legacy;                                              // 0: this renderer. 1 or 2: a recipe made with that version keeps its look
+  float dust, fringe, chroma, grain;                         // dust/fringe: -1 off, 0 follow export, 1 on. Noise controls: 0..1
+  int legacy;                                              // 0: this renderer. 1, 2 or 3: a recipe made with that version keeps its look
 } NFPhoto;
 /* im: half-float RGBA camera colour, uncropped */
 int nf_edge(const uint16_t *im, int w, int h, NFEdge *out);
@@ -49,16 +50,17 @@ void nf_grey(NFPhoto *p, const float d[3]);
 typedef struct { NFEdge edge; float grid[NF_GRID * 3]; } NFScan;                // grid here is before the film edge is taken off
 int nf_scan(const uint16_t *im, int w, int h, const float *crop, NFScan *out);
 /* A folder of scans in the order they were taken, which may hold several films. Finds where the film changes, learns each film
-   from all its photos and fills in everything but the sliders. camera: per photo, 0 any, 1 Fujifilm X-T4 sensor. film: per photo, which film it is on (may be null) */
+   from all its photos and fills in everything but the sliders. camera: per photo, 0 any, 1 Fujifilm X-T4 sensor. film: per photo, which roll it is on (may be null) */
 int nf_film(const NFScan *s, const int *camera, int n, NFPhoto *out, int *film);
 /* the same, remembering: known holds one photo of every film learned before from eight photos or more */
 int nf_film_known(const NFScan *s, const int *camera, int n, const NFPhoto *known, int nk, NFPhoto *out, int *film);
-/* Which roll each photo is on, in the order they were taken. Finer than film above: two rolls of the same make usually differ a little in the colour of
+/* Which roll each photo is on, in the order they were taken. Used internally before fitting curves: two rolls of the same make usually differ a little in the colour of
    the clear film edge. film: from nf_film, may be null. Gives the number of rolls. Rolls developed together can look the same; those stay together */
 int nf_rolls(const NFScan *s, const int *film, int n, int *roll);
-/* The same thing as a row of numbers, which is how it is stored and synced: [0] is the renderer version, then the fields through detail */
-#define NF_VERSION 3
-#define NF_VALUES 36
+/* The same thing as a row of numbers, which is how it is stored and synced: [0] is the renderer version, then the fields through grain */
+#define NF_VERSION 4
+#define NF_VALUES 40
+#define NF_PREVIOUS 36
 #define NF_FIRST 31                                          // the first version had no more than this; the rest is 0 then
 int nf_load(const double *v, int n, NFPhoto *p);                 // 0 = not one of ours
 void nf_save(const NFPhoto *p, double *v);

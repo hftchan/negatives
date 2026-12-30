@@ -17,6 +17,7 @@ extern "C" int lj_image(const uint16_t *src, int pitch, int w, int h, int tw, in
 struct Raw : LibRaw { const ushort *area() { for (unsigned i = 0; i < libraw_internal_data.identify_data.tiff_nifds; i++) { auto &g = tiff_ifd[i].dng_levels.default_crop; if (g[2] && g[3] && tiff_ifd[i].t_width == imgdata.sizes.raw_width) return g; } return 0; } };
 struct NRRaw {
   Raw R;
+  NRScanReport report{};
   uint16_t *full = nullptr;
   int full_best = -1;
   struct Original { int x, y; uint16_t value; };
@@ -41,7 +42,8 @@ int nr_raw_calibrate(NRRaw *H, const char *text, int *spots, int *pixels) {
     return 1;
   };
   size_t first = H->originals.size();
-  if (!nr_cal_record(&s, raw, text, spots, pixels, remember, H)) {
+  int ns = 0, np = 0;
+  if (!nr_cal_record(&s, raw, text, &ns, &np, remember, H)) {
     while (H->originals.size() > first) {
       const auto &v = H->originals.back();
       raw[(size_t)v.y * s.pitch + v.x] = v.value;
@@ -49,6 +51,9 @@ int nr_raw_calibrate(NRRaw *H, const char *text, int *spots, int *pixels) {
     }
     return 0;
   }
+  if (spots) *spots = ns;
+  if (pixels) *pixels = np;
+  H->report.spots += ns; H->report.calibrated += np;
   if (H->originals.size() != first) H->full_best = -1;
   return 1;
 }
@@ -321,8 +326,16 @@ int nr_bayer(const uint16_t *raw, int pitch, int w, int h, const unsigned char c
   nr_parallel(h, [](void *f, int y, int) { (*(decltype(row_job) *)f)(y); }, &row_job);
   return 1; }
 
+int nr_raw_report(NRRaw *H, NRScanReport *out) {
+  NRSensor s;
+  if (!out || !nr_raw_sensor(H, &s)) return 0;
+  *out = H->report;
+  int at[NR_HOT]; uint16_t v[NR_HOT];
+  out->hot = (s.period == 6 ? nr_hot : nr_bayer_hot)(&s,at,v,NR_HOT);
+  return 1;
+}
 const uint16_t *nr_raw_full(NRRaw *H, int asked, int *w, int *h, float scale[3]) {
-  NRSensor S; const int best = asked & (NR_CLEAN - 1);
+  NRSensor S; const int best = asked & (NR_TEXTURE - 1);
   if (nr_raw_sensor(H, &S)) {
     if (H->full && H->full_best == asked) {
       *w = S.w; *h = S.h; memcpy(scale, S.scale, 12); return H->full;
@@ -330,12 +343,31 @@ const uint16_t *nr_raw_full(NRRaw *H, int asked, int *w, int *h, float scale[3])
     if (!H->full) H->full = (uint16_t *)malloc((size_t)S.w * S.h * 8);
     if (H->full) {
       int ok = 0;
-      if (S.period == 6 && best >= NR_FILM && nr_xfilm_adaptive(&S, (best - NR_FILM) / 100.f, 1, H->full)) { ok = 1; if (asked & NR_CLEAN) nr_clean(H->full, S.w, S.h, (asked & NR_GREY) != 0, 0, 0); }
+      H->full_best = -1;
+      H->report.lens = H->report.dust = 0;
+      if (S.period == 6 && best >= NR_FILM && nr_xfilm_adaptive(&S, (best - NR_FILM) / 100.f, (asked & NR_TEXTURE) ? 2 : 1, H->full)) ok = 1;
       else if (S.period == 6) ok = nr_xtrans(S.raw, S.pitch, S.w, S.h, S.cfa, S.black, S.mul, S.cam, best ? 3 : 1, H->full);
       else if (S.period == 2) {
         unsigned char b2[2][2] = {{S.cfa[0][0], S.cfa[0][1]}, {S.cfa[1][0], S.cfa[1][1]}};
         unsigned k2[2][2] = {{S.black[0][0], S.black[0][1]}, {S.black[1][0], S.black[1][1]}};
-        ok = nr_bayer(S.raw, S.pitch, S.w, S.h, b2, k2, S.mul, best, H->full);
+        std::unique_ptr<uint16_t[]> copy;
+        if (asked & NR_BAYER_FIX) {
+          int at[NR_HOT]; uint16_t v[NR_HOT];
+          int n = nr_bayer_hot(&S,at,v,NR_HOT);
+          if (n) {
+            copy.reset(new (std::nothrow) uint16_t[(size_t)S.w*S.h]);
+            if (!copy) return nullptr;
+            for (int y=0;y<S.h;++y) memcpy(copy.get()+(size_t)y*S.w,S.raw+(size_t)y*S.pitch,S.w*2);
+            for (int i=0;i<n;++i) copy[at[i]] = v[i];
+          }
+        }
+        ok = nr_bayer(copy ? copy.get() : S.raw, copy ? S.w : S.pitch, S.w, S.h, b2, k2, S.mul, best, H->full);
+      }
+      if (ok && best >= NR_FILM) {
+        int flags = asked;
+        if ((asked & NR_CLEAN) && S.period == 6) flags |= NR_FRINGE | NR_DUST;
+        if ((flags & (NR_FRINGE|NR_DUST)) && !nr_repair(H->full,S.w,S.h,flags,&H->report.lens,&H->report.dust)) return nullptr;
+        if (!nr_denoise(H->full,S.w,S.h,(asked/NR_CHROMA_STEP)&127,(asked/NR_GRAIN_STEP)&127)) return nullptr;
       }
       if (ok) { H->full_best = asked; *w = S.w; *h = S.h; memcpy(scale, S.scale, 12); return H->full; }
       free(H->full); H->full = 0; H->full_best = -1;

@@ -124,9 +124,9 @@ fun EditorScreen(
     }
 
     // Load Level 3 full 24MP sensor texture when user pinches past 1.8x zoom!
-    val quality = remember(photo.id, photo.version) { FilmPrint.rawQuality(photo.settings, false) }
+    val quality = remember(photo.id, photo.version, state.exportOptions.clean, photo.shot) { FilmPrint.fileQuality(photo.settings, false, state.exportOptions.clean, photo.shot?.info?.period ?: 6) }
     LaunchedEffect(photo.id, zoom > 1.8f, quality, glView, glContexts) {
-        if (zoom <= 1.8f) return@LaunchedEffect
+        if (zoom <= 1.8f && glViewRef.value?.renderer?.hasLevel(photo.id, 3) != true) return@LaunchedEffect
         val eng = state.engine ?: return@LaunchedEffect
         val renderer = glViewRef.value?.renderer
         if (renderer?.hasLevel(photo.id, 3) == true && renderer.fullMade == Pair(photo.id, quality)) return@LaunchedEffect

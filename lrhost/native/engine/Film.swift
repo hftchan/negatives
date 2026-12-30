@@ -8,14 +8,14 @@ struct FilmPrint: Equatable {
     var id: Int { rawValue }
     var title: String { ["Accurate", "Kodak paper", "Fuji paper"][rawValue] } }
   /// places in the row; see nf_save in c/film.c. All run from -1 to 1 except exposure (stops) and light (0 to 1)
-  enum Slider: Int { case exposure = 15, contrast = 18, highlights, shadows, blacks, warmth, tint, light, shadowWarmth, highlightWarmth, saturation, skies, stone, leaves, lookLess, whites, shadowTint, highlightTint, detail
+  enum Slider: Int { case exposure = 15, contrast = 18, highlights, shadows, blacks, warmth, tint, light, shadowWarmth, highlightWarmth, saturation, skies, stone, leaves, lookLess, whites, shadowTint, highlightTint, detail, dust, fringe, chroma, grain
     var normal: Double { self == .light ? 0.75 : 0 } }
   static let key = "NegativesFilm"
   private(set) var v: [Double]
   init(_ p: NFPhoto) { var p = p; v = [Double](repeating: 0, count: Int(NF_VALUES)); nf_save(&p, &v) }
-  init?(text: String) { v = text.split(separator: " ").map { Double($0) ?? .nan }; if v.count == Int(NF_FIRST) { v += [Double](repeating: 0, count: Int(NF_VALUES - NF_FIRST)) }; guard v.count == Int(NF_VALUES), photo != nil else { return nil } }
+  init?(text: String) { v = text.split(separator: " ").map { Double($0) ?? .nan }; if v.count == Int(NF_FIRST) || v.count == Int(NF_PREVIOUS) { v += [Double](repeating: 0, count: Int(NF_VALUES) - v.count) }; guard v.count == Int(NF_VALUES), photo != nil else { return nil } }
   /// Omit unused trailing sliders in both recipe versions.
-  var text: String { let n = v[Int(NF_FIRST)...].allSatisfy { $0 == 0 } ? Int(NF_FIRST) : v.count; return v[..<n].map { String(format: "%.6g", $0) }.joined(separator: " ") }
+  var text: String { let n = v[Int(NF_FIRST)...].allSatisfy { $0 == 0 } ? Int(NF_FIRST) : v[36...].allSatisfy { $0 == 0 } ? 36 : v.count; return v[..<n].map { String(format: "%.6g", $0) }.joined(separator: " ") }
   var photo: NFPhoto? { var p = NFPhoto(); return nf_load(v, Int32(v.count), &p) != 0 ? p : nil }
   /// One print of every film that was learned from a whole roll (eight photos or more), out of all the prints in the library
   static func films(_ prints: [String]) -> [FilmPrint] { var seen: [[Double]: (n: Int, print: FilmPrint)] = [:]
@@ -28,8 +28,8 @@ struct FilmPrint: Equatable {
   /// what the film turned out to be
   var film: String { ["Colour film", "Kodak film", "Fujifilm (Japan)"][Int(v[12]) % 3] }
   /// another photo's sliders and look on this photo's own film, light and exposure
-  mutating func copyLook(from o: FilmPrint) { var src = o; if !src.old { renew() } else if !old { src.renew() }; let light = v[10...11]; v.replaceSubrange(13...15, with: src.v[13...15]); v.replaceSubrange(18...35, with: src.v[18...35]); v.replaceSubrange(10...11, with: light) }
-  mutating func reset() { let keep = bw; v[13] = 0; v[15] = 0; for i in 18...35 { v[i] = 0 }; self[.light] = old ? 0.5 : Slider.light.normal; bw = keep }
+  mutating func copyLook(from o: FilmPrint) { var src = o; if !src.old { renew() } else if !old { src.renew() }; let light = v[10...11]; v.replaceSubrange(13...15, with: src.v[13...15]); v.replaceSubrange(18...39, with: src.v[18...39]); v.replaceSubrange(10...11, with: light) }
+  mutating func reset() { let keep = bw; v[13] = 0; v[15] = 0; for i in 18...35 { v[i] = 0 }; self[.light] = v[0] < 3 ? 0.5 : Slider.light.normal; if !old && !keep { self[.warmth] = 0.10 }; bw = keep }
   /// made with an earlier version, so it keeps the colours it had
   var old: Bool { v[0] < Double(NF_VERSION) }
   /// this version's colours, with the same sliders
@@ -63,10 +63,20 @@ struct FilmPrint: Equatable {
   /// n: steps of the colour table. 49 for colour Accurate, 33 for other previews, 97 for files
   func bake(_ n: Int) -> (gain: [Double], lut: [Float])? { guard var p = photo else { return nil }; var g = [Float](repeating: 0, count: 3), l = [Float](repeating: 0, count: 3 * n * n * n); nf_bake(&p, Int32(n), &g, nil, &l); return (g.map(Double.init), l) }
 }
-/// what a finished file gets on top (NR_CLEAN): fringes of the lens, dust and hairs. Prints made before version 2 stay as they were
-func fileQuality(_ s: Obj, best: Bool, clean: Bool) -> Int32 { let q = rawQuality(s, best: best); guard clean, let f = FilmPrint(settings: s), f.v[0] >= 2 else { return q }; return q + NR_CLEAN + (f.bw ? NR_GREY : 0) }
-/// which way full-size colour is made (nr_raw_full): the scanned-film way for Film Lab 2, else the usual one
-func rawQuality(_ s: Obj, best: Bool) -> Int32 { FilmPrint(settings: s).map { NR_FILM + Int32($0.detail.rounded()) } ?? (best ? 1 : 0) }
+// Zoom and export share a cache key. Explicit choices always override the batch default.
+func fileQuality(_ s: Obj, best: Bool, clean: Bool, period: Int = 6) -> Int32 {
+  guard let f = FilmPrint(settings: s) else { return best ? 1 : 0 }
+  var q = NR_FILM + Int32(f.detail.rounded())
+  let automatic = clean && f.v[0] >= 2 && period == 6
+  func enabled(_ slider: FilmPrint.Slider) -> Bool { f[slider] == 0 ? automatic : f[slider] > 0 }
+  if enabled(.dust) { q |= NR_DUST; if f.bw { q |= NR_GREY } }
+  if enabled(.fringe) { q |= NR_FRINGE }
+  if !f.old { q |= period == 2 ? NR_BAYER_FIX : NR_TEXTURE }
+  q |= Int32((100 * f[.chroma]).rounded()) * NR_CHROMA_STEP
+  q |= Int32((100 * f[.grain]).rounded()) * NR_GRAIN_STEP
+  return q
+}
+func rawQuality(_ s: Obj, best: Bool) -> Int32 { fileQuality(s, best: best, clean: false) }
 extension Info { /// cameras with the sensor the colours were tuned on
   var filmCamera: Int32 { ["X-T4", "X-T3", "X-T30", "X-T30 II", "X-PRO3", "X100V", "X-S10", "X-E4"].contains(model.uppercased().replacingOccurrences(of: "FUJIFILM ", with: "")) ? 1 : 0 } }
 /// learn the film from these scans, in the order they were taken, and make a print of each
@@ -74,7 +84,7 @@ extension Info { /// cameras with the sensor the colours were tuned on
 func filmPrints(_ scans: [(NFScan, Int32)], known: [FilmPrint] = []) -> (prints: [FilmPrint], rolls: [Int]) {
   var out = [NFPhoto](repeating: NFPhoto(), count: scans.count), film = [Int32](repeating: 0, count: scans.count); let old = known.compactMap(\.photo)
   _ = nf_film_known(scans.map(\.0), scans.map(\.1), Int32(scans.count), old, Int32(old.count), &out, &film)
-  var roll = film; _ = nf_rolls(scans.map(\.0), film, Int32(scans.count), &roll); return (out.map(FilmPrint.init), roll.map(Int.init)) }
+  return (out.map(FilmPrint.init), film.map(Int.init)) }
 /// one scan's film edge and densities, small enough to keep
 extension NFScan { var data: Data { withUnsafeBytes(of: self) { Data($0) } }
   init?(_ d: Data) { guard d.count == MemoryLayout<NFScan>.size else { return nil }; self.init(); _ = withUnsafeMutableBytes(of: &self) { d.copyBytes(to: $0) } } }

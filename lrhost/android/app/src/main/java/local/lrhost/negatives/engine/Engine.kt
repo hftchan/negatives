@@ -134,7 +134,11 @@ class NativeEngine(
 
     private class CachedRaw(val path: String, val handle: Long, val info: RawInfo, val j: JSONObject) {
         val lock = Any()
-        fun close() = NativeBridge.nativeRawClose(handle)
+        // rawLock protects both the cache and the lease count. A handle may
+        // be evicted while a decoder is queued on its per-file lock.
+        var leases = 0
+        var retired = false
+        fun close() { retired = true; if (leases == 0) NativeBridge.nativeRawClose(handle) }
     }
 
     private enum class LookStatus { LOADING, NONE, READY }
@@ -603,6 +607,7 @@ class NativeEngine(
             if (idx >= 0) {
                 val hit = rawLru.removeAt(idx)
                 rawLru.add(hit)
+                hit.leases++
                 return hit
             }
         }
@@ -621,8 +626,10 @@ class NativeEngine(
                 entry.close()
                 val hit = rawLru.removeAt(dup)
                 rawLru.add(hit)
+                hit.leases++
                 return hit
             }
+            entry.leases++
             rawLru.add(entry)
             while (rawLru.size > hw.decodedRaws) rawLru.removeAt(0).close()
         }
@@ -631,7 +638,11 @@ class NativeEngine(
 
     fun <T> withRaw(path: String, use: (Long, RawInfo, JSONObject) -> T): T {
         val entry = cachedRaw(path)
-        return synchronized(entry.lock) { use(entry.handle, entry.info, entry.j) }
+        try {
+            return synchronized(entry.lock) { use(entry.handle, entry.info, entry.j) }
+        } finally {
+            synchronized(rawLock) { if (--entry.leases == 0 && entry.retired) entry.close() }
+        }
     }
 
     private fun shrinkRaw(handle: Long, info: RawInfo, maxLong: Int): Pic {
@@ -955,7 +966,7 @@ class NativeEngine(
                 val plan = DevelopPlan(st.prof, st.neutral, st.settings, st.look, fine = true)
                 val bytes = withRaw(st.src.file) { h, _, _ ->
                     NativeBridge.nativeDevelop(
-                        h, FilmPrint.fileQuality(st.settings, best, clean), intArrayOf(x0, y0, cw, ch), st.rot, outW, outH,
+                        h, FilmPrint.fileQuality(st.settings, best, clean, st.info.period), intArrayOf(x0, y0, cw, ch), st.rot, outW, outH,
                         sharpen.toFloat(), space.matrixFloat, space.curve, bits, channels,
                         plan.jniScalars, plan.jniInts,
                         plan.curve?.data, plan.main?.data, plan.rgb[0].data, plan.rgb[1].data, plan.rgb[2].data,
@@ -987,7 +998,7 @@ class NativeEngine(
                 val plan = DevelopPlan(st.prof, st.neutral, st.settings, st.look, fine = true)
                 val res = withRaw(st.src.file) { h, _, _ ->
                     NativeBridge.nativeDevelopUltraHdr(
-                        h, FilmPrint.fileQuality(st.settings, best, clean), intArrayOf(x0, y0, cw, ch), st.rot, outW, outH,
+                        h, FilmPrint.fileQuality(st.settings, best, clean, st.info.period), intArrayOf(x0, y0, cw, ch), st.rot, outW, outH,
                         sharpen.toFloat(), space.matrixFloat, space.curve,
                         plan.jniScalars, plan.jniInts,
                         plan.curve?.data, plan.main?.data, plan.rgb[0].data, plan.rgb[1].data, plan.rgb[2].data,

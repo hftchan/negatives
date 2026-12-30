@@ -83,7 +83,7 @@ extension Model {
     var parts: [FilmPart] = []
     for k in 0..<Int(n) { let l = names.indices.filter { out[$0] == Int32(k) }.map { names[$0] }; guard let first = l.first else { continue }
       let own = r.filmNames[first].flatMap { $0.isEmpty || $0 == "-" ? nil : $0 }
-      parts.append(FilmPart(id: first, title: own ?? "Film \(k + 1)", detail: [FilmPart.kind(l.compactMap { r.seen[$0]?.print }), "\(l.count) photo" + (l.count == 1 ? "" : "s")].compactMap { $0 }.joined(separator: " · "), names: l, named: own != nil)) }
+      parts.append(FilmPart(id: first, title: own ?? "Roll \(k + 1)", detail: [FilmPart.kind(l.compactMap { r.seen[$0]?.print }), "\(l.count) photo" + (l.count == 1 ? "" : "s")].compactMap { $0 }.joined(separator: " · "), names: l, named: own != nil)) }
     if parts != r.films { r.films = parts } }
   private func setFilm(_ r: Roll, _ id: String, _ t: String?) { r.filmNames[id] = t; r.filmNamesAt = max(r.filmNamesAt + 1, Model.stamp); r.updatedAt = max(r.updatedAt, r.filmNamesAt); sortFilms(r); writeLocalMetadata(r); pushRollToServer(r) }
   func nameFilm(_ r: Roll, _ id: String, _ t: String) { let t = String(t.trimmingCharacters(in: .whitespacesAndNewlines).prefix(60)); setFilm(r, id, t == "-" ? "" : t) }
@@ -122,7 +122,7 @@ extension Roll {
 extension FilmPart {
   /// what most of these photos say their film is
   static func kind(_ prints: [String]) -> String? { let q = prints.compactMap(FilmPrint.init(text:)); guard !q.isEmpty else { return nil }; if q.filter(\.bw).count * 2 > q.count { return "Black and white" }
-    let m = q.filter { !$0.bw }.reduce(into: [Int: Int]()) { $0[Int($1.v[12]) % 3, default: 0] += 1 }.max { $0.value < $1.value }?.key ?? 0; return ["Colour film", "Made by Kodak", "Made by Fujifilm in Japan"][m] } }
+    let m = q.filter { !$0.bw }.reduce(into: [Int: Int]()) { $0[Int($1.v[12]) % 3, default: 0] += 1 }.max { $0.value < $1.value }?.key ?? 0; return ["Colour film", "Likely Kodak family", "Likely Fujifilm family"][m] } }
 
 /// small sign on a photo you changed: a tick for converted, sliders for anything else. Nothing on a photo you did not touch
 struct MarkBadge: View { let mark: Mark

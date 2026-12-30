@@ -131,9 +131,9 @@ def _():
 @step('A new film starts where you say, and can be named')
 def _():
     tap('E3, not edited', hold=True); tap('A New Film Starts Here')
-    wait(lambda: find('Film 1') and find('Film 2'), 'two films')
+    wait(lambda: find('Roll 1') and find('Roll 2'), 'two films')
     wait(lambda: cloud().get('films') == {'E3.RAF': ''}, 'the film on the mini PC', 30)
-    tap('Options for Film 2'); tap('Name This Film')
+    tap('Options for Roll 2'); tap('Name This Film')
     # in small pieces: Android throws away key presses older than 10 s, and the emulator needs about 1 s to draw each letter
     for piece, so_far in (('Kod', 'Kod'), ('ak', 'Kodak'), ('%sGo', 'Kodak Go'), ('ld', 'Kodak Gold')):
         adb('shell', 'input', 'text', piece); wait(lambda: find(so_far), f'the typed name up to "{so_far}"', 30)

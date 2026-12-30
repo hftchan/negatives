@@ -17,7 +17,7 @@ class FilmPrint private constructor(private val v: DoubleArray) {
     enum class Slider(val at: Int, val normal: Double = 0.0) {
         EXPOSURE(15), CONTRAST(18), HIGHLIGHTS(19), SHADOWS(20), BLACKS(21), WARMTH(22), TINT(23), LIGHT(24, 0.75),
         SHADOW_WARMTH(25), HIGHLIGHT_WARMTH(26), SATURATION(27), SKIES(28), STONE(29), LEAVES(30),
-        LOOK_LESS(31), WHITES(32), SHADOW_TINT(33), HIGHLIGHT_TINT(34), DETAIL(35)
+        LOOK_LESS(31), WHITES(32), SHADOW_TINT(33), HIGHLIGHT_TINT(34), DETAIL(35), DUST(36), FRINGE(37), CHROMA(38), GRAIN(39)
     }
 
     operator fun get(s: Slider): Double = v[s.at]
@@ -31,7 +31,7 @@ class FilmPrint private constructor(private val v: DoubleArray) {
     val maker: Int get() = v[12].toInt().mod(3)
 
     /** %.6g like the iPhone app writes it. Omit unused trailing sliders in both recipe versions. */
-    val text: String get() = v.take(if ((FIRST until VALUES).all { v[it] == 0.0 }) FIRST else VALUES).joinToString(" ") { number(it) }
+    val text: String get() = v.take(if ((FIRST until VALUES).all { v[it] == 0.0 }) FIRST else if ((36 until VALUES).all { v[it] == 0.0 }) 36 else VALUES).joinToString(" ") { number(it) }
 
     private fun edit(f: (DoubleArray) -> Unit) = FilmPrint(v.copyOf().also(f))
     fun with(s: Slider, x: Double) = edit { it[s.at] = x }
@@ -67,7 +67,7 @@ class FilmPrint private constructor(private val v: DoubleArray) {
         val src = if (o.old && !old) o.renewed() else o
         return (if (src.old) this else renewed()).edit { n -> for (i in 13..15) n[i] = src.v[i]; for (i in 18 until VALUES) n[i] = src.v[i] }
     }
-    fun reset() = edit { n -> n[13] = 0.0; n[15] = 0.0; for (i in 18 until VALUES) n[i] = 0.0; n[Slider.LIGHT.at] = if (old) 0.5 else Slider.LIGHT.normal }
+    fun reset() = edit { n -> n[13] = 0.0; n[15] = 0.0; for (i in 18..35) n[i] = 0.0; n[Slider.LIGHT.at] = if (v[0] < 3) 0.5 else Slider.LIGHT.normal; if (!old && !bw) n[22] = 0.1 }
 
     /** Made with an earlier version, so it keeps the colours it had. */
     val old: Boolean get() = v[0] < VERSION
@@ -92,26 +92,26 @@ class FilmPrint private constructor(private val v: DoubleArray) {
 
     companion object {
         const val KEY = "NegativesFilm"
-        const val VALUES = 36
+        const val VALUES = 40
         /** NF_VERSION in film.h */
-        const val VERSION = 3
+        const val VERSION = 4
 
         const val USUAL_DETAIL = 70.0
 
         /** NR_FILM in native.h: from here on, full-size colour is made the way for scanned film. */
         private const val FILM_WAY = 2
 
-        private const val CLEAN = 1024
-        private const val GREY = 2048
-
-        /** The same for a finished file: also fringes of the lens, dust and hairs (NR_CLEAN). Prints made before version 2 stay as they were. */
-        fun fileQuality(s: JSONObject, best: Boolean, clean: Boolean): Int {
-            val f = of(s)
-            return rawQuality(s, best) + if (!clean || f == null || f.v[0] < 2.0) 0 else CLEAN + if (f.bw) GREY else 0
+        /** Same bit layout as native.h. Zoom and export render the same scan. */
+        fun fileQuality(s: JSONObject, best: Boolean, clean: Boolean, period: Int = 6): Int {
+            val f = of(s) ?: return if (best) 1 else 0
+            var q = FILM_WAY + Math.round(f.detail).toInt()
+            fun enabled(k: Slider) = if (f[k] == 0.0) clean && f.v[0] >= 2 && period == 6 else f[k] > 0
+            if (enabled(Slider.DUST)) q += 4096 + if (f.bw) 2048 else 0
+            if (enabled(Slider.FRINGE)) q += 8192
+            if (!f.old) q += if (period == 2) 16384 else 512
+            return q + 32768 * Math.round(f[Slider.CHROMA]*100).toInt() + 4194304 * Math.round(f[Slider.GRAIN]*100).toInt()
         }
-
-        /** Which way full-size colour is made (nr_raw_full). */
-        fun rawQuality(s: JSONObject, best: Boolean): Int = of(s)?.let { FILM_WAY + Math.round(it.detail).toInt() } ?: if (best) 1 else 0
+        fun rawQuality(s: JSONObject, best: Boolean) = fileQuality(s, best, false)
 
         /** The first version had no more than this. */
         const val FIRST = 31
@@ -126,13 +126,14 @@ class FilmPrint private constructor(private val v: DoubleArray) {
         fun parse(text: String?): FilmPrint? {
             if (text.isNullOrEmpty()) return null
             val a = text.split(' ').filter { it.isNotEmpty() }.map { it.toDoubleOrNull() ?: return null }
-            if ((a.size != VALUES && a.size != FIRST) || a[0] !in 1.0..VERSION.toDouble() || a[0] % 1.0 != 0.0 || a.any { !it.isFinite() || kotlin.math.abs(it) >= 1e6 }) return null
+            if ((a.size != VALUES && a.size != 36 && a.size != FIRST) || a[0] !in 1.0..VERSION.toDouble() || a[0] % 1.0 != 0.0 || a.any { !it.isFinite() || kotlin.math.abs(it) >= 1e6 }) return null
             // Match nf_load so corrupt synced prints fall back to the same curves on both platforms.
             if ((1..3).any { a[it].toFloat() <= 0f } ||
                 a[12] !in 0.0..5.0 || a[12] % 1.0 != 0.0 ||
                 a[13] !in 0.0..2.0 || a[13] % 1.0 != 0.0 ||
                 (a[14] != 0.0 && a[14] != 1.0) || kotlin.math.abs(a[15]) >= 20.0 ||
                 a[17] <= 0.1 || a[17] >= 10.0) return null
+            if (a.size == VALUES && ((36..37).any { a[it] !in listOf(-1.0, 0.0, 1.0) } || (38..39).any { a[it] !in 0.0..1.0 })) return null
             return FilmPrint(a.toDoubleArray().copyOf(VALUES))
         }
 

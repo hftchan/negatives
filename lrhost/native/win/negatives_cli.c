@@ -287,6 +287,7 @@ static float number(const char *arg, float lo, float hi, int integer) {
   return x;
 }
 
+static int chroma, grain;
 static float highlights, shadows; /* 0: those of the style */
 static char *sensor_cal; /* measurements of the roll (sensorcal text), or none */
 static int develop_one(const char *in_path, const char *out_path, int look, int style,
@@ -309,12 +310,12 @@ static int develop_one(const char *in_path, const char *out_path, int look, int 
   int owned_full = 0;
   if (nr_raw_sensor(raw, &S) && S.period == 6) {
     full = (uint16_t *)malloc((size_t)S.w * S.h * 8);
-    if (full && nr_xfilm_adaptive(&S, detail, 1, full)) {
+    if (full && nr_xfilm_adaptive(&S, detail, 2, full)) {
       w = S.w; h = S.h; memcpy(scale, S.scale, sizeof(scale)); owned_full = 1;
     } else { free(full); full = NULL; }
   }
   if (!full) {
-    const uint16_t *ro = nr_raw_full(raw, NR_FILM + (int)(detail * 100.f + 0.5f), &w, &h, scale);
+    const uint16_t *ro = nr_raw_full(raw, NR_BAYER_FIX + NR_FILM + (int)(detail * 100.f + 0.5f), &w, &h, scale);
     if (!ro) { nr_raw_close(raw); fprintf(stderr, "Error demosaicing %s\n", in_path); return 1; }
     full = (uint16_t *)malloc((size_t)w * h * 8);
     if (!full) { nr_raw_close(raw); return 1; }
@@ -356,7 +357,7 @@ static int develop_one(const char *in_path, const char *out_path, int look, int 
     free(full); nr_raw_close(raw); return 1;
   }
   if (force_bw && !photo.bw) {
-    photo.bw = 1;
+    photo.bw = 1; photo.warmth = 0;
     /* Recompute silver-halide exposure on density grid relative to film edge */
     float dg[NF_GRID * 3];
     for (int i = 0; i < NF_GRID; i++)
@@ -379,6 +380,7 @@ static int develop_one(const char *in_path, const char *out_path, int look, int 
     } else fprintf(stderr, "Warning: Dust repair unavailable for this frame.\n");
   }
 
+  if (!nr_denoise(full,w,h,chroma,grain)) { free(full); nr_raw_close(raw); return 1; }
   /* Bake 97^3 high-precision export LUT & develop */
   float gain[3], curve[NR_T];
   float *lut = (float *)malloc(97 * 97 * 97 * 3 * sizeof(float));
@@ -439,7 +441,7 @@ int main(int argc, char **argv) {
            "Usage:\n"
            "  negatives-cli --self-test\n"
            "  negatives-cli develop <in.raf> <out.tif|out.ppm> [--look accurate|kodak|fuji] [--style 0..10, 10 is NLP-like]\n"
-           "                        [--detail 0..100] [--ca] [--flat] [--dust 0..1] [--bw] [--exposure EV] [--contrast -1..1] [--highlights -1..1] [--shadows -1..1] [--bits 8|16]\n"
+           "                        [--detail 0..100] [--colour-noise 0..100] [--smooth-grain 0..100] [--ca] [--flat] [--dust 0..1] [--bw] [--exposure EV] [--contrast -1..1] [--highlights -1..1] [--shadows -1..1] [--bits 8|16]\n"
            "                        [--sensor roll.cal]   sensor dust and faulty pixels the mini PC measured for this roll\n");
     return 0;
   }
@@ -459,6 +461,8 @@ int main(int argc, char **argv) {
         look = !strcmp(l, "kodak") ? 1 : !strcmp(l, "fuji") ? 2 : 0;
       } else if (!strcmp(argv[i], "--style") && i + 1 < argc) style = (int)number(argv[++i], 0, NF_STYLES - 1, 1);
       else if (!strcmp(argv[i], "--detail") && i + 1 < argc) detail = number(argv[++i], 0, 100, 0) / 100.f;
+      else if (!strcmp(argv[i], "--colour-noise") && i+1 < argc) chroma = (int)number(argv[++i],0,100,1);
+      else if (!strcmp(argv[i], "--smooth-grain") && i+1 < argc) grain = (int)number(argv[++i],0,100,1);
       else if (!strcmp(argv[i], "--ca")) do_ca = 1;
       else if (!strcmp(argv[i], "--flat")) do_flat = 1;
       else if (!strcmp(argv[i], "--dust") && i + 1 < argc) dust = number(argv[++i], 0, 1, 0);

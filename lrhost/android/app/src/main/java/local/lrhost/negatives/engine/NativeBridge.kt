@@ -141,6 +141,7 @@ object NativeBridge {
     /** Where the measured dust and faulty pixels of the rolls are; every photo opened after this is corrected. */
     @JvmStatic external fun nativeCalDir(dir: String)
     @JvmStatic external fun nativeRawOpen(path: String): Array<Any?>
+    @JvmStatic external fun nativeScanReport(handle: Long, quality: Int): IntArray?
     @JvmStatic external fun nativeRawClose(handle: Long)
     @JvmStatic external fun nativeRawShrink(handle: Long, crop: IntArray, maxLong: Int): LongArray?
     @JvmStatic external fun nativePicShrink(ptr: Long, w: Int, h: Int, maxLong: Int): LongArray?

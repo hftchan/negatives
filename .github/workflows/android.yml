@@ -137,7 +137,7 @@ jobs:
           echo "PASS: Public APK privacy check clean."
 
           mkdir -p dist
-          cp "$APK" dist/Negatives-3.8.apk
+          cp "$APK" dist/Negatives-3.9.apk
 
       - name: Lock the apps, which contain those constants
         env:
@@ -149,7 +149,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: android-apk
-          path: dist/Negatives-3.8.apk.locked
+          path: dist/Negatives-3.9.apk.locked
 
   # the app used like a person would, on an emulator with a stand-in mini PC next to it (test/android.py)
   emulator:
