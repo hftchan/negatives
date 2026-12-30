@@ -7,6 +7,7 @@ struct FilmLabPanel: View {
   @Environment(Model.self) private var m
   @State private var tab = Tab.film
   @State private var analyzing = false
+  @State private var usedDraft: String?
   @AppStorage("editor.sliderPresets") private var stored = Data()
   @State private var naming = false
   @State private var styleName = ""
@@ -144,6 +145,12 @@ struct FilmLabPanel: View {
   @ViewBuilder private var filmTab2: some View {
     if let q = print {
       method
+      if let draft = ThumbnailDraft.read(photo.id) {
+        Button(usedDraft == photo.id ? "Draft applied" : "Use preview draft") {
+          change { draft.apply(&$0) }
+          usedDraft = photo.id
+        }.buttonStyle(.bordered).disabled(usedDraft == photo.id)
+      }
       if q.old {
         VStack(alignment: .leading, spacing: 6) {
           Button { m.renewFilmLab() } label: { Label("Use New Colours", systemImage: "sparkles").frame(maxWidth: .infinity) }.buttonStyle(.borderedProminent).foregroundStyle(.black)

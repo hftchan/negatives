@@ -41,6 +41,11 @@ import UniformTypeIdentifiers
   var waiting = Set<String>()
   var downloadBatchTotal = 0
   var downloadBatchDone = 0
+  var fractions: [String: Double] = [:]
+  var downloadProgress: Double { min(Double(max(1, downloadBatchTotal)), Double(downloadBatchDone) + fractions.values.reduce(0, +)) }
+  var loadingPreviews = false, waitingWiFi = false
+  var previewNotice = ""
+  var heldDownloads: [String] = []
   @ObservationIgnored var needsScan = false
   @ObservationIgnored var sizes: [String: Int64] = [:]
   @ObservationIgnored var removed: [String: Int64] = [:]
@@ -164,7 +169,7 @@ final class FilmLabSession {
   static func converted(_ snap: String) -> Bool { guard let a = snap.range(of: "ToneCurvePV2012Red\"]={") else { return false }; return converted(snap[a.upperBound...].prefix { $0 != "}" }.split(separator: ",").compactMap { Double($0.split(separator: "=").last ?? "") }) }
   static func converted(_ c: [Double]) -> Bool { c.count > 4 || (c.first ?? 0) > 0 }
   // MARK: photos into the engine
-  func open(_ r: Roll) { guard phase == .ready else { return }; r.opened = true; fetchCalibration(r); fetchIfSmall(r); loadLocalPhotos(r) }
+  func open(_ r: Roll) { guard phase == .ready else { return }; r.opened = true; fetchCalibration(r); if r.ghosts.contains(where: { r.previews[$0] == nil }) { refreshPreviews(r) }; loadLocalPhotos(r) }
   func loadLocalPhotos(_ r: Roll) { let l = r.photos.filter { $0.shot == nil && $0.failed == nil }; for p in l { p.failed = nil; load(p) } }
   @ObservationIgnored private var inFlight = Set<String>(); @ObservationIgnored private var batch = (n: 0, t: 0.0)
   private func load(_ p: Photo) { guard inFlight.insert(p.id).inserted else { return }; if batch.n == 0 { batch.t = ms() }; batch.n += 1; Keeper.shared.work("load", true); p.roll.coming += 1; let fresh = p.snap == nil, before = p.snap, turned = p.rot; Task { @MainActor in do { let s = try await engine.add(p.src, rot: fresh && p.roll.seen[p.name]?.look == nil ? nil : p.rot, snap: p.snap); if p.roll.gone || !p.roll.photos.contains(p) /* deleted while it was read */ { engine.remove(s.id) } else {
