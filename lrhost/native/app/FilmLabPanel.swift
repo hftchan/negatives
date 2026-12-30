@@ -62,7 +62,7 @@ struct FilmLabPanel: View {
       .onDisappear { m.greyPick = false; m.dustTool = nil; m.lightAt = nil }
       .onReceive(NotificationCenter.default.publisher(for: .tool)) { if let t = ($0.object as? String).flatMap(Tab.init(rawValue:)), tabs.contains(t) { tab = t } }
 
-      if print != nil, tab != .curve { HistogramView(photo: photo, bw: isBW).padding(.horizontal, 14).padding(.bottom, 6) }
+      if print != nil, tab != .curve, tab != .repair { HistogramView(photo: photo, bw: isBW).padding(.horizontal, 14).padding(.bottom, 6) }
       Divider().opacity(0.5)
 
       ScrollView {

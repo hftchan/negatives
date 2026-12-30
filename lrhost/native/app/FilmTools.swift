@@ -111,6 +111,8 @@ struct CurveEditor: View {
   let bw: Bool
   let photo: Photo
   @Environment(Model.self) private var m
+  @Environment(\.horizontalSizeClass) private var across
+  private var wide: Bool { across == .regular }
   @State private var which = PrintTools.Curve.all
   @State private var held: Int?
   @State private var gone = false
@@ -119,9 +121,25 @@ struct CurveEditor: View {
   private var ink: Color { [.white, .red, .green, .blue][which.rawValue] }
   var body: some View {
     VStack(alignment: .leading, spacing: 10) {
-      if !bw {
-        Picker("Curve", selection: $which) { ForEach(PrintTools.Curve.allCases) { Text($0.title).tag($0) } }.pickerStyle(.segmented)
-      }
+      // one row, so that the whole curve stays in view on a phone
+      HStack(spacing: 2) {
+        if !bw {
+          ForEach(PrintTools.Curve.allCases) { c in
+            Button { which = c } label: {
+              Circle().fill([Color(white: 0.8), .red, .green, .blue][c.rawValue]).frame(width: 18, height: 18).padding(5)
+                .overlay { Circle().stroke(which == c ? Color.white : .clear, lineWidth: 2) }.frame(width: 38, height: 36).contentShape(Rectangle())
+            }.buttonStyle(.plain).accessibilityLabel(c.title).accessibilityAddTraits(which == c ? .isSelected : [])
+          }
+        }
+        Spacer()
+        Menu {
+          Button("More contrast") { set([(0, 0), (0.25, 0.19), (0.75, 0.81), (1, 1)]) }
+          Button("Softer contrast") { set([(0, 0), (0.25, 0.30), (0.75, 0.70), (1, 1)]) }
+          Button("Faded blacks") { set([(0, 0.07), (0.2, 0.21), (0.6, 0.61), (1, 1)]) }
+          Button("Slide film") { set([(0, 0), (0.18, 0.10), (0.5, 0.52), (0.8, 0.90), (1, 1)]) }
+        } label: { Text("Start From") }.padding(.trailing, 12)
+        Button("Reset") { tools.curves[which.rawValue] = PrintTools.straight }.disabled(points == PrintTools.straight)
+      }.font(.subheadline)
       GeometryReader { g in
         let s = g.size
         ZStack {
@@ -143,18 +161,8 @@ struct CurveEditor: View {
           .onChanged { v in touch(v.startLocation, v.location, s) }
           .onEnded { _ in if gone, let i = held { tools.curves[which.rawValue].remove(at: i) }; held = nil; gone = false })
       }
-      .aspectRatio(1.25, contentMode: .fit).frame(maxWidth: 420)
+      .frame(maxWidth: wide ? 420 : .infinity).frame(height: wide ? 320 : 160)
       .accessibilityLabel("\(which.title) curve, \(points.count) points").accessibilityIdentifier("curve")
-      HStack {
-        Menu {
-          Button("More contrast") { set([(0, 0), (0.25, 0.19), (0.75, 0.81), (1, 1)]) }
-          Button("Softer contrast") { set([(0, 0), (0.25, 0.30), (0.75, 0.70), (1, 1)]) }
-          Button("Faded blacks") { set([(0, 0.07), (0.2, 0.21), (0.6, 0.61), (1, 1)]) }
-          Button("Slide film") { set([(0, 0), (0.18, 0.10), (0.5, 0.52), (0.8, 0.90), (1, 1)]) }
-        } label: { Label("Start From", systemImage: "point.topleft.down.to.point.bottomright.curvepath") }
-        Spacer()
-        Button("Reset Curve") { tools.curves[which.rawValue] = PrintTools.straight }.disabled(points == PrintTools.straight)
-      }.buttonStyle(.bordered).font(.subheadline)
       Text("Tap to add a point. Drag a point out of the frame to remove it. The All curve keeps the colours as they are.").font(.caption).foregroundStyle(.secondary)
     }
     .task(id: photo.version) {
