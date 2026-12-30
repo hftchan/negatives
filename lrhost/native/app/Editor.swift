@@ -54,7 +54,7 @@ struct EditorView: View {
     .onChange(of: m.current) { if tool != .none { leave() }; bare = false; if let p = m.current { port.clamp(p) } }
     .onChange(of: m.panel?.id) { collapsed = false }
     .onChange(of: m.filmLabSession != nil) { _, open in if open { collapsed = false } }
-    .sensoryFeedback(.selection, trigger: m.current)
+    .onChange(of: m.current) { UISelectionFeedbackGenerator().selectionChanged() }
     .alert("Save Version", isPresented: $naming) {
       TextField("Version name", text: $name)
       Button("Cancel", role: .cancel) {}

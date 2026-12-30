@@ -25,7 +25,8 @@ struct LabTabs: View {
       }
       .onChange(of: tab) { _, t in withAnimation { reader.scrollTo(t, anchor: .center) } }
     }
-    .sensoryFeedback(.selection, trigger: tab)
+    // not sensoryFeedback: on iPad it reads the view after it is gone, and the app stops (iOS 26.2)
+    .onChange(of: tab) { UISelectionFeedbackGenerator().selectionChanged() }
   }
 }
 
@@ -171,7 +172,7 @@ struct CurveEditor: View {
       let b = box(photo.s), r = await Task.detached(priority: .userInitiated) { Histogram.of(pic, plan, b, space: .sRGB) }.value
       if !Task.isCancelled { h = r }
     }
-    .sensoryFeedback(.selection, trigger: held)
+    .onChange(of: held) { UISelectionFeedbackGenerator().selectionChanged() }
   }
   private func set(_ l: [(Double, Double)]) { tools.curves[which.rawValue] = l.map { PrintTools.Point(x: $0.0, y: $0.1) } }
   private func touch(_ from: CGPoint, _ at: CGPoint, _ s: CGSize) {
@@ -225,7 +226,7 @@ struct MixerView: View {
                   left: k == 0 ? "To \(PrintTools.colours[(colour + 7) % 8].lowercased())" : nil, right: k == 0 ? "To \(PrintTools.colours[(colour + 1) % 8].lowercased())" : nil)
       }
     }
-    .sensoryFeedback(.selection, trigger: colour)
+    .onChange(of: colour) { UISelectionFeedbackGenerator().selectionChanged() }
   }
 }
 
