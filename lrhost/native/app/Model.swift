@@ -43,7 +43,8 @@ import UniformTypeIdentifiers
   var downloadBatchDone = 0
   var fractions: [String: Double] = [:]
   var downloadProgress: Double { min(Double(max(1, downloadBatchTotal)), Double(downloadBatchDone) + fractions.values.reduce(0, +)) }
-  var loadingPreviews = false, waitingWiFi = false
+  var loadingPreviews = false
+  var waitingWiFi = false
   var previewNotice = ""
   var heldDownloads: [String] = []
   @ObservationIgnored var needsScan = false
@@ -63,6 +64,7 @@ enum Route: Hashable { case roll(Roll), editor(Roll) }
 final class FilmLabSession {
   let photos: [Photo]
   let backups: [String: (settings: Obj, recipe: FilmLab.Recipe?, done: Bool)]
+  var usedDrafts = Set<String>()
   init(photos: [Photo]) {
     self.photos = photos
     var b: [String: (Obj, FilmLab.Recipe?, Bool)] = [:]
@@ -377,6 +379,7 @@ final class FilmLabSession {
   }
   func commitFilmLab() {
     guard let session = filmLabSession else { return }
+    session.usedDrafts.forEach(ThumbnailDraft.forget) // it is part of the edit now, and must not be added twice
     midEditTask?.cancel(); unsent.removeAll(); original.removeAll()
     filmLabSession = nil
     for p in session.photos {

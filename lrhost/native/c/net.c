@@ -112,11 +112,12 @@ int nr_net_upload(const char *path, const char *file) { char h[4096], *b = 0; st
   size_t n = 0; while (n < 65536 && (r = recv(s, b + n, 65536 - n, 0)) > 0) { n += r; b[n] = 0; if (strstr(b, "\r\n")) break; } b[n] = 0; if (n > 12 && !strncmp(b, "HTTP/1.", 7)) code = atoi(b + 9);
 end: free(b); close(d); if (s >= 0) close(s); return code; }
 NRReply nr_net_post(const char *path, const char *b, size_t n) { return ask("POST", path, b, n, 6000); }
-int nr_net_file(const char *path, const char *to) { char h[4096], part[P]; if (strlen(path) > 3000) return 0; if (core_offline || !HOST[0] || snprintf(part, sizeof part, "%s.part", to) >= (int)sizeof part) return 0;
+int nr_net_file(const char *path, const char *to) { return nr_net_file_until(path, to, 0); }
+int nr_net_file_until(const char *path, const char *to, const volatile int *stop) { char h[4096], part[P]; if (strlen(path) > 3000) return 0; if (core_offline || !HOST[0] || snprintf(part, sizeof part, "%s.part", to) >= (int)sizeof part) return 0;
   if (is_https) { if (!ext_file) return 0; char u[4096]; if (snprintf(u, sizeof u, "%s%s", SERVER, path) >= (int)sizeof u) return 0; return ext_file(u, to); }
   int s = dial(HOST, HPORT, 6000); if (s < 0) return 0; int k = snprintf(h, sizeof h, "GET %s%s HTTP/1.0\r\nHost: %s:%s\r\n\r\n", PREFIX, path, HOST, HPORT), ok = 0; char *b = malloc(65537), *e = 0; size_t n = 0; ssize_t r; if (sendall(s, h, k)) goto end;
   while (n < 65536 && (r = recv(s, b + n, 65536 - n, 0)) > 0) { n += r; b[n] = 0; if ((e = strstr(b, "\r\n\r\n"))) break; } if (!e || strncmp(b, "HTTP/1.", 7) || atoi(b + 9) != 200) goto end; *e = 0; const char *l = hdr(b, "content-length"); long long left = l ? atoll(l) : -1; if (left <= 0) goto end; int d = open(part, O_WRONLY | O_CREAT | O_TRUNC, 0600); if (d < 0) goto end; size_t at = e + 4 - b;
-  while (left > 0) { if (at == n) { r = recv(s, b, 65536, 0); if (r <= 0) break; n = r; at = 0; } ssize_t w = write(d, b + at, n - at); if (w <= 0) break; at += w; left -= w; } ok = !close(d) && !left && !rename(part, to); if (!ok) unlink(part);
+  while (left > 0) { if (stop && *stop) break; if (at == n) { r = recv(s, b, 65536, 0); if (r <= 0) break; n = r; at = 0; } ssize_t w = write(d, b + at, n - at); if (w <= 0) break; at += w; left -= w; } ok = !close(d) && !left && !rename(part, to); if (!ok) unlink(part);
 end: free(b); close(s); return ok; }
 void nr_net_flush(void) { if (!core_offline) bg(flusher, 0); }
 const char *nr_net_server(void) { return SERVER; }

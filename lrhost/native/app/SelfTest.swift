@@ -279,6 +279,81 @@ import SwiftUI
         throw error
       }
     }),
+    ("Download an album, pause, resume, Wi-Fi only, preview drafts", { [self] in
+      let file = try need().src.file, names = (1...4).map { "DSCF000\($0).raf" }, folder = Model.dir("d/raw/synctest"), fm = FileManager.default
+      let setting = UserDefaults.standard.object(forKey: "downloads.wifiOnly")
+      m.syncTesting = true
+      defer {
+        PhotoNetwork.shared.pretend(nil)
+        UserDefaults.standard.set(setting, forKey: "downloads.wifiOnly")
+        m.syncTesting = false; m.path = []
+      }
+      @MainActor func wipe() async {
+        if let r = m.rolls.first(where: { $0.id == "synctest" }) { m.delete(r) }
+        _ = try? await SyncClient.request(method: "POST", path: "/sync/delete?id=synctest", body: Data())
+      }
+      await wipe()
+      do {
+        try fm.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        for n in names { try fm.copyItem(atPath: file, toPath: folder + "/" + n) }
+        let a = Roll("synctest", "Download check")
+        a.updatedAt = Model.stamp
+        m.rolls.insert(a, at: 0)
+        m.arrived(a, last: true)
+        await until(300) { a.upload == nil && a.coming == 0 && a.photos.count == 4 && a.photos.allSatisfy { $0.shot != nil } }
+        guard names.allSatisfy(a.cloud.contains) else { throw Fail("The photos did not reach the mini PC") }
+        m.delete(a)
+        guard await m.syncAll(), let b = m.rolls.first(where: { $0.id == "synctest" }) else { throw Fail(m.syncIssue ?? "The roll did not come back") }
+        // opening an album brings thumbnails, never the originals by itself
+        m.path = [.roll(b)]
+        m.open(b)
+        await until(60) { !b.loadingPreviews && b.previews.count == 4 }
+        await pause(1.5)
+        let thumbsOnly = b.previews.count == 4 && b.photos.isEmpty && !m.downloadingRolls.contains(b.id)
+        await shot("11-album")
+        // a draft on a thumbnail: kept, added once, limited
+        let key = b.id + "/" + names[0]
+        UserDefaults.standard.set(try JSONEncoder().encode(ThumbnailDraft(exposure: 1, contrast: 0.2, warmth: -0.1, saturation: 0.5)), forKey: ThumbnailDraft.key(key))
+        var drafted = false
+        if let d = ThumbnailDraft.read(key), var q = FilmPrint(text: "") ?? m.current?.filmLab?.print.flatMap(FilmPrint.init(text:)) ?? roll?.photos.lazy.compactMap({ $0.filmLab?.print }).compactMap(FilmPrint.init(text:)).first {
+          q[.exposure] = 1.5; q[.contrast] = 0; d.apply(&q)
+          drafted = q[.exposure] == 2 && abs(q[.contrast] - 0.2) < 1e-6
+        } else { drafted = ThumbnailDraft.read(key)?.contrast == 0.2 }
+        ThumbnailDraft.forget(key)
+        drafted = drafted && ThumbnailDraft.read(key) == nil
+        // Download All, pause while the first are on their way, and resume at once: none may get lost
+        var over = false
+        let first = m.fetchOriginals(b)
+        await until(20) { !b.fractions.isEmpty || !b.photos.isEmpty }
+        let total = b.downloadBatchTotal
+        m.pauseDownloads(b)
+        let held = b.heldDownloads
+        let second = m.fetchSelected(b, names: held)
+        await until(120) { if b.downloadProgress > Double(max(1, b.downloadBatchTotal)) + 0.001 { over = true }; return !m.downloadingRolls.contains(b.id) }
+        _ = await first?.value; _ = await second?.value
+        let want = try fm.attributesOfItem(atPath: file)[.size] as? Int
+        let whole = try names.allSatisfy { try fm.fileExists(atPath: folder + "/" + $0) && fm.attributesOfItem(atPath: folder + "/" + $0)[.size] as? Int == want }
+        let resumed = whole && b.ghosts.isEmpty && total == 4 && !over
+        await until(120) { b.photos.count == 4 && b.photos.allSatisfy { $0.shot != nil } }
+        // Wi-Fi only without Wi-Fi: wait, do not fail. When Wi-Fi is back it goes on by itself
+        m.removeDownloads(b)
+        UserDefaults.standard.set(true, forKey: "downloads.wifiOnly")
+        PhotoNetwork.shared.pretend(false)
+        let third = m.fetchSelected(b, names: [names[0], names[1]])
+        await pause(2.5)
+        let waited = b.waitingWiFi && b.photos.isEmpty && m.downloadingRolls.contains(b.id)
+        await shot("11-waiting")
+        PhotoNetwork.shared.pretend(true)
+        let arrived = await third?.value ?? false
+        let chosen = Set(b.photos.map(\.name)) == Set(names.prefix(2)) && b.ghosts.count == 2
+        await until(60) { b.photos.allSatisfy { $0.shot != nil } }
+        await wipe()
+        return (thumbsOnly && drafted && resumed && waited && arrived && chosen, ["thumbnailsOnly": .bool(thumbsOnly), "draft": .bool(drafted), "resumed": .bool(resumed), "heldAtPause": J(held.count), "waitedForWiFi": .bool(waited), "onlyChosen": .bool(arrived && chosen)])
+      } catch {
+        await wipe()
+        throw error
+      }
+    }),
     ("A whole roll of 36", { [self] in guard let r = roll else { throw Fail("no roll") }; let d = Model.dir("d/raw/selftest"), src = r.photos.map(\.src.file); guard !src.isEmpty, src.count <= 36 else { throw Fail("No usable sample roll") }; for k in r.photos.count..<36 { try FileManager.default.copyItem(atPath: src[k % src.count], toPath: d + String(format: "/DSCF1%02d.raf", k)) }; let t = ms(); m.arrived(r, last: true); await until(300) { r.coming == 0 && r.photos.allSatisfy { $0.shot != nil || $0.failed != nil } }; let e = ms() - t; for (k, p) in r.photos.enumerated() where k % 5 == 3 && p.shot != nil { m.rotate([p]) }; m.path = [.roll(r)]; m.current = nil; await until(10) { r.photos.allSatisfy { $0.thumb != nil } }; let bad = r.photos.filter { $0.failed != nil }.count; await shot("2-roll"); NotificationCenter.default.post(name: .tool, object: "select"); await shot("2-select"); NotificationCenter.default.post(name: .tool, object: ""); m.path = []; await pause(0.5); await shot("1-rolls"); return (r.photos.count == 36 && bad == 0, ["ms": J(Int(e)), "perPhoto": J(Int(e / 34)), "failed": J(bad)]) }),
     ("Exporting ten", { [self] in guard let r = roll else { throw Fail("no roll") }; let l = Array(r.photos.filter { $0.shot != nil }.prefix(10)); var x = ExportOptions(); x.long = 2048; let j = ExportJob(l, x, .files), t = ms(); await m.produce(j); let elapsed = ms() - t
       let ordered = j.files.map { $0.deletingPathExtension().lastPathComponent } == l.map(\.title)

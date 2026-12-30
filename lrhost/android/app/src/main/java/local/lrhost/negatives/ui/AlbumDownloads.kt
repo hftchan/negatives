@@ -73,7 +73,7 @@ private fun readDraft(c: Context, key: String) = drafts(c).getString(key, null)?
     ?.mapNotNull { it.toFloatOrNull()?.takeIf { x -> x.isFinite() } }?.takeIf { it.size == 4 }
 
 @Composable
-internal fun DraftButton(id: String, change: ((FilmPrint) -> FilmPrint) -> Unit) {
+internal fun DraftButton(id: String, used: () -> Unit, change: ((FilmPrint) -> FilmPrint) -> Unit) {
     val context = LocalContext.current
     val v = remember(id) { readDraft(context, id) } ?: return
     var applied by remember(id) { mutableStateOf(false) }
@@ -89,6 +89,7 @@ internal fun DraftButton(id: String, change: ((FilmPrint) -> FilmPrint) -> Unit)
             result
         }
         applied = true
+        used()
     }) { Text(if (applied) "Draft applied" else "Use preview draft") }
 }
 

@@ -159,6 +159,8 @@ class FilmLabSession(val photos: List<PhotoModel>) {
     val backups: Map<String, Triple<String, FilmLab.Recipe?, Boolean>> = photos.associate {
         it.id to Triple(it.settings.toString(), it.filmLab, it.done)
     }
+    /** Preview drafts taken over in this session; once applied they are part of the edit. */
+    val usedDrafts = HashSet<String>()
 }
 
 class PlugNode(j: JSONObject, val window: PlugWindow) {
@@ -1047,6 +1049,9 @@ class NegativesAppState(val context: Context) {
 
     fun commitFilmLab() {
         val session = filmLabSession ?: return
+        if (session.usedDrafts.isNotEmpty()) context.getSharedPreferences("preview-drafts", Context.MODE_PRIVATE).edit().apply {
+            session.usedDrafts.forEach { remove(it) }
+        }.apply()
         midEditJob?.cancel(); unsent.clear(); original.clear()
         filmLabSession = null
         greyPick = false

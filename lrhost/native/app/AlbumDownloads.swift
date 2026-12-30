@@ -4,24 +4,39 @@ import Network
 // This setting is for photos. Small sync messages (such as marks) can still arrive.
 final class PhotoNetwork: @unchecked Sendable {
   static let shared = PhotoNetwork()
-  private let monitor = NWPathMonitor()
+  private let monitor = NWPathMonitor(), wifiMonitor = NWPathMonitor(requiredInterfaceType: .wifi)
   private let wifi = Locked(false)
+  // With Tailscale on, the usual path can be the tunnel and name no Wi-Fi. So Wi-Fi is asked for by itself,
+  // and mobile data (also Wi-Fi Assist) still rules it out.
+  private let seen = Locked((wifi: false, cellular: false))
   static var restricted: Bool { UserDefaults.standard.bool(forKey: "downloads.wifiOnly") }
-  var allowed: Bool { !Self.restricted || wifi.use { $0 } }
+  private let pretended = Locked(nil as Bool?)
+  var allowed: Bool { !Self.restricted || pretended.use { $0 } ?? wifi.use { $0 } }
+  /// for the self-test: act as if there is, or is no, Wi-Fi
+  func pretend(_ on: Bool?) { pretended.use { $0 = on } }
   private init() {
     monitor.pathUpdateHandler = { [weak self] path in
-      let ready = path.status == .satisfied && path.usesInterfaceType(.wifi) && !path.usesInterfaceType(.cellular)
-      self?.wifi.use { $0 = ready }
-      if ready && Self.restricted {
+      self?.changed { $0.cellular = path.usesInterfaceType(.cellular) }
+    }
+    wifiMonitor.pathUpdateHandler = { [weak self] path in
+      self?.changed { $0.wifi = path.status == .satisfied }
+    }
+    let queue = DispatchQueue(label: "photo.network")
+    monitor.start(queue: queue)
+    wifiMonitor.start(queue: queue)
+  }
+  private func changed(_ note: (inout (wifi: Bool, cellular: Bool)) -> Void) {
+      let ready = seen.use { note(&$0); return $0.wifi && !$0.cellular }
+      let before = wifi.use { old in defer { old = ready }; return old }
+      if ready != before && Self.restricted {
         Task { @MainActor in
           let m = Model.shared
-          guard m.canSync else { return }
+          for r in m.rolls where m.downloadingRolls.contains(r.id) { r.waitingWiFi = !ready }
+          guard ready, m.canSync else { return }
           for r in m.rolls where r.opened && !r.gone && !r.ghosts.isEmpty { m.refreshPreviews(r) }
           if m.phase == .ready { m.resumePersistedDownloads() }
         }
       }
-    }
-    monitor.start(queue: DispatchQueue(label: "photo.network"))
   }
 }
 
@@ -89,6 +104,7 @@ struct ThumbnailDraft: Codable {
   static func read(_ id: String) -> ThumbnailDraft? {
     UserDefaults.standard.data(forKey: key(id)).flatMap { try? JSONDecoder().decode(Self.self, from: $0) }
   }
+  static func forget(_ id: String) { UserDefaults.standard.removeObject(forKey: key(id)) }
   func apply(_ p: inout FilmPrint) {
     p[.exposure] = min(2, max(-2, p[.exposure] + exposure))
     p[.contrast] = min(1, max(-1, p[.contrast] + contrast))

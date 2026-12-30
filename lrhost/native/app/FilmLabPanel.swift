@@ -149,6 +149,7 @@ struct FilmLabPanel: View {
         Button(usedDraft == photo.id ? "Draft applied" : "Use preview draft") {
           change { draft.apply(&$0) }
           usedDraft = photo.id
+          m.filmLabSession?.usedDrafts.insert(photo.id)
         }.buttonStyle(.bordered).disabled(usedDraft == photo.id)
       }
       if q.old {
