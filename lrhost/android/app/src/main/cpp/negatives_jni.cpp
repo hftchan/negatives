@@ -291,6 +291,15 @@ JNIEXPORT jintArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nati
     return out;
 }
 
+JNIEXPORT jint JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeRawMarks(JNIEnv *env, jclass, jlong handle, jstring jText) {
+    if (!handle || !jText) return 0;
+    const char *text = env->GetStringUTFChars(jText, nullptr);
+    if (!text) return 0;
+    int n = nr_raw_marks(reinterpret_cast<NRRaw *>(handle), text);
+    env->ReleaseStringUTFChars(jText, text);
+    return n;
+}
+
 JNIEXPORT void JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeRawClose(JNIEnv *, jclass, jlong handle) {
     if (handle) nr_raw_close(reinterpret_cast<NRRaw *>(handle));
 }

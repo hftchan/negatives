@@ -142,6 +142,8 @@ object NativeBridge {
     @JvmStatic external fun nativeCalDir(dir: String)
     @JvmStatic external fun nativeRawOpen(path: String): Array<Any?>
     @JvmStatic external fun nativeScanReport(handle: Long, quality: Int): IntArray?
+    /** From now on this open photo is without the dust and hairs in the text; "" gives the scan back. */
+    @JvmStatic external fun nativeRawMarks(handle: Long, text: String): Int
     @JvmStatic external fun nativeRawClose(handle: Long)
     @JvmStatic external fun nativeRawShrink(handle: Long, crop: IntArray, maxLong: Int): LongArray?
     @JvmStatic external fun nativePicShrink(ptr: Long, w: Int, h: Int, maxLong: Int): LongArray?

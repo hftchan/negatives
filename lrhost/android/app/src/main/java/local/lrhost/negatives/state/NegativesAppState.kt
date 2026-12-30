@@ -335,6 +335,13 @@ class NegativesAppState(val context: Context) {
     var filmLabSession by mutableStateOf<FilmLabSession?>(null)
     /** Film Lab 2: the next tap on the photo names something grey. */
     var greyPick by mutableStateOf(false)
+    enum class DustTool { DOT, HAIR }
+    /** What a tap on the photo does while the Repair tab's tool is on. */
+    var dustTool by mutableStateOf<DustTool?>(null)
+    /** Radius on the screen in dp, so zooming in makes it finer. */
+    var dustSize by mutableStateOf(14.0)
+    /** The first end of a hair. */
+    var hairFrom by mutableStateOf<Pair<Double, Double>?>(null)
     val plugWindows = mutableStateListOf<PlugWindow>()
     var toast by mutableStateOf<String?>(null)
     var plugBusy by mutableStateOf(false)
@@ -394,7 +401,7 @@ class NegativesAppState(val context: Context) {
     private var convertSet: List<PhotoModel> = emptyList()
 
     // Callback wired by EditorScreen to push GPU texture uploads / drops
-    var onGpuUpload: ((String, Pic, Int) -> Unit)? = null
+    var onGpuUpload: ((String, Pic, Int, String) -> Unit)? = null
     var onGpuDrop: ((String) -> Unit)? = null
 
     init {
@@ -709,8 +716,9 @@ class NegativesAppState(val context: Context) {
             for (q in targets) {
                 if (q.shot == null || q.roll.gone) continue
                 runCatching {
-                    val pic = eng.pixelsBig(q.src)
-                    withContext(Dispatchers.Main) { onGpuUpload?.invoke(q.id, pic, 2) }
+                    val marks = DustMarks.text(q.settings)
+                    val pic = eng.pixelsBig(q.src, marks)
+                    withContext(Dispatchers.Main) { if (marks == DustMarks.text(q.settings)) onGpuUpload?.invoke(q.id, pic, 2, marks) else pic.close() }
                 }
             }
         }
@@ -924,6 +932,34 @@ class NegativesAppState(val context: Context) {
         }
     }
 
+    /** A tap with the dust tool. perDp: how much of the picture's width one dp of the screen covers. */
+    fun tapDust(p: PhotoModel, atX: Double, atY: Double, perDp: Double) {
+        val tool = dustTool ?: return
+        val shot = p.shot ?: return
+        if (shot.w <= 0 || perDp <= 0) return
+        val marks = DustMarks.of(p.settings)
+        val x = atX.coerceIn(0.0, 1.0); val y = atY.coerceIn(0.0, 1.0)
+        val from = hairFrom
+        val hit = if (from == null) marks.hit(x, y, shot.h.toDouble() / shot.w) else -1
+        if (hit >= 0) { setDust(p, DustMarks(marks.list.filterIndexed { i, _ -> i != hit })); return }
+        if (tool == DustTool.HAIR && from == null) { hairFrom = Pair(x, y); return }
+        hairFrom = null
+        if (marks.list.size >= DustMarks.MOST) { say("One photo can have ${DustMarks.MOST} marks"); return }
+        val (x0, y0) = from ?: Pair(x, y)
+        setDust(p, DustMarks(marks.list + DustMarks.Mark(x0, y0, x, y, minOf(DustMarks.WIDEST, dustSize * perDp))))
+    }
+
+    fun setDust(p: PhotoModel, marks: DustMarks) {
+        val next = JSONObject(p.settings.toString())
+        marks.write(next)
+        p.settings = next
+        p.version++
+        p.cachedPlan = null
+        redrawThumb(p)
+        if (currentPhoto === p) gpuRedrawTick++
+        sendSoon(p)
+    }
+
     fun updateFilmLab(p: PhotoModel, recipe: FilmLab.Recipe) {
         p.filmLab = recipe
         val dev = FilmLab.developSettings(recipe)
@@ -1054,7 +1090,7 @@ class NegativesAppState(val context: Context) {
         }.apply()
         midEditJob?.cancel(); unsent.clear(); original.clear()
         filmLabSession = null
-        greyPick = false
+        greyPick = false; dustTool = null; hairFrom = null
         for (p in session.photos) {
             p.eid?.let { engine?.prepare(listOf(it), p.settings) }
             redrawThumb(p)
@@ -1067,7 +1103,7 @@ class NegativesAppState(val context: Context) {
         midEditJob?.cancel(); unsent.clear()
         val sent = HashMap(original); original.clear()
         filmLabSession = null
-        greyPick = false
+        greyPick = false; dustTool = null; hairFrom = null
         for (p in session.photos) {
             session.backups[p.id]?.let { (sJson, rec, wasDone) ->
                 p.settings = JSONObject(sJson)

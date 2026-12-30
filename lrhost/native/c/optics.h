@@ -105,6 +105,9 @@ typedef int (*NRRememberSample)(void *context, int x, int y, uint16_t original);
 int nr_cal_record(const NRSensor *s, uint16_t *raw, const char *text, int *spots, int *pixels,
                   NRRememberSample remember, void *context);
 
+/* 7. Dust and hairs the user pointed at (nr_raw_marks in native.h). Returns how many were repaired; -1: remember said no. */
+int nr_heal(const NRSensor *s, uint16_t *raw, const char *text, NRRememberSample remember, void *context);
+
 #ifdef __cplusplus
 }
 #endif

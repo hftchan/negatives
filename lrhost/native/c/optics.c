@@ -1686,3 +1686,139 @@ int nr_cal_record(const NRSensor *s, uint16_t *raw, const char *text, int *spots
   if (pixels) *pixels = H;
   return 1;
 }
+
+/* ============================================================================
+ * 7. DUST AND HAIRS THE USER POINTED AT
+ * The text: "1" and then five numbers for each mark: from x y, to x y, radius; parts of the picture's width, height, width.
+ * A mark is a dot (both ends the same) or a hair (a line). Its pixels are copied from the clean film next to it, always from a
+ * place with the same colours of filter above it, so the grain is real; then the copy is brought to the brightness and colour that
+ * the edge of the mark has, all the way round. Nothing outside the marks changes, and no mark is ever used to fill another.
+ * ============================================================================ */
+enum { HEAL_EDGE = 192, HEAL_BOX = 12 };
+typedef struct { float x0, y0, x1, y1, r, soft; } HealMark;
+typedef struct { float x, y, v[3]; int bx, by; } HealEdge;
+
+static float heal_far(const HealMark *m, float x, float y) { /* how far from the line */
+  float dx = m->x1 - m->x0, dy = m->y1 - m->y0, l = dx * dx + dy * dy, t = l > 0 ? opt_cl(((x - m->x0) * dx + (y - m->y0) * dy) / l, 0, 1) : 0;
+  return hypotf(x - m->x0 - t * dx, y - m->y0 - t * dy);
+}
+/* the three colours of 12 x 12 pixels (natural log) from a corner that is a multiple of 6. 0: outside, or too bright to know */
+static int heal_box(const NRSensor *s, const uint16_t *raw, int bx, int by, float v[3]) {
+  float sum[3] = {0}; int n[3] = {0}, p = s->period;
+  if (bx < 0 || by < 0 || bx + HEAL_BOX > s->w || by + HEAL_BOX > s->h) return 0;
+  for (int y = by; y < by + HEAL_BOX; y++) for (int x = bx; x < bx + HEAL_BOX; x++) {
+    int c = s->cfa[y % p][x % p]; unsigned q = raw[(size_t)y * s->pitch + x];
+    if (q >= s->white) return 0;
+    sum[c] += (float)q - (float)s->black[y % p][x % p]; n[c]++;
+  }
+  for (int c = 0; c < 3; c++) { if (!n[c]) return 0; v[c] = logf(fmaxf(sum[c] / (float)n[c], .5f)); }
+  return 1;
+}
+/* the places around a mark where the picture is clean */
+static int heal_taken(const unsigned char *taken, int tw, int bx, int by) { /* any of these 12 x 12 pixels in a mark? */
+  const unsigned char *t = taken + (by / 6) * tw + bx / 6; return t[0] || t[1] || t[tw] || t[tw + 1];
+}
+static int heal_ring(const NRSensor *s, const uint16_t *raw, const HealMark *m, const unsigned char *taken, int tw, HealEdge *e) {
+  float dx = m->x1 - m->x0, dy = m->y1 - m->y0, l = hypotf(dx, dy), R = m->r + m->soft + 13.f, round = 2 * 3.14159265f * R + 2 * l;
+  int want = (int)opt_cl(round / 9.f, 12, HEAL_EDGE), n = 0;
+  if (l > 0) { dx /= l; dy /= l; } else dx = 1;
+  for (int i = 0; i < want; i++) { /* walk round the capsule: one side, one cap, the other side, the other cap */
+    float at = round * (float)i / (float)want, half = 3.14159265f * R, x, y;
+    if (at < l) { x = m->x0 + dx * at - dy * R; y = m->y0 + dy * at + dx * R; }
+    else if (at < l + half) { float a = (at - l) / R, u = sinf(a), v = cosf(a); x = m->x1 + (dx * u - dy * v) * R; y = m->y1 + (dy * u + dx * v) * R; }
+    else if (at < 2 * l + half) { float t = at - l - half; x = m->x1 - dx * t + dy * R; y = m->y1 - dy * t - dx * R; }
+    else { float a = (at - 2 * l - half) / R, u = -sinf(a), v = -cosf(a); x = m->x0 + (dx * u - dy * v) * R; y = m->y0 + (dy * u + dx * v) * R; }
+    HealEdge *q = e + n; q->x = x; q->y = y;
+    q->bx = (int)lroundf((x - HEAL_BOX / 2) / 6.f) * 6; q->by = (int)lroundf((y - HEAL_BOX / 2) / 6.f) * 6; /* the nearest corner on the pattern */
+    if (heal_box(s, raw, q->bx, q->by, q->v) && !heal_taken(taken, tw, q->bx, q->by)) n++;
+  }
+  return n;
+}
+/* what the edge says about a pixel inside */
+static void heal_from_edge(const HealEdge *e, const float (*d)[3], int n, float x, float y, float o[3]) {
+  float all = 0; o[0] = o[1] = o[2] = 0;
+  for (int i = 0; i < n; i++) {
+    float dx = x - e[i].x, dy = y - e[i].y, w = dx * dx + dy * dy + 4.f; w = 1.f / (w * sqrtf(w));
+    all += w; for (int c = 0; c < 3; c++) o[c] += w * d[i][c];
+  }
+  for (int c = 0; c < 3; c++) o[c] /= all;
+}
+
+int nr_heal(const NRSensor *s, uint16_t *raw, const char *text, NRRememberSample remember, void *context) {
+  if (!s || !s->raw || !raw || !text || (s->period != 2 && s->period != 6)) return 0;
+  char *end; if (strtol(text, &end, 10) != 1 || end == text) return 0;
+  const float cw = (float)(s->crop[2] > 0 ? s->crop[2] : s->w), ch = (float)(s->crop[3] > 0 ? s->crop[3] : s->h);
+  HealMark *m = (HealMark *)malloc(NR_MARKS * sizeof *m); HealEdge *e = (HealEdge *)malloc(HEAL_EDGE * sizeof *e);
+  const int tw = s->w / 6 + 2, th = s->h / 6 + 2; unsigned char *taken = (unsigned char *)calloc((size_t)tw, (size_t)th);
+  float (*d)[3] = (float (*)[3])malloc(HEAL_EDGE * sizeof *d), (*best)[3] = (float (*)[3])malloc(HEAL_EDGE * sizeof *best);
+  int n = 0, done = 0, failed = 0; double area = 0;
+  if (!m || !e || !taken || !d || !best) goto out;
+  for (const char *p = end; n < NR_MARKS;) {
+    float v[5]; int k = 0;
+    for (; k < 5; k++) { v[k] = strtof(p, &end); if (end == p || !isfinite(v[k])) break; p = end; }
+    if (k < 5) break;
+    if (v[0] < 0 || v[0] > 1 || v[1] < 0 || v[1] > 1 || v[2] < 0 || v[2] > 1 || v[3] < 0 || v[3] > 1 || v[4] <= 0) continue;
+    HealMark q = {(float)s->crop[0] + v[0] * cw, (float)s->crop[1] + v[1] * ch, (float)s->crop[0] + v[2] * cw, (float)s->crop[1] + v[3] * ch, opt_cl(v[4] * cw, 3, .025f * cw), 0};
+    q.soft = opt_cl(.25f * q.r, 2, 8);
+    area += (3.15 * (q.r + q.soft) + 2 * hypot(q.x1 - q.x0, q.y1 - q.y0)) * (q.r + q.soft);
+    if (area > 3e6) break; /* what is kept to undo this stays under 40 MB */
+    m[n++] = q;
+  }
+  for (int i = 0; i < n; i++) {
+    float R = m[i].r + m[i].soft + 5;
+    int x0 = opt_icl((int)((fminf(m[i].x0, m[i].x1) - R) / 6), 0, tw - 1), x1 = opt_icl((int)((fmaxf(m[i].x0, m[i].x1) + R) / 6), 0, tw - 1);
+    int y0 = opt_icl((int)((fminf(m[i].y0, m[i].y1) - R) / 6), 0, th - 1), y1 = opt_icl((int)((fmaxf(m[i].y0, m[i].y1) + R) / 6), 0, th - 1);
+    for (int y = y0; y <= y1; y++) for (int x = x0; x <= x1; x++) if (heal_far(m + i, (float)x * 6 + 3, (float)y * 6 + 3) < m[i].r + m[i].soft + 3) taken[y * tw + x] = 1;
+  }
+  for (int i = 0; i < n && !failed; i++) {
+    const HealMark *q = m + i; const float R = q->r + q->soft;
+    int ring = heal_ring(s, raw, q, taken, tw, e);
+    if (ring < 4) continue;
+    int x0 = opt_icl((int)floorf(fminf(q->x0, q->x1) - R), 0, s->w), x1 = opt_icl((int)ceilf(fmaxf(q->x0, q->x1) + R) + 1, 0, s->w);
+    int y0 = opt_icl((int)floorf(fminf(q->y0, q->y1) - R), 0, s->h), y1 = opt_icl((int)ceilf(fmaxf(q->y0, q->y1) + R) + 1, 0, s->h);
+    /* where to copy from: the place whose surroundings differ from these by the most even amount, and that is calm itself */
+    float score = 1e30f; int ox = 0, oy = 0; const int step = opt_icl((int)(R / 24) * 6, 12, 48);
+    for (int far = 0; far < 5; far++) for (int a = 0; a < 16; a++) {
+      float reach = 2 * R + 34 + (float)far * (.8f * R + 12), t = (float)a * .39269908f;
+      int X = (int)lroundf(cosf(t) * reach / 6) * 6, Y = (int)lroundf(sinf(t) * reach / 6) * 6, ok = 0, bad = 0;
+      double sum[3] = {0}, sq[3] = {0};
+      if (x0 + X < 0 || y0 + Y < 0 || x1 + X > s->w || y1 + Y > s->h) continue;
+      for (int k = 0; k < ring; k++) {
+        float v[3];
+        if (!heal_box(s, raw, e[k].bx + X, e[k].by + Y, v) || heal_taken(taken, tw, e[k].bx + X, e[k].by + Y)) { bad = 1; break; }
+        for (int c = 0; c < 3; c++) { d[k][c] = e[k].v[c] - v[c]; sum[c] += d[k][c]; sq[c] += (double)d[k][c] * d[k][c]; }
+      }
+      if (bad) continue;
+      double odd = 0; /* inside: how far it is from what its own edge says */
+      for (int y = y0 / 6 * 6; y < y1 && !bad; y += step) for (int x = x0 / 6 * 6; x < x1; x += step) {
+        if (heal_far(q, (float)x + 6, (float)y + 6) > R) continue;
+        float v[3], w = 0, u = 0;
+        if (!heal_box(s, raw, x + X, y + Y, v) || heal_taken(taken, tw, x + X, y + Y)) { bad = 1; break; }
+        for (int k = 0; k < ring; k++) { float g = 1.f / (hypotf((float)x + 6 - e[k].x, (float)y + 6 - e[k].y) + 1); w += g; u += g * (e[k].v[1] - d[k][1]); }
+        odd += (v[1] - u / w) * (v[1] - u / w); ok++;
+      }
+      if (bad) continue;
+      double now = 0;
+      for (int c = 0; c < 3; c++) { double mean = sum[c] / ring; now += (sq[c] / ring - mean * mean) + .02 * mean * mean; }
+      now += ok ? odd / ok : 0; now *= 1 + .05 * far;
+      if (now < score) { score = (float)now; ox = X; oy = Y; memcpy(best, d, (size_t)ring * sizeof *d); }
+    }
+    const int copy = score < 1e29f;
+    if (!copy) for (int k = 0; k < ring; k++) memcpy(best[k], e[k].v, sizeof *best);
+    for (int y = y0; y < y1 && !failed; y++) for (int x = x0; x < x1; x++) {
+      float f = heal_far(q, (float)x + .5f, (float)y + .5f); if (f >= R) continue;
+      uint16_t *o = raw + (size_t)y * s->pitch + x; const int c = s->cfa[y % s->period][x % s->period]; const float bl = (float)s->black[y % s->period][x % s->period];
+      float t[3]; heal_from_edge(e, (const float (*)[3])best, ring, (float)x + .5f, (float)y + .5f, t);
+      float v = expf(t[c]) * (copy ? fmaxf((float)raw[(size_t)(y + oy) * s->pitch + x + ox] - bl, 0) : 1), k = opt_cl((R - f) / q->soft, 0, 1);
+      k = k * k * (3 - 2 * k);
+      uint16_t now = (uint16_t)(int)(opt_cl(bl + ((float)*o - bl) * (1 - k) + v * k, 0, (float)s->white - 1) + .5f);
+      if (now == *o) continue;
+      if (remember && !remember(context, x, y, *o)) { failed = 1; break; }
+      *o = now;
+    }
+    if (!failed) done++;
+  }
+out:
+  free(m); free(e); free(taken); free(d); free(best);
+  return failed ? -1 : done;
+}

@@ -26,6 +26,8 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.drawscope.clipRect
+import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalConfiguration
 import androidx.compose.ui.text.font.FontWeight
@@ -92,9 +94,9 @@ fun EditorScreen(
 
     // Bind GPU upload/drop callbacks + decode active photo (Level 1 -> Level 2 -> Level 3 on zoom) + Pixel 6 Pro neighbor prefetch!
     DisposableEffect(state) {
-        state.onGpuUpload = { id, pic, lvl ->
+        state.onGpuUpload = { id, pic, lvl, marks ->
             glViewRef.value?.let { v ->
-                v.renderer.queueUpload(id, pic, lvl)
+                v.renderer.queueUpload(id, pic, lvl, marks)
                 v.requestRender()
             } ?: pic.close()
         }
@@ -112,28 +114,45 @@ fun EditorScreen(
         // Instant level 1 from thumb, then sharp level 2 (2200 px), plus predictive neighbor prefetch!
         shot.thumb?.readBytes()?.let { bytes ->
             Pic.fromBytes(bytes, shot.thumb.w, shot.thumb.h)?.let { copy ->
-                state.onGpuUpload?.invoke(photo.id, copy, 1)
+                state.onGpuUpload?.invoke(photo.id, copy, 1, "")
             }
         }
-        withContext(Dispatchers.IO) {
-            runCatching { eng.pixelsBig(photo.src) }.onSuccess { big ->
-                withContext(Dispatchers.Main) { state.onGpuUpload?.invoke(photo.id, big, 2) }
+        // the marks can change while this runs: then once more
+        do {
+            val marks = DustMarks.text(photo.settings)
+            withContext(Dispatchers.IO) {
+                runCatching { eng.pixelsBig(photo.src, marks) }.onSuccess { big ->
+                    withContext(Dispatchers.Main) { state.onGpuUpload?.invoke(photo.id, big, 2, marks) }
+                }
             }
-        }
+        } while (marks != DustMarks.text(photo.settings))
         state.prefetchNeighbors(photo)
+    }
+
+    // Dust and hairs were tapped away, or came back
+    val dust = remember(photo.id, photo.version) { DustMarks.text(photo.settings) }
+    LaunchedEffect(photo.id, dust) {
+        val eng = state.engine ?: return@LaunchedEffect
+        val renderer = glViewRef.value?.renderer ?: return@LaunchedEffect
+        if (!renderer.hasLevel(photo.id, 2) || renderer.hasLevel(photo.id, 3) || renderer.marksOf(photo.id) == dust) return@LaunchedEffect
+        withContext(Dispatchers.IO) {
+            runCatching { eng.pixelsBig(photo.src, dust) }.onSuccess { big ->
+                withContext(Dispatchers.Main) { state.onGpuUpload?.invoke(photo.id, big, 2, dust) }
+            }
+        }
     }
 
     // Load Level 3 full 24MP sensor texture when user pinches past 1.8x zoom!
     val quality = remember(photo.id, photo.version, state.exportOptions.clean, photo.shot) { FilmPrint.fileQuality(photo.settings, false, state.exportOptions.clean, photo.shot?.info?.period ?: 6) }
-    LaunchedEffect(photo.id, zoom > 1.8f, quality, glView, glContexts) {
+    LaunchedEffect(photo.id, zoom > 1.8f, quality, dust, glView, glContexts) {
         if (zoom <= 1.8f && glViewRef.value?.renderer?.hasLevel(photo.id, 3) != true) return@LaunchedEffect
         val eng = state.engine ?: return@LaunchedEffect
         val renderer = glViewRef.value?.renderer
-        if (renderer?.hasLevel(photo.id, 3) == true && renderer.fullMade == Pair(photo.id, quality)) return@LaunchedEffect
+        if (renderer?.hasLevel(photo.id, 3) == true && renderer.fullMade == Pair(photo.id, quality) && renderer.marksOf(photo.id) == dust) return@LaunchedEffect
         delay(150) // the slider may still be moving
         withContext(Dispatchers.IO) {
-            runCatching { eng.fullHalf(photo.src, quality).first }.onSuccess { full ->
-                withContext(Dispatchers.Main) { renderer?.fullMade = Pair(photo.id, quality); state.onGpuUpload?.invoke(photo.id, full, 3) }
+            runCatching { eng.fullHalf(photo.src, quality, dust).first }.onSuccess { full ->
+                withContext(Dispatchers.Main) { renderer?.fullMade = Pair(photo.id, quality); state.onGpuUpload?.invoke(photo.id, full, 3, dust) }
             }
         }
     }
@@ -328,10 +347,11 @@ fun EditorScreen(
                                     }
                                 }
                             }
-                            .pointerInput(photo.id, tool, allWB) {
+                            .pointerInput(photo.id, tool, allWB, state.dustTool) {
+                                val dusting = tool == EditorTool.NONE && state.dustTool != null
                                 detectTapGestures(
                                     onTap = { off ->
-                                        val picking = tool == EditorTool.BORDER || (tool == EditorTool.NONE && state.greyPick)
+                                        val picking = tool == EditorTool.BORDER || (tool == EditorTool.NONE && state.greyPick) || dusting
                                         val r = glViewRef.value?.renderer
                                         val req = r?.currentDraw
                                         if (picking && r != null && req != null) {
@@ -346,18 +366,20 @@ fun EditorScreen(
                                             } else if (tool == EditorTool.BORDER) {
                                                 state.pickBorderWhiteBalance(photo, at.first, at.second, allWB)
                                                 tool = EditorTool.NONE
+                                            } else if (dusting) {
+                                                state.tapDust(photo, at.first, at.second, DevelopRenderer.perPixel(req, photo.shot?.w ?: 0, photo.shot?.h ?: 0, w, h) * density)
                                             } else {
                                                 state.greyPick = false
                                                 state.pickGrey(photo, at.first, at.second)
                                             }
                                         }
                                     },
-                                    onDoubleTap = {
+                                    onDoubleTap = if (dusting) null else {{
                                         if (zoom > 1.1f) { zoom = 1f; panX = 0f; panY = 0f } else { zoom = 3f }
-                                    },
-                                    onLongPress = {
+                                    }},
+                                    onLongPress = if (dusting) null else {{
                                         if (tool == EditorTool.NONE) bareNegative = !bareNegative
-                                    }
+                                    }}
                                 )
                             }
                     )
@@ -370,6 +392,33 @@ fun EditorScreen(
                             showFrame = !straightenTab,
                             onChange = { l, t, r, b -> cropL = l; cropT = t; cropR = r; cropB = b }
                         )
+                    }
+
+                    // The dust tool: a ring around every mark
+                    if (tool == EditorTool.NONE && state.dustTool != null && compareRef == null) {
+                        val marks = remember(dust) { DustMarks.of(photo.settings).list }
+                        val asp = photo.pixels.let { if (it.second > 0) it.first.toDouble() / it.second else 1.5 }
+                        val req = DevelopRenderer.DrawRequest(photoId = photo.id, plan = null,
+                            cropLeft = effCrop[0].toFloat(), cropTop = effCrop[1].toFloat(), cropRight = effCrop[2].toFloat(), cropBottom = effCrop[3].toFloat(),
+                            rot = photo.rot, framing = activeFraming, aspect = asp, zoom = zoom, panX = panX, panY = panY, bareNegative = false)
+                        val from = state.hairFrom
+                        Canvas(Modifier.matchParentSize()) {
+                            val pw = photo.shot?.w ?: 0; val ph = photo.shot?.h ?: 0; val w = size.width.toInt(); val h = size.height.toInt()
+                            val per = DevelopRenderer.perPixel(req, pw, ph, w, h)
+                            fun at(x: Double, y: Double) = DevelopRenderer.viewPoint(req, pw, ph, w, h, x, y)?.let { Offset(it.first, it.second) }
+                            fun ring(a: Offset, b: Offset, r: Float) {
+                                val turn = Math.toDegrees(kotlin.math.atan2((b.y - a.y).toDouble(), (b.x - a.x).toDouble())).toFloat()
+                                val corner = Offset(a.x - r, a.y - r); val box = Size((b - a).getDistance() + 2 * r, 2 * r)
+                                rotate(turn, a) {
+                                    for ((colour, wide) in listOf(Color.Black.copy(alpha = 0.6f) to 3.5f, Color.White to 1.5f))
+                                        drawRoundRect(colour, corner, box, androidx.compose.ui.geometry.CornerRadius(r, r), Stroke(wide.dp.toPx()))
+                                }
+                            }
+                            if (per > 0) clipRect {
+                                for (m in marks) { val a = at(m.x, m.y); val b = at(m.x2, m.y2); if (a != null && b != null) ring(a, b, max(3.dp.toPx(), (m.r / per).toFloat())) }
+                                from?.let { at(it.first, it.second) }?.let { ring(it, it, 5.dp.toPx()) }
+                            }
+                        }
                     }
 
                     // A/B Reference Split Badge

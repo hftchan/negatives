@@ -183,3 +183,38 @@ class FilmPrint private constructor(private val v: DoubleArray) {
 /** 1 for cameras with the sensor the colours were tuned on. */
 val RawInfo.filmCamera: Int
     get() = if (model.uppercase(Locale.ROOT).replace("FUJIFILM ", "") in setOf("X-T4", "X-T3", "X-T30", "X-T30 II", "X-PRO3", "X100V", "X-S10", "X-E4")) 1 else 0
+
+/** Dust and hairs the user pointed at. They belong to one photo and travel with its settings; the repair itself is nr_heal in optics.c. */
+data class DustMarks(val list: List<Mark> = emptyList()) {
+    /** A dot (both ends the same) or a hair, in parts of the picture's width and height as it lies on the sensor. r: part of the width. */
+    data class Mark(val x: Double, val y: Double, val x2: Double, val y2: Double, val r: Double)
+
+    /** As nr_raw_marks wants it; "" without any. */
+    val text: String get() = if (list.isEmpty()) "" else "1" + list.joinToString("") { String.format(java.util.Locale.US, " %.5f %.5f %.5f %.5f %.6f", it.x, it.y, it.x2, it.y2, it.r) }
+
+    /** "" rather than nothing: the plug-in side only ever adds keys. */
+    fun write(to: JSONObject) { if (list.isNotEmpty() || to.has(KEY)) to.put(KEY, text) }
+
+    /** The mark under a point, the newest first. tall: the picture's height over its width. */
+    fun hit(x: Double, y: Double, tall: Double): Int = list.indexOfLast { m ->
+        val dx = m.x2 - m.x; val dy = (m.y2 - m.y) * tall; val px = x - m.x; val py = (y - m.y) * tall; val l = dx * dx + dy * dy
+        val t = if (l > 0) ((px * dx + py * dy) / l).coerceIn(0.0, 1.0) else 0.0
+        kotlin.math.hypot(px - t * dx, py - t * dy) <= m.r
+    }
+
+    companion object {
+        const val KEY = "NegativesDust"
+        /** NR_MARKS in native.h */
+        const val MOST = 200
+        /** The largest radius, as a part of the picture's width. */
+        const val WIDEST = 0.025
+
+        fun text(s: JSONObject): String = s.optString(KEY, "")
+        fun of(s: JSONObject): DustMarks {
+            val v = text(s).split(' ').filter { it.isNotEmpty() }.map { it.toDoubleOrNull() ?: Double.NaN }
+            if (v.firstOrNull() != 1.0) return DustMarks()
+            return DustMarks((1..v.size - 5 step 5).map { v.subList(it, it + 5) }
+                .filter { m -> m.all { it in 0.0..1.0 } && m[4] > 0 }.take(MOST).map { Mark(it[0], it[1], it[2], it[3], it[4]) })
+        }
+    }
+}

@@ -47,7 +47,8 @@ fun FilmLabPanelView(photo: PhotoModel, state: NegativesAppState, modifier: Modi
         else if (isBW && (tab == LabTab.COLOR || tab == LabTab.SPLIT)) tab = LabTab.TONE
         else if (print != null && tab == LabTab.SPLIT) tab = LabTab.COLOR
     }
-    DisposableEffect(Unit) { onDispose { state.greyPick = false } }
+    DisposableEffect(Unit) { onDispose { state.greyPick = false; state.dustTool = null; state.hairFrom = null } }
+    LaunchedEffect(photo.id) { state.hairFrom = null }
 
     fun mutate(block: (FilmLab.Recipe) -> FilmLab.Recipe) {
         state.updateFilmLab(photo, block(photo.filmLab ?: recipe))
@@ -83,7 +84,7 @@ fun FilmLabPanelView(photo: PhotoModel, state: NegativesAppState, modifier: Modi
         }
 
         val scroll = rememberScrollState()
-        LaunchedEffect(tab) { scroll.scrollTo(0); state.greyPick = false }
+        LaunchedEffect(tab) { scroll.scrollTo(0); state.greyPick = false; state.dustTool = null; state.hairFrom = null }
         Column(
             modifier = Modifier.weight(1f).verticalScroll(scroll).padding(horizontal = 14.dp, vertical = 10.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp)
@@ -422,12 +423,40 @@ private fun LabSlider(
 }
 
 @Composable
+private fun DustByHand(photo: PhotoModel, state: NegativesAppState) {
+    val marks = remember(photo.id, photo.version) { DustMarks.of(photo.settings) }
+    Text("Remove by hand")
+    SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+        listOf(null to "Off", NegativesAppState.DustTool.DOT to "Dust", NegativesAppState.DustTool.HAIR to "Hair").forEachIndexed { i, (t, label) ->
+            SegmentedButton(selected = state.dustTool == t, onClick = { state.dustTool = t; state.hairFrom = null; if (t != null) state.greyPick = false },
+                shape = SegmentedButtonDefaults.itemShape(i, 3)) { Text(label) }
+        }
+    }
+    state.dustTool?.let { t ->
+        Text(when {
+            t == NegativesAppState.DustTool.DOT -> "Zoom in and tap the dust. Tap a ring to bring that spot back."
+            state.hairFrom == null -> "Zoom in and tap one end of the hair. For a curved hair, do it in pieces."
+            else -> "Now tap the other end."
+        }, style = MaterialTheme.typography.bodySmall)
+        LabSlider("Size", state.dustSize, 5.0..40.0, 14.0) { v -> state.dustSize = v }
+    }
+    if (marks.list.isNotEmpty()) {
+        Text(if (marks.list.size == 1) "1 mark removed" else "${marks.list.size} marks removed", style = MaterialTheme.typography.bodySmall)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { state.setDust(photo, DustMarks(marks.list.dropLast(1))) }) { Text("Undo Last") }
+            OutlinedButton(onClick = { state.setDust(photo, DustMarks()) }) { Text("Bring All Back") }
+        }
+    }
+}
+
+@Composable
 private fun Repairs(photo: PhotoModel, state: NegativesAppState, p: FilmPrint, change: ((FilmPrint) -> FilmPrint) -> Unit) {
     val info = photo.shot?.info ?: return
     val scope = rememberCoroutineScope()
     var report by remember(photo.id, p.text) { mutableStateOf("") }
     var busy by remember { mutableStateOf(false) }
     Text(info.model + if (info.period == 6) " · X-Trans" else " · Bayer", fontWeight = FontWeight.Bold)
+    DustByHand(photo, state)
     for ((s, title) in listOf(FilmPrint.Slider.DUST to "Dust and hairs", FilmPrint.Slider.FRINGE to "Lens colour fringes")) {
         Text(title)
         SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
@@ -437,7 +466,7 @@ private fun Repairs(photo: PhotoModel, state: NegativesAppState, p: FilmPrint, c
             }
         }
     }
-    Text("Auto follows Clean up film scans on X-Trans. Zoom in to check the full scan. Dust removal protects detailed areas.", style = MaterialTheme.typography.bodySmall)
+    Text("Auto follows Clean up film scans on X-Trans. Zoom in to check the full scan. Automatic dust removal leaves detailed areas such as faces alone. Use Dust or Hair above for those.", style = MaterialTheme.typography.bodySmall)
     for ((s, title) in listOf(FilmPrint.Slider.CHROMA to "Colour noise", FilmPrint.Slider.GRAIN to "Smooth grain")) {
         LabSlider(title, p[s]*100, 0.0..100.0, 0.0, "%") { v -> change { it.with(s, v/100) } }
     }
@@ -449,7 +478,7 @@ private fun Repairs(photo: PhotoModel, state: NegativesAppState, p: FilmPrint, c
         scope.launch {
             try {
                 val r = withContext(Dispatchers.IO) {
-                    state.engine?.withRaw(photo.src.file) { h, _, _ -> NativeBridge.nativeScanReport(h, quality) }
+                    state.engine?.withRaw(photo.src.file, DustMarks.text(photo.settings)) { h, _, _ -> NativeBridge.nativeScanReport(h, quality) }
                 }
                 report = if (r == null) "Scan unavailable" else "Sensor map • ${r[0]} spots, ${r[1]} pixels corrected\nThis frame • ${r[2]} isolated pixel candidates, ${r[3]} dust marks repaired" + if (r[4] != 0) "\nLens fringes corrected" else ""
             } catch (e: kotlinx.coroutines.CancellationException) { throw e }

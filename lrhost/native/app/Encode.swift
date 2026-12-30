@@ -85,7 +85,8 @@ extension Model {
     // Zoom uses a one-pass full-sensor texture. Bayer has only one quality
     // setting. A high-quality X-Trans export must still use all three passes.
     let quality = fileQuality(st.settings, best: best, clean: o.clean, period: st.info.period), cleaned = quality >= NR_CLEAN // the lens and dust repairs run on the processor
-    let zoom = (quality != 1 || st.info.period == 2) ? GPU.shared?.fullSensor(photoID, quality) : nil
+    let marks = DustMarks.text(st.settings)
+    let zoom = (quality != 1 || st.info.period == 2) ? GPU.shared?.fullSensor(photoID, quality, marks: marks) : nil
     let plan = Plan(st.prof, st.neutral, st.settings, st.look, fine: true)
     let b = box(st.settings), c = st.info.crop.map(Double.init)
     let x0 = Int(c[0] + b[0] * c[2]), y0 = Int(c[1] + b[1] * c[3])
@@ -105,7 +106,7 @@ extension Model {
       if cleaned && zoom == nil {
         // one at a time: this holds two full-size pictures
         Model.cpuDemosaicLock.lock(); defer { Model.cpuDemosaicLock.unlock() }
-        if let done = (try? self.engine.withRaw(st.src.file, { h, _ -> (tex: MTLTexture, scale: SIMD3<Float>)? in
+        if let done = (try? self.engine.withRaw(st.src.file, marks: marks, { h, _ -> (tex: MTLTexture, scale: SIMD3<Float>)? in
           var w: Int32 = 0, k: Int32 = 0, sc: [Float] = [0, 0, 0]
           guard let px = nr_raw_full(h.h, quality, &w, &k, &sc) else { return nil }
           return gp.uploadDemosaiced(px, w: Int(w), h: Int(k), scale: sc)
@@ -113,11 +114,11 @@ extension Model {
         guard srcTex != nil else { return nil }
       } else if let zoom, zoom.tex.width == st.info.w, zoom.tex.height == st.info.h {
         srcTex = zoom.tex; srcScale = zoom.scale; mode = "zoom"
-      } else if let dm = (try? self.engine.withRawSensor(st.src.file, { s, _ in gp.tryDemosaicTexture(s, quality: quality, mipmapped: false) })) ?? nil {
+      } else if let dm = (try? self.engine.withRawSensor(st.src.file, marks: marks, { s, _ in gp.tryDemosaicTexture(s, quality: quality, mipmapped: false) })) ?? nil {
         srcTex = dm.tex; srcScale = dm.scale; mode = "gpu"
       } else if Model.cpuDemosaicLock.try() {
         defer { Model.cpuDemosaicLock.unlock() }
-        if let cpuDm = (try? self.engine.withRaw(st.src.file, { h, _ -> (tex: MTLTexture, scale: SIMD3<Float>)? in
+        if let cpuDm = (try? self.engine.withRaw(st.src.file, marks: marks, { h, _ -> (tex: MTLTexture, scale: SIMD3<Float>)? in
           var w: Int32 = 0, k: Int32 = 0, sc: [Float] = [0, 0, 0]
           guard let px = nr_raw_full(h.h, quality, &w, &k, &sc) else { return nil }
           return gp.uploadDemosaiced(px, w: Int(w), h: Int(k), scale: sc)
@@ -126,7 +127,7 @@ extension Model {
         }
       }
       if srcTex == nil {
-        if let dm = (try? self.engine.withRawSensor(st.src.file, { s, _ in gp.demosaicTexture(s, quality: quality, mipmapped: false) })) ?? nil {
+        if let dm = (try? self.engine.withRawSensor(st.src.file, marks: marks, { s, _ in gp.demosaicTexture(s, quality: quality, mipmapped: false) })) ?? nil {
           srcTex = dm.tex; srcScale = dm.scale; mode = "gpu"
         }
       }

@@ -73,7 +73,7 @@ final class FilmLabSession {
   }
 }
 @Observable final class Model { static let shared = Model(); enum Phase: Equatable { case starting, ready, address, failed(String) }
-  var phase = Phase.starting; var rolls: [Roll] = []; var path: [Route] = []; var windows: [PlugWindow] = []; var filmLabSession: FilmLabSession? { didSet { greyPick = false } }; /* the next tap on the photo names something grey */ var greyPick = false; var toast: String?; var plugBusy = false; var progress = ""; var managing = false; var convertSet: [Photo] = []; var exporting: ExportJob?; var showSettings = false; var choosing: [Photo]?; var current: Photo? {
+  var phase = Phase.starting; var rolls: [Roll] = []; var path: [Route] = []; var windows: [PlugWindow] = []; var filmLabSession: FilmLabSession? { didSet { greyPick = false; dustTool = nil } }; /* the next tap on the photo names something grey */ var greyPick = false; var toast: String?; var plugBusy = false; var progress = ""; var managing = false; var convertSet: [Photo] = []; var exporting: ExportJob?; var showSettings = false; var choosing: [Photo]?; var current: Photo? {
     didSet { if current == nil, oldValue != nil { GPU.shared?.trim() } }
   }; var online = false; var pluginReady = false
   var engineMode: ConversionEngine = {
@@ -290,6 +290,36 @@ final class FilmLabSession {
     if let q = recipe.print.flatMap(FilmPrint.init(text:)) { q.write(to: &merged) } else if merged[FilmPrint.key] != nil { merged[FilmPrint.key] = "" }
     p.s = merged
     p.done = Model.converted(flat(merged["ToneCurvePV2012Red"] ?? .null))
+    redraw(p)
+    if current === p { NotificationCenter.default.post(name: .redraw, object: p) }
+    sendSoon(p)
+  }
+  // MARK: dust and hairs, tapped away
+  enum DustTool { case dot, hair }
+  /// what a tap on the photo does while the Repair tab's tool is on
+  var dustTool: DustTool? { didSet { hairFrom = nil; if dustTool != nil { greyPick = false } } }
+  /// radius on the screen, so zooming in makes it finer
+  var dustSize = 14.0
+  /// the first end of a hair
+  var hairFrom: CGPoint?
+  func tapDust(_ p: Photo, _ at: CGPoint, perPoint: Double) {
+    guard let tool = dustTool, let h = p.shot, h.w > 0, perPoint > 0 else { return }
+    var marks = DustMarks(p.s)
+    let x = min(1, max(0, at.x)), y = min(1, max(0, at.y))
+    if hairFrom == nil, let i = marks.hit(x, y, tall: Double(h.h) / Double(h.w)) {
+      marks.list.remove(at: i)
+    } else if tool == .hair, hairFrom == nil {
+      hairFrom = CGPoint(x: x, y: y); UISelectionFeedbackGenerator().selectionChanged(); return
+    } else {
+      let from = hairFrom ?? CGPoint(x: x, y: y); hairFrom = nil
+      guard marks.list.count < DustMarks.most else { say("One photo can have \(DustMarks.most) marks"); return }
+      marks.list.append(.init(x: from.x, y: from.y, x2: x, y2: y, r: min(DustMarks.widest, dustSize * perPoint)))
+    }
+    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    setDust(p, marks)
+  }
+  func setDust(_ p: Photo, _ marks: DustMarks) {
+    var s = p.s; marks.write(to: &s); p.s = s
     redraw(p)
     if current === p { NotificationCenter.default.post(name: .redraw, object: p) }
     sendSoon(p)

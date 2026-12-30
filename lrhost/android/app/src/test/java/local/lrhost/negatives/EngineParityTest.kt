@@ -218,6 +218,22 @@ class EngineParityTest {
         val repaired = FilmPrint.parse(fx)!!
         assertEquals(fx, repaired.text)
         assertEquals(72 + 512 + 4096 + 60 * 32768 + 15 * 4194304, FilmPrint.fileQuality(JSONObject(s.toString()).also { repaired.write(it) }, true, true))
+        // dust and hairs: the same text as Film.swift
+        val dust = "1 0.25000 0.50000 0.25000 0.50000 0.002500 0.10000 0.20000 0.30000 0.40000 0.001000"
+        val spotty = JSONObject(s.toString()).also { DustMarks().write(it); assertFalse(it.has(DustMarks.KEY)) }.put(DustMarks.KEY, dust)
+        val pointed = DustMarks.of(spotty)
+        assertEquals(dust, pointed.text)
+        assertEquals(1, pointed.hit(0.2, 0.3, 2 / 3.0)); assertEquals(0, pointed.hit(0.251, 0.5, 2 / 3.0)); assertEquals(-1, pointed.hit(0.2, 0.31, 2 / 3.0))
+        assertFalse(buildXmp(spotty, null).contains(DustMarks.KEY))
+        DustMarks().write(spotty)
+        assertTrue(spotty.has(DustMarks.KEY)); assertEquals("", DustMarks.text(spotty))
+        assertEquals(1, DustMarks.of(JSONObject().put(DustMarks.KEY, "1 0.5 0.5 0.5 0.5 0.01 2 0 0 0 0.1 1 1")).list.size)
+        for (rot in 0..3) for (f in listOf(Framing(), Framing(4.0, 10.0))) {
+            val req = local.lrhost.negatives.gpu.DevelopRenderer.DrawRequest("x", null, 0.1f, 0.05f, 0.9f, 0.8f, rot, f, 1.4, 3f, 40f, -25f)
+            val at = local.lrhost.negatives.gpu.DevelopRenderer.viewPoint(req, 6000, 4000, 1000, 1400, 0.43, 0.52)!!
+            val back = local.lrhost.negatives.gpu.DevelopRenderer.photoPoint(req, 6000, 4000, 1000, 1400, at.first, at.second)!!
+            assertEquals(0.43, back.first, 1e-4); assertEquals(0.52, back.second, 1e-4)
+        }
         // the newest sliders, and rows of the first version
         val newer = "$sharedPrint 0.4 -0.5 0.1 -0.2 0.25"
         assertEquals(newer, FilmPrint.parse(newer)!!.text)

@@ -27,6 +27,8 @@ typedef struct {
 NRRaw *nr_raw_open(const char *path, char *json, int cap);  // json: what the file is, or {"error":...} with NULL returned
 void nr_cal_dir(const char *dir);                           // where the measured dust and faulty pixels of the rolls are (<dir>/<roll>.cal); every photo opened after this is corrected
 int nr_raw_calibrate(NRRaw *, const char *text, int *spots, int *pixels);  // the same with a given text (nr_cal_apply in optics.h)
+#define NR_MARKS 200                                        // how many dust marks and hairs one photo may have
+int nr_raw_marks(NRRaw *, const char *text);                // from now on this photo is without the dust and hairs in this text (NULL or "": as scanned); returns how many were repaired. The format is in optics.c, 7
 int nr_raw_sensor(NRRaw *, NRSensor *out);                  // zero-copy sensor view for GPU pipelines; 1 = ok
 uint16_t *nr_raw_shrink(NRRaw *, const int crop[4], int maxlong, int *w, int *h);   // half-float RGBA, averaged; free()
 uint16_t *nr_pic_shrink(const uint16_t *in, int w, int h, int maxlong, int *ow, int *oh); // half-float RGBA -> smaller half-float RGBA; free()

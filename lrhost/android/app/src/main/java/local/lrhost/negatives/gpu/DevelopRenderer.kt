@@ -46,8 +46,8 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
         val bareNegative: Boolean = false
     )
 
-    private class TexEntry(val id: String, val texId: Int, val w: Int, val h: Int, val level: Int, val bytes: Long)
-    private class PendingUpload(val id: String, val pic: Pic, val level: Int)
+    private class TexEntry(val id: String, val texId: Int, val w: Int, val h: Int, val level: Int, val bytes: Long, val marks: String)
+    private class PendingUpload(val id: String, val pic: Pic, val level: Int, val marks: String)
 
     @Volatile var currentDraw: DrawRequest? = null
     @Volatile var compareDraw: DrawRequest? = null
@@ -74,8 +74,9 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
     private val curveFloatBuf: ByteBuffer = ByteBuffer.allocateDirect(5 * CurveTable.LEN * 4).order(ByteOrder.nativeOrder())
     private val uniforms = FloatArray(72)
 
-    fun queueUpload(photoId: String, pic: Pic, level: Int) {
-        pendingUploads.add(PendingUpload(photoId, pic, level))
+    /** marks: the dust and hairs that were left out of this picture */
+    fun queueUpload(photoId: String, pic: Pic, level: Int, marks: String = "") {
+        pendingUploads.add(PendingUpload(photoId, pic, level, marks))
     }
 
     /** Which photo the one full-size texture shows, and how its colour was made. */
@@ -88,6 +89,9 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
     fun hasLevel(photoId: String, minLevel: Int): Boolean = synchronized(texLock) {
         texCache.any { it.id == photoId && it.level >= minLevel }
     }
+
+    /** The dust and hairs that were left out of the picture this photo is drawn from. */
+    fun marksOf(photoId: String): String = synchronized(texLock) { texCache.firstOrNull { it.id == photoId }?.marks ?: "" }
 
     fun dropPhoto(photoId: String) {
         pendingDrops.add(photoId)
@@ -300,7 +304,7 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
         while (uploaded < 2) {
             val item = pendingUploads.poll() ?: break
             uploaded++
-            val alreadyHigher = synchronized(texLock) { texCache.any { it.id == item.id && (it.level > item.level || (it.level == item.level && item.level != 3)) } }
+            val alreadyHigher = synchronized(texLock) { texCache.any { it.id == item.id && (it.level > item.level || (it.level == item.level && item.level != 3 && it.marks == item.marks)) } }
             if (alreadyHigher) { item.pic.close(); continue }
             val ids = IntArray(1)
             GLES32.glGenTextures(1, ids, 0)
@@ -317,7 +321,7 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
                         it.remove()
                     }
                 }
-                texCache.add(TexEntry(item.id, ids[0], w, h, item.level, bytes))
+                texCache.add(TexEntry(item.id, ids[0], w, h, item.level, bytes, item.marks))
                 var total = texCache.sumOf { if (it.level == 3) 0L else it.bytes }
                 val maxEntries = if (hw.tier == HardwareProfile.Tier.PIXEL_PRO_HIGH_RAM) 28 else 12
                 while (texCache.size > 1 && (texCache.size > maxEntries || total > hw.previewCacheBytes)) {
@@ -423,6 +427,29 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
                 (u[4] + (u[6] - u[4]) * a).toDouble().coerceIn(0.0, 1.0),
                 (u[5] + (u[7] - u[5]) * b).toDouble().coerceIn(0.0, 1.0)
             )
+        }
+
+        /** Where a place of the uncropped photo (0..1) is on the screen: the other way round from [photoPoint]. */
+        fun viewPoint(req: DrawRequest, picW: Int, picH: Int, vpW: Int, vpH: Int, x: Double, y: Double): Pair<Float, Float>? {
+            if (picW <= 0 || picH <= 0 || vpW <= 0 || vpH <= 0) return null
+            val u = FloatArray(14)
+            place(req, picW, picH, vpW, vpH, u)
+            val a = (x.toFloat() - u[4]) / (u[6] - u[4]) - u[12]
+            val b = (y.toFloat() - u[5]) / (u[7] - u[5]) - u[13]
+            val det = u[8] * u[11] - u[9] * u[10]
+            if (det == 0f) return null
+            val qx = (u[11] * a - u[9] * b) / det
+            val qy = (u[8] * b - u[10] * a) / det
+            return Pair((u[0] + u[2] * qx + 1f) * 0.5f * vpW, (1f - u[1] - u[3] * qy) * 0.5f * vpH)
+        }
+
+        /** How much of the picture's width (as it lies on the sensor) one pixel of the screen covers. */
+        fun perPixel(req: DrawRequest, picW: Int, picH: Int, vpW: Int, vpH: Int): Double {
+            if (picW <= 0 || picH <= 0 || vpW <= 0 || vpH <= 0) return 0.0
+            val u = FloatArray(14)
+            place(req, picW, picH, vpW, vpH, u)
+            val across = if ((req.rot and 1) == 1) -u[3] * 0.5 * vpH else u[2] * 0.5 * vpW
+            return if (across > 0) (u[6] - u[4]) / across else 0.0
         }
 
         private const val VERT_SHADER = """#version 300 es

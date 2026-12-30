@@ -224,6 +224,10 @@ func precondition(_ ok: @autoclosure () throws -> Bool, _ what: String = "", lin
       let fx = NR_DUST + 60 * NR_CHROMA_STEP + 15 * NR_GRAIN_STEP
       precondition(fileQuality(wire, best: true, clean: true) == NR_FILM + 70 + fx + NR_TEXTURE)
       precondition(fileQuality(wire, best: false, clean: false, period: 2) == NR_FILM + 70 + fx + NR_BAYER_FIX)
+      let dust = "1 0.25000 0.50000 0.25000 0.50000 0.002500 0.10000 0.20000 0.30000 0.40000 0.001000"; var spotty = wire; DustMarks().write(to: &spotty); precondition(spotty[DustMarks.key] == nil)
+      spotty[DustMarks.key] = .str(dust); var pointed = DustMarks(spotty)
+      precondition(pointed.text == dust && pointed.hit(0.2, 0.3, tall: 2 / 3.0) == 1 && pointed.hit(0.251, 0.5, tall: 2 / 3.0) == 0 && pointed.hit(0.2, 0.31, tall: 2 / 3.0) == nil && !xmp(spotty, nil).contains(DustMarks.key))
+      pointed.list = []; pointed.write(to: &spotty); precondition(DustMarks.text(spotty) == "" && spotty[DustMarks.key] != nil && DustMarks(["NegativesDust": "1 0.5 0.5 0.5 0.5 0.01 2 0 0 0 0.1 1 1"]).list.count == 1)
       let (same, _) = filmPrints([(scan, 1), (scan, 1), (scan, 0)]); precondition(same == prints, "the same film gives the same result")
       // styles, the user's own styles, and matching another photo
       precondition(FilmPrint.styles(bw: false) == ["Natural", "Soft", "Punchy", "Matte", "Cinema", "Golden", "Airy", "Film", "Rich", "Flat", "NLP-like"] && FilmPrint.styles(bw: true).contains("Sepia"))
@@ -380,7 +384,16 @@ private func checkDngCalibration(_ r: OpaquePointer, _ sensor: NRSensor) throws 
       let fixed = samples[i], after = try pack()
       precondition(original.0 == after.0 && original.1 == after.1, "calibration leaked into the DNG")
       precondition(samples[i] == fixed, "DNG export modified the editor's sensor")
-      print("PASS DNG preserves original sensor tiles while the preview retains the correction")
+      // dust and hairs the user pointed at: on top of that, undone exactly, and not in the DNG either
+      let spot = Int(sensor.crop.1) + Int(sensor.crop.3) / 2, row = spot * pitch + Int(sensor.crop.0) + Int(sensor.crop.2) / 4
+      let was = Data(bytes: samples - (sensor.base_offset / 2), count: sensor.base_bytes)
+      var marks = DustMarks(); marks.list = [.init(x: 0.25, y: 0.5, x2: 0.25, y2: 0.5, r: 0.0025), .init(x: 0.1, y: 0.2, x2: 0.3, y2: 0.4, r: 0.001)]
+      precondition(nr_raw_marks(r, marks.text) == 2, "two marks")
+      precondition((row - 5...row + 5).contains { samples[$0] != was.withUnsafeBytes { $0.bindMemory(to: UInt16.self) }[sensor.base_offset / 2 + $0] }, "the spot was filled")
+      let healed = try pack()
+      precondition(original.0 == healed.0 && original.1 == healed.1, "marks leaked into the DNG")
+      precondition(nr_raw_marks(r, "") == 0 && was == Data(bytes: samples - (sensor.base_offset / 2), count: sensor.base_bytes), "the scan comes back exactly")
+      print("PASS DNG preserves original sensor tiles while the preview retains the correction; dust and hairs come and go")
       return
     }
   }

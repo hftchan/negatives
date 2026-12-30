@@ -63,6 +63,38 @@ struct FilmPrint: Equatable {
   /// n: steps of the colour table. 49 for colour Accurate, 33 for other previews, 97 for files
   func bake(_ n: Int) -> (gain: [Double], lut: [Float])? { guard var p = photo else { return nil }; var g = [Float](repeating: 0, count: 3), l = [Float](repeating: 0, count: 3 * n * n * n); nf_bake(&p, Int32(n), &g, nil, &l); return (g.map(Double.init), l) }
 }
+/// Dust and hairs the user pointed at. They belong to one photo and travel with its settings; the repair itself is nr_heal in c/optics.c.
+struct DustMarks: Equatable {
+  static let key = "NegativesDust"
+  static let most = Int(NR_MARKS)
+  /// the largest radius, as a part of the picture's width
+  static let widest = 0.025
+  /// a dot (both ends the same) or a hair, in parts of the picture's width and height as it lies on the sensor. r: part of the width
+  struct Mark: Equatable { var x, y, x2, y2, r: Double }
+  var list: [Mark] = []
+  init() {}
+  init(_ s: Obj) {
+    let v = DustMarks.text(s).split(separator: " ").map { Double($0) ?? .nan }
+    guard v.first == 1 else { return }
+    for i in stride(from: 1, to: v.count - 4, by: 5) where list.count < DustMarks.most {
+      let m = v[i..<i + 5]
+      if m.allSatisfy({ $0 >= 0 && $0 <= 1 }), v[i + 4] > 0 { list.append(Mark(x: v[i], y: v[i + 1], x2: v[i + 2], y2: v[i + 3], r: v[i + 4])) }
+    }
+  }
+  /// as nr_raw_marks wants it; "" without any
+  static func text(_ s: Obj) -> String { s[key]?.string ?? "" }
+  var text: String { list.isEmpty ? "" : "1" + list.map { String(format: " %.5f %.5f %.5f %.5f %.6f", $0.x, $0.y, $0.x2, $0.y2, $0.r) }.joined() }
+  /// "" rather than nothing: the plug-in side only ever adds keys
+  func write(to s: inout Obj) { if !list.isEmpty || s[Self.key] != nil { s[Self.key] = .str(text) } }
+  /// the mark under a point, the newest first. tall: the picture's height over its width
+  func hit(_ x: Double, _ y: Double, tall: Double) -> Int? {
+    list.lastIndex { m in
+      let dx = m.x2 - m.x, dy = (m.y2 - m.y) * tall, px = x - m.x, py = (y - m.y) * tall, l = dx * dx + dy * dy
+      let t = l > 0 ? min(1, max(0, (px * dx + py * dy) / l)) : 0
+      return hypot(px - t * dx, py - t * dy) <= m.r
+    }
+  }
+}
 // Zoom and export share a cache key. Explicit choices always override the batch default.
 func fileQuality(_ s: Obj, best: Bool, clean: Bool, period: Int = 6) -> Int32 {
   guard let f = FilmPrint(settings: s) else { return best ? 1 : 0 }

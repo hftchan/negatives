@@ -135,7 +135,62 @@ static void lamps_are_not_film(void) {
   }
   assert(p[0].light[0]*p[0].light[1]<0 && fabsf(p[0].light[0]-p[SHORT-1].light[0])>.04f);
 }
+/* dust and hairs the user pointed at: gone, with real grain in their place and nothing else touched */
+typedef struct { int n; } Kept;
+static int keep(void *c, int x, int y, uint16_t was) { (void)x; (void)y; (void)was; ((Kept *)c)->n++; return 1; }
+static int refuse(void *c, int x, int y, uint16_t was) { (void)c; (void)x; (void)y; (void)was; return 0; }
+static float off_line(float x, float y, const float *m, float w, float h) {
+  float ax=m[0]*w, ay=m[1]*h, dx=m[2]*w-ax, dy=m[3]*h-ay, l=dx*dx+dy*dy, t=l>0?((x-ax)*dx+(y-ay)*dy)/l:0;
+  t=t<0?0:t>1?1:t; return hypotf(x-ax-t*dx,y-ay-t*dy);
+}
+static void marks(int period) {
+  enum { W=900, P=916, H=600 };
+  static const char xt[6][7]={"GBGGRG","RGRBGB","GBGGRG","GRGGBG","BGBRGR","GRGGBG"};
+  static const float spot[3][5]={{.3f,.4f,.3f,.4f,.014f},{.5f,.3f,.75f,.62f,.008f},{.004f,.5f,.004f,.5f,.012f}};
+  uint16_t *clean=malloc(P*H*2), *raw=malloc(P*H*2), *was=malloc(P*H*2);
+  NRSensor s={.raw=raw,.period=period,.w=W,.h=H,.pitch=P,.white=16383,.crop={0,0,W,H}};
+  for (int y=0;y<6;y++) for (int x=0;x<6;x++) {
+    s.cfa[y][x]=period==2?(y%2?(x%2?2:1):(x%2?1:0)):xt[y][x]=='R'?0:xt[y][x]=='G'?1:2; s.black[y][x]=1000;
+  }
+  unsigned seed=7;
+  for (int y=0;y<H;y++) for (int x=0;x<P;x++) {
+    float g=0; for (int i=0;i<4;i++) { seed=seed*1664525u+1013904223u; g+=(float)(seed>>16)/65536.f-.5f; }
+    static const float tone[3]={5200,3600,1500};
+    float v=tone[s.cfa[y%6][x%6]]*expf(.0006f*(float)x-.0009f*(float)y+.05f*g);
+    clean[y*P+x]=(uint16_t)(1000+v);
+    float d=1; for (int i=0;i<3;i++) if (off_line((float)x+.5f,(float)y+.5f,spot[i],W,H)<spot[i][4]*W*.8f) d=.35f;
+    raw[y*P+x]=(uint16_t)(1000+v*d);
+  }
+  memcpy(was,raw,P*H*2);
+  char text[400]="1"; for (int i=0;i<3;i++) for (int k=0;k<5;k++) sprintf(text+strlen(text)," %.5f",spot[i][k]);
+  Kept k={0};
+  assert(nr_heal(&s,raw,text,keep,&k)==3 && k.n>1000);
+  int changed=0;
+  for (int i=0;i<3;i++) {
+    double mean[3]={0}, sq=0, truth=0; int n[3]={0};
+    for (int y=0;y<H;y++) for (int x=0;x<W;x++) if (off_line((float)x+.5f,(float)y+.5f,spot[i],W,H)<spot[i][4]*W) {
+      double q=log((raw[y*P+x]-1000.)/(clean[y*P+x]-1000.)); int c=s.cfa[y%6][x%6];
+      mean[c]+=q; n[c]++; if (c==1) { double e=log((raw[y*P+x]-1000.)/(3600*exp(.0006*x-.0009*y))), t=log((clean[y*P+x]-1000.)/(3600*exp(.0006*x-.0009*y))); sq+=e*e; truth+=t*t; }
+    }
+    for (int c=0;c<3;c++) assert(fabs(mean[c]/n[c])<.012);
+    assert(sq>.7*truth && sq<1.4*truth); /* as grainy as the film around it */
+  }
+  for (int y=0;y<H;y++) for (int x=0;x<P;x++) if (raw[y*P+x]!=was[y*P+x]) {
+    float f=1e9f; for (int i=0;i<3;i++) f=fminf(f,off_line((float)x+.5f,(float)y+.5f,spot[i],W,H)-spot[i][4]*W);
+    assert(x<W && f<8.1f); changed++;
+  }
+  assert(changed==k.n);
+  memcpy(raw,was,P*H*2);
+  static const char *none[]={"","0","2 .5 .5 .5 .5 .01","1","1 .5 .5 .5","1 nan .5 .5 .5 .01","1 .5 .5 .5 .5 0","1 1.5 .5 .5 .5 .01","x"};
+  for (unsigned i=0;i<sizeof none/sizeof *none;i++) assert(nr_heal(&s,raw,none[i],keep,&k)==0);
+  assert(!memcmp(raw,was,P*H*2) && nr_heal(&s,raw,text,refuse,NULL)==-1 && !memcmp(raw,was,P*H*2));
+  char *many=malloc(40*NR_MARKS*2); strcpy(many,"1"); for (int i=0;i<NR_MARKS+50;i++) strcat(many," .5 .5 .6 .6 .02");
+  assert(nr_heal(&s,raw,many,keep,&k)>=0); /* too much and all on top of each other: no harm */
+  free(many); free(clean); free(raw); free(was);
+}
+
 int main(void) {
+  marks(6); marks(2);
   highlights(); noise(); bayer(); rolls(); mixed_boundaries(); lamps_are_not_film();
-  puts("PASS Highlights, colour noise, grain, Bayer defects, roll boundaries, independent curves and street lamps");
+  puts("PASS Highlights, colour noise, grain, Bayer defects, roll boundaries, independent curves, street lamps, and dust and hairs pointed at");
 }

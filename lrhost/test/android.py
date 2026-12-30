@@ -185,6 +185,25 @@ def _():
     adb('shell', 'input', 'keyevent', 'BACK'); time.sleep(1)
     wait(lambda: find('E1, converted'), 'the mark')
 
+@step('Dust is tapped away in the Repair tab and can come back')
+def _():
+    tap('E1, converted'); tap('Film Lab.*', 60); tap('Repair', 60); tap('Dust', 60)
+    w, h = map(int, re.findall(r'(\d+)x(\d+)', adb('shell', 'wm', 'size'))[-1])
+    def spot(x, y): adb('shell', 'input', 'tap', str(int(w * x)), str(int(h * y))); time.sleep(1)
+    spot(.45, .3); wait(lambda: find('1 mark removed'), 'the first mark', 30); shot('dust')
+    spot(.6, .34); wait(lambda: find('2 marks removed'), 'the second mark', 30)
+    spot(.6, .34); wait(lambda: find('1 mark removed'), 'a tap on the ring brings it back', 30)
+    tap('Hair'); spot(.35, .27); wait(lambda: find('Now tap the other end.'), 'the first end', 30)
+    spot(.55, .33); wait(lambda: find('2 marks removed'), 'the hair', 30); time.sleep(2); drawn('dust and hair')
+    tap('Undo Last'); wait(lambda: find('1 mark removed'), 'undo', 30)
+    tap('Apply|Done')
+    v = wait(lambda: (lambda v: 'NegativesDust' in (v.get('snap') or '') and v)(cloud()['photos']['E1.RAF']), 'the mark on the mini PC', 60)
+    m = re.search(r'NegativesDust"?\]?\s*=\s*"([^"]*)"', v['snap'])
+    assert m and len(m[1].split()) == 6, v['snap'][:300]
+    adb('shell', 'input', 'keyevent', 'BACK'); time.sleep(1)
+    wait(lambda: find('E1, converted'), 'the grid')
+    return m[1]
+
 @step('Everything is still there after a restart')
 def _():
     time.sleep(2); adb('shell', 'am', 'force-stop', APP)

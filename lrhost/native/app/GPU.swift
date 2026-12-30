@@ -82,8 +82,12 @@ final class GPU { static let shared = GPU(); let dev: MTLDevice, queue: MTLComma
   // Only a full sensor texture has the same coordinates and precision as export.
   private var made: (id: String, quality: Int32)?   // how the one full sensor texture was made
   func fullQuality(_ id: String) -> Int32? { lock.lock(); defer { lock.unlock() }; return made?.id == id ? made?.quality : nil }
-  func fullSensor(_ id: String, _ quality: Int32) -> (tex: MTLTexture, scale: SIMD3<Float>)? {
+  // The dust and hairs that were left out of the larger texture of each photo.
+  private var healed: [String: String] = [:]
+  func marks(_ id: String) -> String { lock.lock(); defer { lock.unlock() }; return healed[id] ?? "" }
+  func fullSensor(_ id: String, _ quality: Int32, marks: String) -> (tex: MTLTexture, scale: SIMD3<Float>)? {
     lock.lock(); defer { lock.unlock() }
+    guard (healed[id] ?? "") == marks else { return nil }
     // a normal camera has one way only, except for film
     guard made?.id == id, made?.quality == quality || (made!.quality < NR_FILM && quality < NR_FILM), let x = pics.first(where: { $0.id == id && $0.level == 3 && $0.t.pixelFormat == .rgba16Unorm }) else { return nil }
     return (x.t, x.scale)
@@ -94,9 +98,11 @@ final class GPU { static let shared = GPU(); let dev: MTLDevice, queue: MTLComma
 
   /// make a texture off the main thread, then hand it over with take()
   func texture(_ m: Pic) -> MTLTexture? { let k = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: m.w, height: m.h, mipmapped: true); guard let t = dev.makeTexture(descriptor: k) else { return nil }; t.replace(region: MTLRegionMake2D(0, 0, m.w, m.h), mipmapLevel: 0, withBytes: m.p, bytesPerRow: m.w * 8); if t.mipmapLevelCount > 1 { guard let b = queue.makeCommandBuffer(), let e = b.makeBlitCommandEncoder() else { return nil }; e.generateMipmaps(for: t); e.endEncoding(); b.commit(); b.waitUntilCompleted(); guard b.status == .completed else { return nil } }; return t }
-  func take(_ id: String, _ t: MTLTexture, level: Int, scale: SIMD3<Float> = SIMD3<Float>(1, 1, 1), inset: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1), quality: Int32 = 0) {
+  func take(_ id: String, _ t: MTLTexture, level: Int, scale: SIMD3<Float> = SIMD3<Float>(1, 1, 1), inset: CGRect = CGRect(x: 0, y: 0, width: 1, height: 1), quality: Int32 = 0, marks: String = "") {
     lock.lock(); defer { lock.unlock() }
-    guard !pics.contains(where: { $0.id == id && ($0.level > level || ($0.level == level && level != 3)) }) else { return }
+    let other = level == 2 && (healed[id] ?? "") != marks
+    guard !pics.contains(where: { $0.id == id && ($0.level > level || ($0.level == level && level != 3 && !other)) }) else { return }
+    if level >= 2 { healed[id] = marks.isEmpty ? nil : marks }
     if level == 3 { made = (id, quality) }
     pics.removeAll { $0.id == id || (level == 3 && $0.level == 3) }
     pics.append((id, t, scale, inset, level))
@@ -177,13 +183,21 @@ final class GPU { static let shared = GPU(); let dev: MTLDevice, queue: MTLComma
   }
   func clamp(_ p: Photo) { if z <= 1 { z = 1; o = .zero; return }; let a = place(p).at, mx = max(0, (a.width - size.width) / 2), my = max(0, (a.height - size.height) / 2); o = CGPoint(x: min(mx, max(-mx, o.x)), y: min(my, max(-my, o.y))) }
   func zoom(_ p: Photo, _ at: CGPoint, _ f: Double) { let nz = min(12, max(1, z * f)), k = nz / z, x = at.x - size.width / 2, y = at.y - size.height / 2; o = CGPoint(x: x - (x - o.x) * k, y: y - (y - o.y) * k); z = nz; clamp(p) }
+  /// how much of the picture's width (as it lies on the sensor) one point of the screen covers
+  func perPoint(_ p: Photo) -> Double { let a = place(p), across = p.rot & 1 == 1 ? a.at.height : a.at.width; return across > 0 ? a.src.width / across : 0 }
+  /// where a place on the sensor is on the screen; the other way round is Canvas.tap
+  func toView(_ p: Photo, _ x: Double, _ y: Double, _ a: (src: CGRect, at: CGRect)) -> CGPoint {
+    let s = Viewport.toScreen((x - a.src.minX) / a.src.width, (y - a.src.minY) / a.src.height, p.rot), m = framing(p).mapping(aspect: a.at.width / a.at.height)
+    let u = s.x - 0.5, v = s.y - 0.5, det = m.a * m.d - m.b * m.c
+    return CGPoint(x: a.at.minX + (0.5 + (m.d * u - m.b * v) / det) * a.at.width, y: a.at.minY + (0.5 + (m.a * v - m.c * u) / det) * a.at.height)
+  }
   static func toSensor(_ u: Double, _ v: Double, _ r: Int) -> CGPoint { [CGPoint(x: u, y: v), CGPoint(x: v, y: 1 - u), CGPoint(x: 1 - u, y: 1 - v), CGPoint(x: 1 - v, y: u)][r & 3] }
   static func toScreen(_ a: Double, _ b: Double, _ r: Int) -> CGPoint { [CGPoint(x: a, y: b), CGPoint(x: 1 - b, y: a), CGPoint(x: 1 - a, y: 1 - b), CGPoint(x: b, y: 1 - a)][r & 3] }
   static func turn(_ b: CGRect, _ r: Int, _ f: (Double, Double, Int) -> CGPoint) -> CGRect { let p = f(b.minX, b.minY, r), q = f(b.maxX, b.maxY, r); return CGRect(x: min(p.x, q.x), y: min(p.y, q.y), width: abs(p.x - q.x), height: abs(p.y - q.y)) } }
 
-struct Preview: UIViewRepresentable { let photo: Photo, view: Viewport; var bare = false; var tapped: ((CGPoint) -> Void)?; var swiped: ((Int) -> Void)?; var hold: ((Bool) -> Void)?
+struct Preview: UIViewRepresentable { let photo: Photo, view: Viewport; var bare = false; var tapped: ((CGPoint) -> Void)?; var swiped: ((Int) -> Void)?; var hold: ((Bool) -> Void)?; var dusting = false; var hairFrom: CGPoint?
   func makeUIView(context c: Context) -> Canvas { Canvas(photo, view) }
-  func updateUIView(_ v: Canvas, context c: Context) { _ = (photo.rot, view.cropping, photo.shot?.id, view.size, photo.version, photo.framing, view.draft, view.adjustment); v.bare = bare; v.hold = hold; v.tapped = tapped; v.swiped = swiped; v.show(photo); v.drawIfNeeded() } }
+  func updateUIView(_ v: Canvas, context c: Context) { _ = (photo.rot, view.cropping, photo.shot?.id, view.size, photo.version, photo.framing, view.draft, view.adjustment); v.bare = bare; v.hold = hold; v.tapped = tapped; v.swiped = swiped; v.show(photo); v.dust(dusting, hairFrom); v.drawIfNeeded() } }
 
 final class Canvas: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate { private var photo: Photo; private let port: Viewport; var tapped: ((CGPoint) -> Void)?, swiped: ((Int) -> Void)?, hold: ((Bool) -> Void)?, bare = false; private var asked: [String: Int] = [:]; private weak var pan: UIPanGestureRecognizer?; private var lastSig: DrawState?
   private struct DrawState: Equatable {
@@ -226,6 +240,24 @@ final class Canvas: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate { priv
   }
   func gestureRecognizer(_ a: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith b: UIGestureRecognizer) -> Bool { a.view === self && b.view === self }
   override func layoutSubviews() { super.layoutSubviews(); if port.size != bounds.size { let s = bounds.size; DispatchQueue.main.async { [self] in port.size = s; port.clamp(photo); drawNow() } } }
+  // MARK: the dust tool: a ring around every mark
+  private var dusting = false, hairFrom: CGPoint?
+  private lazy var rings: CAShapeLayer = { let l = CAShapeLayer(); l.fillColor = nil; l.strokeColor = UIColor.white.cgColor; l.lineWidth = 1.5; l.shadowColor = UIColor.black.cgColor; l.shadowOpacity = 0.9; l.shadowRadius = 1.5; l.shadowOffset = .zero; l.actions = ["path": NSNull(), "hidden": NSNull()]; layer.addSublayer(l); return l }()
+  func dust(_ on: Bool, _ from: CGPoint?) { if on != dusting || from != hairFrom { dusting = on; hairFrom = from; outline(port.place(photo)) } }
+  private func outline(_ a: (src: CGRect, at: CGRect)) {
+    guard dusting, a.at.width > 0, a.at.height > 0 else { if !dusting, layer.sublayers?.contains(where: { $0 is CAShapeLayer }) == true { rings.path = nil }; return }
+    let path = CGMutablePath(), wide = 1 / max(1e-9, port.perPoint(photo))
+    func ring(_ p: CGPoint, _ q: CGPoint, _ r: Double) {
+      if p == q { path.addEllipse(in: CGRect(x: p.x - r, y: p.y - r, width: 2 * r, height: 2 * r)); return }
+      let line = CGMutablePath(); line.move(to: p); line.addLine(to: q)
+      path.addPath(line.copy(strokingWithWidth: 2 * r, lineCap: .round, lineJoin: .round, miterLimit: 1))
+    }
+    for m in DustMarks(photo.s).list {
+      let p = port.toView(photo, m.x, m.y, a); ring(p, m.x == m.x2 && m.y == m.y2 ? p : port.toView(photo, m.x2, m.y2, a), max(3, m.r * wide))
+    }
+    if let f = hairFrom { let p = port.toView(photo, f.x, f.y, a); ring(p, p, 5); ring(p, p, 1) }
+    rings.path = path
+  }
   func show(_ p: Photo) { let changed = (photo !== p); photo = p; accessibilityLabel = p.title; want(); if changed && !p.reference { prewarmNeighbors(p) } }
 
   /// Quietly pre-warm the next and previous photos' GPU textures so swiping across a roll is 0ms instant at 120 Hz
@@ -256,10 +288,11 @@ final class Canvas: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate { priv
           let g = GPU.shared, let e = Model.shared.engine, let i = p.eid else { return }
     guard asked[p.id] == nil else { return }
     let level = g.level(p.id)
-    let need: Int, quality = fileQuality(p.s, best: false, clean: ExportOptions.load().clean, period: p.shot?.info.period ?? 6)
+    let need: Int, quality = fileQuality(p.s, best: false, clean: ExportOptions.load().clean, period: p.shot?.info.period ?? 6), marks = DustMarks.text(p.s)
     switch level {
     case 0: need = 1
     case 1: need = 2
+    case 2 where g.marks(p.id) != marks: need = 2 // a spot was tapped away, or came back
     case 2:
       guard !p.reference, port.z > 1.2 else { return }
       let placement = port.place(p)
@@ -270,7 +303,7 @@ final class Canvas: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate { priv
       guard shown > CGFloat(g.size(p.id)) * fraction else { return }
       need = 3
     default: // Scan Detail was changed, or the photo went to or from Film Lab 2
-      guard !p.reference, let q = g.fullQuality(p.id), q != quality else { return }; need = 3
+      guard !p.reference, let q = g.fullQuality(p.id), q != quality || g.marks(p.id) != marks else { return }; need = 3
     }
     asked[p.id] = need
     Task { @MainActor [weak self] in
@@ -278,7 +311,7 @@ final class Canvas: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate { priv
         try? await Task.sleep(nanoseconds: 180_000_000)
         if self?.photo != p || (level != 3 && (self?.port.z ?? 1) <= 1.2) { self?.asked[p.id] = nil; return }
       }
-      if need == 3 && quality != fileQuality(p.s, best: false, clean: ExportOptions.load().clean, period: p.shot?.info.period ?? 6) {
+      if need == 3 && (marks != DustMarks.text(p.s) || quality != fileQuality(p.s, best: false, clean: ExportOptions.load().clean, period: p.shot?.info.period ?? 6)) {
         self?.asked[p.id] = nil; self?.want(); return
       }
       do {
@@ -287,10 +320,10 @@ final class Canvas: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate { priv
           let m = try await e.small(i)
           tex = await Task.detached { g.texture(m) }.value
         } else if need == 2 {
-          tex = (try? await e.raw.run(urgent: true) { () -> MTLTexture? in guard let gp = GPUPipeline.shared else { return nil }; return try e.withRawSensor(p.src.file) { s, _ in gp.shrinkTexture(s, maxLong: Int(Engine.BIG)) } }) ?? nil
-          if tex == nil { let m = try await e.pixels(p.src); tex = await Task.detached { g.texture(m) }.value }
+          tex = (try? await e.raw.run(urgent: true) { () -> MTLTexture? in guard let gp = GPUPipeline.shared else { return nil }; return try e.withRawSensor(p.src.file, marks: marks) { s, _ in gp.shrinkTexture(s, maxLong: Int(Engine.BIG)) } }) ?? nil
+          if tex == nil { let m = try await e.pixels(p.src, marks: marks); tex = await Task.detached { g.texture(m) }.value }
         } else {
-          if quality < NR_CLEAN, let res = (try? await e.raw.run(urgent: true) { () -> (MTLTexture, SIMD3<Float>, CGRect)? in guard let gp = GPUPipeline.shared else { return nil }; return try e.withRawSensor(p.src.file) { s, info -> (MTLTexture, SIMD3<Float>, CGRect)? in
+          if quality < NR_CLEAN, let res = (try? await e.raw.run(urgent: true) { () -> (MTLTexture, SIMD3<Float>, CGRect)? in guard let gp = GPUPipeline.shared else { return nil }; return try e.withRawSensor(p.src.file, marks: marks) { s, info -> (MTLTexture, SIMD3<Float>, CGRect)? in
             guard let dm = gp.demosaicTexture(s, quality: quality, mipmapped: true) else { return nil }
             let ic = CGRect(x: Double(info.crop[0]) / Double(info.w), y: Double(info.crop[1]) / Double(info.h), width: Double(info.crop[2]) / Double(info.w), height: Double(info.crop[3]) / Double(info.h))
             return (dm.tex, dm.scale, ic)
@@ -300,7 +333,7 @@ final class Canvas: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate { priv
           if quality >= NR_CLEAN, let gp = GPUPipeline.shared {
             let file = p.src.file
             let result = try await e.raw.run(urgent: true) {
-              try e.withRaw(file) { h, _ -> (MTLTexture, SIMD3<Float>, CGRect) in
+              try e.withRaw(file, marks: marks) { h, _ -> (MTLTexture, SIMD3<Float>, CGRect) in
                 var w: Int32 = 0, k: Int32 = 0, sc: [Float] = [0, 0, 0]
                 guard let px = nr_raw_full(h.h, quality, &w, &k, &sc),
                       let dm = gp.uploadDemosaiced(px, w: Int(w), h: Int(k), scale: sc, mipmapped: true)
@@ -312,13 +345,13 @@ final class Canvas: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate { priv
             }
             tex = result.0; scale = result.1; inset = result.2
           }
-          if tex == nil { let m = try await e.full(p.src, quality: quality).0; tex = await Task.detached { g.texture(m) }.value }
+          if tex == nil { let m = try await e.full(p.src, quality: quality, marks: marks).0; tex = await Task.detached { g.texture(m) }.value }
         }
         self?.asked[p.id] = nil
         guard let tex else { throw Fail("Could not create the preview texture") }
         if self?.photo === p, p.reference || Model.shared.current === p, UIApplication.shared.applicationState != .background,
            !p.roll.gone, p.reference || p.roll.photos.contains(p) {
-          g.take(p.id, tex, level: need, scale: scale, inset: inset, quality: quality)
+          g.take(p.id, tex, level: need, scale: scale, inset: inset, quality: quality, marks: marks)
           self?.port.sharp = tex.width
           self?.drawNow()
           self?.want()
@@ -331,7 +364,7 @@ final class Canvas: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate { priv
   }
 
   func mtkView(_ v: MTKView, drawableSizeWillChange s: CGSize) { drawNow() }
-  func draw(in v: MTKView) { guard UIApplication.shared.applicationState != .background, bounds.width > 0 else { return }; let a = port.place(photo), W = bounds.width, H = bounds.height; GPU.shared?.draw(self, photo.id, bare ? photo.shot.map { Plan($0.profile, $0.neutral, photo.s.only(["WhiteBalance", "Temperature", "Tint"]), nil) } : Model.shared.plan(photo), a.src, photo.rot, CGRect(x: a.at.minX / W, y: a.at.minY / H, width: a.at.width / W, height: a.at.height / H), framing: port.framing(photo), aspect: a.at.width / max(1, a.at.height)); if port.z > 1.2 || lastSig?.level == 0 || lastSig?.level == 3 { want() } }
+  func draw(in v: MTKView) { guard UIApplication.shared.applicationState != .background, bounds.width > 0 else { return }; let a = port.place(photo), W = bounds.width, H = bounds.height; GPU.shared?.draw(self, photo.id, bare ? photo.shot.map { Plan($0.profile, $0.neutral, photo.s.only(["WhiteBalance", "Temperature", "Tint"]), nil) } : Model.shared.plan(photo), a.src, photo.rot, CGRect(x: a.at.minX / W, y: a.at.minY / H, width: a.at.width / W, height: a.at.height / H), framing: port.framing(photo), aspect: a.at.width / max(1, a.at.height)); outline(a); if port.z > 1.2 || lastSig?.level == 0 || lastSig?.level == 3 || (lastSig?.level == 2 && GPU.shared?.marks(photo.id) != DustMarks.text(photo.s)) { want() } }
   @objc private func pinch(_ g: UIPinchGestureRecognizer) { if port.cropping { return }; port.zoom(photo, g.location(in: self), g.scale); g.scale = 1; moved() }
   @objc private func drag(_ g: UIPanGestureRecognizer) { if port.cropping { return }; let t = g.translation(in: self); if port.z > 1 || g.numberOfTouches > 1 { port.o.x += t.x; port.o.y += t.y; g.setTranslation(.zero, in: self); port.clamp(photo); moved() } else if g.state == .ended, abs(t.x) > 50, abs(t.x) > 1.5 * abs(t.y) { swiped?(t.x < 0 ? 1 : -1) } }
   @objc private func double(_ g: UITapGestureRecognizer) { if port.cropping || tapped != nil { return }; let at = g.location(in: self), from = port.z, to = from > 1 ? 1 : 3.0; animate(from, to, at) }

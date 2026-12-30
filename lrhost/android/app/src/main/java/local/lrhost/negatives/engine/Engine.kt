@@ -636,10 +636,11 @@ class NativeEngine(
         return entry
     }
 
-    fun <T> withRaw(path: String, use: (Long, RawInfo, JSONObject) -> T): T {
+    /** marks: the dust and hairs to leave out ([DustMarks.text]). Every caller says it, as the open file is shared. */
+    fun <T> withRaw(path: String, marks: String = "", use: (Long, RawInfo, JSONObject) -> T): T {
         val entry = cachedRaw(path)
         try {
-            return synchronized(entry.lock) { use(entry.handle, entry.info, entry.j) }
+            return synchronized(entry.lock) { NativeBridge.nativeRawMarks(entry.handle, marks); use(entry.handle, entry.info, entry.j) }
         } finally {
             synchronized(rawLock) { if (--entry.leases == 0 && entry.retired) entry.close() }
         }
@@ -767,17 +768,17 @@ class NativeEngine(
         }.await()
     }
 
-    suspend fun pixelsBig(src: PhotoSource): Pic {
+    suspend fun pixelsBig(src: PhotoSource, marks: String = ""): Pic {
         val d = CompletableDeferred<Pic>()
-        rawExec.execute { runCatching { withRaw(src.file) { h, i, _ -> shrinkRaw(h, i, BIG) } }.onSuccess(d::complete).onFailure(d::completeExceptionally) }
+        rawExec.execute { runCatching { withRaw(src.file, marks) { h, i, _ -> shrinkRaw(h, i, BIG) } }.onSuccess(d::complete).onFailure(d::completeExceptionally) }
         return d.await()
     }
 
-    suspend fun fullHalf(src: PhotoSource, quality: Int = 0): Pair<Pic, RawInfo> {
+    suspend fun fullHalf(src: PhotoSource, quality: Int = 0, marks: String = ""): Pair<Pic, RawInfo> {
         val d = CompletableDeferred<Pair<Pic, RawInfo>>()
         rawExec.execute {
             runCatching {
-                withRaw(src.file) { h, info, _ ->
+                withRaw(src.file, marks) { h, info, _ ->
                     val arr = NativeBridge.nativeRawFullHalf(h, quality, info.crop) ?: error("Not enough memory for full zoom")
                     Pair(Pic.take(arr[0], arr[1].toInt(), arr[2].toInt()), info)
                 }
@@ -964,7 +965,7 @@ class NativeEngine(
                 var outH = max(1, Math.round(ch * f).toInt())
                 if ((st.rot and 1) == 1) { val tmp = outW; outW = outH; outH = tmp }
                 val plan = DevelopPlan(st.prof, st.neutral, st.settings, st.look, fine = true)
-                val bytes = withRaw(st.src.file) { h, _, _ ->
+                val bytes = withRaw(st.src.file, DustMarks.text(st.settings)) { h, _, _ ->
                     NativeBridge.nativeDevelop(
                         h, FilmPrint.fileQuality(st.settings, best, clean, st.info.period), intArrayOf(x0, y0, cw, ch), st.rot, outW, outH,
                         sharpen.toFloat(), space.matrixFloat, space.curve, bits, channels,
@@ -996,7 +997,7 @@ class NativeEngine(
                 var outH = max(1, Math.round(ch * f).toInt())
                 if ((st.rot and 1) == 1) { val tmp = outW; outW = outH; outH = tmp }
                 val plan = DevelopPlan(st.prof, st.neutral, st.settings, st.look, fine = true)
-                val res = withRaw(st.src.file) { h, _, _ ->
+                val res = withRaw(st.src.file, DustMarks.text(st.settings)) { h, _, _ ->
                     NativeBridge.nativeDevelopUltraHdr(
                         h, FilmPrint.fileQuality(st.settings, best, clean, st.info.period), intArrayOf(x0, y0, cw, ch), st.rot, outW, outH,
                         sharpen.toFloat(), space.matrixFloat, space.curve,

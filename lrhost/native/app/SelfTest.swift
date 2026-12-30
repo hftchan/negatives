@@ -672,6 +672,52 @@ import SwiftUI
       let back = changed.isEmpty && p.done == wasDone && p.filmLab == nil && m.filmLabSession == nil
       return (moved && used && back, ["ms": J(Int(e)), "grey": .bool(moved), "used": .bool(used), "cancelRestores": .bool(back), "changed": .str(changed.joined(separator: " ")), "film": .str(q.film)])
     }),
+    ("Dust and hairs tapped away, in the preview and the file", { [self] in
+      let p = try need(); guard let g = GPU.shared, let id = p.eid, let h = p.shot else { throw Fail("no Metal") }
+      let port = Viewport.shared, s0 = p.s, framing0 = p.framing, rot0 = p.rot
+      defer { m.cancelFilmLab(); p.s = s0; p.framing = framing0; p.rot = rot0; m.engine.prepare([id], s0); port.reset(); m.path = [.roll(p.roll)] }
+      m.path = [.roll(p.roll)]; await pause(0.8); m.edit(p); await until(30) { g.size(p.id) >= 1900 }
+      m.startFilmLab([p], active: p); await until(60) { !m.plugBusy && p.filmLab?.print != nil }
+      NotificationCenter.default.post(name: .tool, object: "Repair"); m.dustTool = .dot; await pause(0.5)
+      // a place on the sensor, on the screen, and back; also turned and straightened
+      var worst = 0.0
+      for r in 0...3 { for f in [Framing(), Framing(angle: 5, stretch: 8)] {
+        p.rot = r; p.framing = f; let a = port.place(p), at = port.toView(p, 0.4, 0.55, a)
+        let q = f.mapping(aspect: a.at.width / a.at.height).sample((at.x - a.at.minX) / a.at.width, (at.y - a.at.minY) / a.at.height), t = Viewport.toSensor(q.0, q.1, r)
+        worst = max(worst, abs(a.src.minX + t.x * a.src.width - 0.4), abs(a.src.minY + t.y * a.src.height - 0.55))
+      } }
+      p.rot = rot0; p.framing = framing0
+      /// green of every third pixel, both ways
+      @MainActor func file() async throws -> [UInt16] {
+        m.engine.prepare([id], p.s); let st = try await m.engine.photoState(id), marks = DustMarks.text(st.settings), eng: Engine = m.engine
+        let q = fileQuality(st.settings, best: true, clean: false, period: st.info.period)
+        return try await eng.raw.run { try eng.withRaw(st.src.file, marks: marks) { r, _ in
+          var w: Int32 = 0, k: Int32 = 0, sc: [Float] = [0, 0, 0]; guard let px = nr_raw_full(r.h, q, &w, &k, &sc) else { throw Fail("full picture") }
+          var o: [UInt16] = []; o.reserveCapacity((Int(w) / 3 + 1) * (Int(k) / 3 + 1))
+          for y in stride(from: 0, to: Int(k), by: 3) { for x in stride(from: 0, to: Int(w), by: 3) { o.append(px[(y * Int(w) + x) * 4 + 1]) } }
+          return o } }
+      }
+      let plain = try await file()
+      m.tapDust(p, CGPoint(x: 0.4, y: 0.55), perPoint: 1.0 / 6000); m.dustTool = .hair
+      m.tapDust(p, CGPoint(x: 0.6, y: 0.4), perPoint: 1.0 / 6000); let half = m.hairFrom != nil && DustMarks(p.s).list.count == 1
+      m.tapDust(p, CGPoint(x: 0.63, y: 0.43), perPoint: 1.0 / 6000)
+      let two = DustMarks.text(p.s), n = DustMarks(p.s).list.count
+      let shown = await until(20) { g.marks(p.id) == two }; await shot("11-dust")
+      let healed = try await file(), w = h.info.w, c = h.info.crop
+      var changed = 0, outside = 0, i = 0
+      for y in stride(from: 0, to: h.info.h, by: 3) { for x in stride(from: 0, to: w, by: 3) {
+        i += 1; if abs(Int(plain[i - 1]) - Int(healed[i - 1])) < 24 { continue } // evening out the sensor looks at the whole picture, so the last digits move
+        let fx = (Double(x) - Double(c[0])) / Double(c[2]), fy = (Double(y) - Double(c[1])) / Double(c[3])
+        changed += 1; if !(abs(fx - 0.4) < 0.01 && abs(fy - 0.55) < 0.015) && !(fx > 0.59 && fx < 0.64 && fy > 0.385 && fy < 0.445) { outside += 1 }
+      } }
+      // zoomed in, the full-size picture has them too; a tap on a ring brings the scan back
+      port.zoom(p, CGPoint(x: port.size.width / 2, y: port.size.height / 2), 6); NotificationCenter.default.post(name: .redraw, object: nil)
+      let full = await until(30) { g.level(p.id) == 3 && g.marks(p.id) == two }
+      m.tapDust(p, CGPoint(x: 0.4, y: 0.55), perPoint: 1.0 / 6000); m.tapDust(p, CGPoint(x: 0.615, y: 0.415), perPoint: 1.0 / 6000)
+      let gone = DustMarks(p.s).list.isEmpty, fresh = await until(30) { g.marks(p.id).isEmpty }, same = try await file() == plain
+      return (worst < 1e-6 && half && n == 2 && shown && changed > 100 && outside == 0 && full && gone && fresh && same,
+        ["place": .num(worst), "marks": J(n), "preview": .bool(shown), "changed": J(changed), "outside": J(outside), "fullSize": .bool(full), "ringBringsBack": .bool(gone && fresh), "scanBackExactly": .bool(same)])
+    }),
     ("Settings and other screens", { [self] in m.showSettings = true; await shot("9-settings"); await pause(0.5); m.showSettings = false; await pause(0.8); return (true, [:]) }),
     ("Work goes on behind other apps", { [self] in m.say("Go to the Home Screen for half a minute, then come back"); Keeper.shared.work("test", true); defer { Keeper.shared.work("test", false) }; let box = Locked((last: ms(), gap: 0.0, stop: false)); Thread.detachNewThread { while true { let s = box.use { b -> Bool in let n = ms(); b.gap = max(b.gap, n - b.last); b.last = n; return b.stop }; if s { return }; usleep(200_000) } }; var left = 0.0, back = 0.0; let N = NotificationCenter.default, a = N.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { _ in left = ms() }, c = N.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: nil) { _ in back = ms() }; defer { N.removeObserver(a); N.removeObserver(c) }; state["wait"] = "background"; save(); defer { box.use { $0.stop = true }; state["wait"] = nil }; guard await until(75, { left > 0 }) else { return (nil, ["note": "the app was not left"]) }; await until(180) { back > left }; let away = (back - left) / 1000, gap = box.use { $0.gap } / 1000; return (gap >= 5 ? false : away > 15 ? true : nil, ["secondsAway": round1(away), "longestPause": round1(gap)]) }),
     ("Which way is up, sub-rolls and edit marks", { [self] in
