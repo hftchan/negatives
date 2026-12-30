@@ -122,6 +122,12 @@ class RollModel(val id: String, name: String) {
     var previewsTried = false
     var downloadBatchTotal by mutableIntStateOf(0)
     var downloadBatchDone by mutableIntStateOf(0)
+    val fractions = mutableStateMapOf<String, Float>()
+    val progress get() = ((downloadBatchDone + fractions.values.sum()) / downloadBatchTotal.coerceAtLeast(1)).coerceIn(0f, 1f)
+    var loadingPreviews by mutableStateOf(false)
+    var waitingWifi by mutableStateOf(false)
+    var previewNotice by mutableStateOf("")
+    var heldDownloads by mutableStateOf(emptyList<String>())
     var openNext: String? = null
     val queue = ArrayDeque<String>()
     var downloadJob: Job? = null
@@ -632,9 +638,6 @@ class NegativesAppState(val context: Context) {
         if (phase != AppPhase.Ready) return
         r.opened = true
         fetchCalibration(r)
-        if (!r.paused && missingBytes(r) < 1_600_000_000L && missingCloudNames(r).isNotEmpty()) {
-            fetchOriginals(r)
-        }
         loadLocalPhotos(r)
         if (r.ghosts.any { !r.previews.containsKey(it) }) scope.launch { fetchPreviews(r) }
     }
@@ -1692,10 +1695,38 @@ class NegativesAppState(val context: Context) {
     }
 
     /** The small pictures this device does not have yet, some at a time: the automatic print, or your own edit from another device. */
+    private val connectivity = context.getSystemService(android.net.ConnectivityManager::class.java)
+    var wifiOnly by mutableStateOf(prefs.getBoolean("downloads.wifiOnly", false))
+        private set
+    fun networkChoice(onlyWifi: Boolean, roll: RollModel) {
+        prefs.edit().putBoolean("downloads.wifiOnly", onlyWifi).apply()
+        wifiOnly = onlyWifi
+        requestThumbnails(roll)
+    }
+    private fun photoNetworkAllowed(): Boolean {
+        if (!wifiOnly) return true
+        val manager = connectivity ?: return false
+        val caps = manager.getNetworkCapabilities(manager.activeNetwork) ?: return false
+        return caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) &&
+            !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)
+    }
+    fun requestThumbnails(r: RollModel) { scope.launch { fetchPreviews(r) } }
+
     suspend fun fetchPreviews(r: RollModel) {
-        if (!canSync || r.gone) return
+        if (!canSync || r.gone || r.loadingPreviews) return
+        r.loadingPreviews = true
+        r.previewNotice = ""
+        try { loadThumbnails(r) } finally {
+            r.loadingPreviews = false
+            if (r.ghosts.any { r.previews[it] == null }) {
+                r.previewNotice = if (photoNetworkAllowed()) "Some previews unavailable. Retry from the network menu." else "Waiting for Wi-Fi"
+            }
+        }
+    }
+    private suspend fun loadThumbnails(r: RollModel) {
         var got = false
         for (round in 0 until 60) {
+            if (!photoNetworkAllowed() || !canSync) break
             val have = r.previews.mapNotNull { (k, p) -> p.tag?.let { Pair(k, it) } }.toMap()
             val (list, more) = SyncClient.fetchPreviews(r.id, have) ?: break
             if (r.gone) return
@@ -1734,10 +1765,10 @@ class NegativesAppState(val context: Context) {
     fun fetchSelected(r: RollModel, names: List<String>) {
         if (!canSync || r.gone) return
         val local = r.photos.mapTo(HashSet()) { it.name }
-        val wanted = names.filter { !local.contains(it) && r.cloud[it] == true && r.waiting[it] != true }
-        if (wanted.isEmpty()) return
+        val wanted = names.distinct().filter { !local.contains(it) && r.cloud[it] == true && r.waiting[it] != true }
+        if (wanted.isEmpty() && r.queue.isEmpty()) return
         r.paused = false
-        if (r.downloadJob?.isActive != true) { r.downloadBatchTotal = 0; r.downloadBatchDone = 0 }
+        if (r.downloadJob?.isActive != true) { r.downloadBatchTotal = r.waiting.size; r.downloadBatchDone = 0; r.heldDownloads = emptyList() }
         r.downloadBatchTotal += wanted.size
         for (n in wanted) { r.waiting[n] = true; r.queue.addLast(n) }
         persistDownloadQueue()
@@ -1747,11 +1778,11 @@ class NegativesAppState(val context: Context) {
     fun fetchOriginals(r: RollModel, first: String? = null) {
         if (!canSync || r.gone) return
         r.paused = false
-        if (r.downloadJob?.isActive != true) { r.downloadBatchTotal = 0; r.downloadBatchDone = 0 }
+        if (r.downloadJob?.isActive != true) { r.downloadBatchTotal = r.waiting.size; r.downloadBatchDone = 0; r.heldDownloads = emptyList() }
         if (first != null) {
             if (r.cloud[first] != true || !r.ghosts.contains(first)) return
             if (r.waiting[first] == true) {
-                r.queue.remove(first); r.queue.addFirst(first)
+                if (r.queue.remove(first)) r.queue.addFirst(first)
             } else {
                 r.downloadBatchTotal++
                 r.waiting[first] = true
@@ -1767,7 +1798,10 @@ class NegativesAppState(val context: Context) {
     }
 
     fun pauseDownloads(r: RollModel) {
+        r.heldDownloads = r.waiting.keys.sorted()
         r.paused = true
+        r.fractions.clear()
+        r.waitingWifi = false
         r.queue.clear()
         r.waiting.clear()
         r.downloadJob?.cancel()
@@ -1787,23 +1821,45 @@ class NegativesAppState(val context: Context) {
         downloadingRolls[r.id] = true
         refreshForegroundNotification()
         val folder = File("$dataDir/d/raw/${r.id}")
-        r.downloadJob = scope.launch {
+        r.downloadJob = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             var failures = 0
             val sem = Semaphore(2)
             try {
                 while (!r.gone && !r.paused && canSync && failures < 3 && r.queue.isNotEmpty()) {
+                    if (!photoNetworkAllowed()) {
+                        r.waitingWifi = true
+                        delay(1000)
+                        continue
+                    }
+                    r.waitingWifi = false
                     val batch = ArrayList<String>()
                     repeat(2) { if (r.queue.isNotEmpty()) batch.add(r.queue.removeFirst()) }
                     batch.map { name ->
                         async(Dispatchers.IO) {
                             sem.withPermit {
-                                runCatching { SyncClient.downloadRaw(r.id, name, File(folder, name)) }
+                                val job = coroutineContext[Job]
+                                var last = 0L
+                                runCatching {
+                                    SyncClient.downloadRaw(r.id, name, File(folder, name), ::photoNetworkAllowed) { bytes, size ->
+                                        val now = android.os.SystemClock.elapsedRealtime()
+                                        if (now - last >= 150 && size > 0L) {
+                                            last = now
+                                            scope.launch {
+                                                if (job?.isActive == true && r.waiting[name] == true)
+                                                    r.fractions[name] = bytes.toFloat() / size
+                                            }
+                                        }
+                                    }
+                                }
                                     .let { Pair(name, it.exceptionOrNull()) }
                             }
                         }
                     }.awaitAll().forEach { (name, err) ->
                         if (r.gone) return@forEach
-                        if (err != null) {
+                        r.fractions.remove(name)
+                        if (err is SyncClient.NeedsWifi) {
+                            r.queue.addFirst(name)
+                        } else if (err != null) {
                             if (!r.paused && err !is IllegalStateException) {
                                 failures++
                                 syncIssue = err.message
@@ -1826,7 +1882,11 @@ class NegativesAppState(val context: Context) {
                     }
                 }
             } finally {
-                if (r.paused || r.gone || failures == 0) {
+                // A cancelled transfer may finish after the user has resumed a new one.
+                if (r.downloadJob !== coroutineContext[Job]) return@launch
+                r.fractions.clear()
+                r.waitingWifi = false
+                if (r.paused || r.gone || r.queue.isEmpty()) {
                     r.queue.clear(); r.waiting.clear(); r.downloadBatchTotal = 0; r.downloadBatchDone = 0
                 }
                 r.downloadJob = null
@@ -1835,6 +1895,7 @@ class NegativesAppState(val context: Context) {
                 refreshForegroundNotification()
             }
         }
+        r.downloadJob?.start()
     }
 
     private fun persistDownloadQueue() {

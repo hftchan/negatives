@@ -96,6 +96,7 @@ fun FilmLabPanelView(photo: PhotoModel, state: NegativesAppState, modifier: Modi
                     }
                 }
             }
+            if (print != null && tab == LabTab.FILM) DraftButton(photo.id, ::change)
             if (print?.old == true && tab == LabTab.FILM) {
                 Button(onClick = { state.renewFilmLab() }, enabled = !analyzing, modifier = Modifier.fillMaxWidth()) {
                     Icon(Icons.Default.AutoAwesome, null, modifier = Modifier.size(16.dp)); Spacer(Modifier.width(6.dp)); Text("Use New Colours")

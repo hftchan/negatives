@@ -93,9 +93,12 @@ def _():
     adb('shell', 'am', 'start', '-n', f'{APP}/.MainActivity', check=True)
     wait(lambda: find('Emulator'), 'the roll', 120)
 
-@step('Opening the roll fetches the photos')
+@step('Opening the roll loads previews and Download All fetches the originals')
 def _():
     tap('Emulator')
+    wait(lambda: find('Download All.*') and find('Choose Photos') and find('Edit previews'), 'download controls', 60)
+    wait(lambda: find('E1, not downloaded, not edited'), 'thumbnail before RAW', 60)
+    tap('Download All.*')
     wait(lambda: sum(bool(re.match(r'E\d, (not )?edited', x)) for x in labels()) == 4, 'four photos', 240)
 
 @step('It finds out which way is up, the film and an automatic print, and calls none of it an edit')
