@@ -47,6 +47,7 @@ import UniformTypeIdentifiers
   var waitingWiFi = false
   var previewNotice = ""
   var heldDownloads: [String] = []
+  @ObservationIgnored var retries = 0
   @ObservationIgnored var needsScan = false
   @ObservationIgnored var sizes: [String: Int64] = [:]
   @ObservationIgnored var removed: [String: Int64] = [:]
@@ -91,13 +92,14 @@ final class FilmLabSession {
   var downloadStatus = ""
   var syncIssue: String?
   @ObservationIgnored var serverFull = false // the mini PC refused a photo for lack of space
+  /// why the mini PC cannot be reached; nil when it answered last time
+  var lost: String?
   var liveSyncConnected = false
   var copiedFilmLook: FilmLab.Recipe?
   @ObservationIgnored var syncTesting = false
   @ObservationIgnored var liveSyncTask: Task<Void, Never>?
   @ObservationIgnored var midEditTask: Task<Void, Never>?
   /// rolls whose analysis was started here
-  @ObservationIgnored var analysing = Set<String>()
   /// rolls deleted here that the mini PC may not know about yet
   @ObservationIgnored var deletedRolls = UserDefaults.standard.dictionary(forKey: "deletedRolls") as? [String: Int64] ?? [:] { didSet { UserDefaults.standard.set(deletedRolls, forKey: "deletedRolls") } }
   @ObservationIgnored private(set) var engine: Engine!; @ObservationIgnored private var byID: [Int: Photo] = [:]; @ObservationIgnored private var early: [Int: Obj] = [:]; @ObservationIgnored private var saving: [String: Task<Void, Never>] = [:]; @ObservationIgnored private var drawing = Workers("thumb", 2, .utility); @ObservationIgnored private var looksCache: [String: Look?] = [:]; @ObservationIgnored private var toastTask: Task<Void, Never>?; @ObservationIgnored private var starting = false
@@ -128,7 +130,7 @@ final class FilmLabSession {
         phase = error.localizedDescription == "address" ? .address : .failed(error.localizedDescription)
       } } }
   func useBuiltInEngine() { engineMode = .builtin; if phase != .ready { start() } }
-  func setServer(_ a: String) -> Bool { let ok = nr_net_set(a.trimmingCharacters(in: .whitespaces)) != 0; if ok { stopLiveSync(); if phase != .ready || !pluginReady { start() } else { syncNow(verbose: true); startLiveSync() } }; return ok }
+  func setServer(_ a: String) -> Bool { let ok = nr_net_set(a.trimmingCharacters(in: .whitespaces)) != 0; if ok { lost = nil; stopLiveSync(); if phase != .ready || !pluginReady { start() } else { syncNow(verbose: true); startLiveSync() } }; return ok }
   func measure(_ what: String, _ d: Obj) { if Model.testing || offlineMode { return }; let b = Data(("APP " + what + " " + J.obj(d).text).utf8); engine.net.add { let r = Reply.post("/log", b); DispatchQueue.main.async { self.online = r.code == 200 } } }
   /// Cache the camera pack and film looks for offline editing.
   func stock() {
@@ -516,7 +518,7 @@ final class FilmLabSession {
     await save(p.roll)
   }
   func rename(_ r: Roll, _ n: String) { let t = n.trimmingCharacters(in: .whitespacesAndNewlines); if !t.isEmpty { r.name = String(t.prefix(60)); r.nameUpdatedAt = max(r.nameUpdatedAt + 1, Int64(Date().timeIntervalSince1970 * 1000)); r.updatedAt = max(r.updatedAt, r.nameUpdatedAt); writeLocalMetadata(r); pushRollToServer(r) } }
-  func delete(_ r: Roll) { pauseDownloads(r); r.gone = true; if path.contains(.roll(r)) { path = [] }; if current?.roll == r { current = nil }; for p in r.photos { if let i = p.eid { engine.remove(i); byID[i] = nil }; GPU.shared?.drop(p.id) }; rolls.removeAll { $0 == r }; for d in ["s/\(r.id).json", "raw/\(r.id)", "c/\(r.id)", "out/\(r.id)", "p/\(r.id).json", "p/\(r.id)-v2.json", "p/\(r.id)-v3.json"] { try? FileManager.default.removeItem(atPath: Model.dir("d/" + d)) } }
+  func delete(_ r: Roll) { pauseDownloads(r); r.gone = true; if path.contains(.roll(r)) { path = [] }; if current?.roll == r { current = nil }; for p in r.photos { if let i = p.eid { engine.remove(i); byID[i] = nil }; GPU.shared?.drop(p.id) }; rolls.removeAll { $0 == r }; for d in ["s/\(r.id).json", "raw/\(r.id)", "c/\(r.id)", "out/\(r.id)", "p/\(r.id).json", "p/\(r.id)-v2.json", "p/\(r.id)-v3.json", "r/\(r.id).json"] { try? FileManager.default.removeItem(atPath: Model.dir("d/" + d)) } }
   /// takes a photo off this device
   func discard(_ p: Photo) { let r = p.roll; if current == p { let k = r.photos.firstIndex(of: p) ?? 0, l = r.photos.count > 1 ? r.photos[k + 1 < r.photos.count ? k + 1 : k - 1] : nil; current = l; if l == nil, path.last == .editor(r) { path.removeLast() } }; if let i = p.eid { engine.remove(i); byID[i] = nil }; changed.remove(p); r.photos.removeAll { $0 == p }; GPU.shared?.drop(p.id); try? FileManager.default.removeItem(atPath: p.src.file); for e in ["json", "s", "t", "jpg", "film1", "film2"] { try? FileManager.default.removeItem(atPath: p.src.cache + "." + e) } }
   func remove(_ p: Photo) { let r = p.roll; if r.photos.count <= 1, r.ghosts.isEmpty { return deleteEverywhere(r) }; discard(p); r.removed[p.name] = max(Model.stamp, (r.saved[p.name]?.updatedAt ?? 0) + 1); r.saved[p.name] = nil; r.updatedAt = Model.stamp; tally(r); writeLocalMetadata(r); pushRollToServer(r) }

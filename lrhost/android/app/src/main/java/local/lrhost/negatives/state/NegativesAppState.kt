@@ -102,6 +102,24 @@ class PhotoModel(val roll: RollModel, val name: String, dataDir: String) {
         }
 }
 
+/** A quick tunnel's address: it changes at every restart of the tunnel. */
+internal fun temporaryAddress(a: String): Boolean = runCatching { java.net.URI(a).host?.endsWith(".trycloudflare.com") }.getOrNull() == true
+/** The address that never changes, when the mini PC says one. Only over https, and only for the key this phone already has. */
+internal fun homeAddress(said: String?, server: String): String? = runCatching {
+    val new = java.net.URI(said ?: return null)
+    val key = new.path.orEmpty().trimEnd('/').substringAfterLast('/')
+    said.takeIf { new.scheme == "https" && new.host != null && new.userInfo == null && new.query == null && !temporaryAddress(it) && key.length >= 20 &&
+        key == java.net.URI(server).path.orEmpty().trimEnd('/').substringAfterLast('/') && it != server }
+}.getOrNull()
+/** Why the mini PC did not answer, and what to do about it. */
+internal fun explainLost(e: Throwable?, code: Int, server: String, network: Boolean): String = when {
+    !network -> "No internet connection. Edits are kept here and sent later."
+    temporaryAddress(server) -> "This phone still has a temporary mini PC address, and that one has stopped working. Rolls, colours and pictures are missing until you put in the permanent address."
+    code == 401 || code == 403 || code == 404 -> "The mini PC answered, but the key at the end of its address is not right. Copy the whole address again."
+    server.startsWith("http://") -> "The mini PC can’t be reached. Turn on Tailscale, or use the address that starts with https."
+    else -> "The mini PC can’t be reached, so new rolls, colours and pictures may be missing. Edits are kept here and sent later."
+}
+
 class RollModel(val id: String, name: String) {
     var name by mutableStateOf(name)
     val photos = mutableStateListOf<PhotoModel>()
@@ -128,6 +146,7 @@ class RollModel(val id: String, name: String) {
     var waitingWifi by mutableStateOf(false)
     var previewNotice by mutableStateOf("")
     var heldDownloads by mutableStateOf(emptyList<String>())
+    var retries = 0
     var openNext: String? = null
     val queue = ArrayDeque<String>()
     var downloadJob: Job? = null
@@ -359,6 +378,10 @@ class NegativesAppState(val context: Context) {
     var allowDialog by mutableStateOf<AllowDialog?>(null)
     var syncIssue by mutableStateOf<String?>(null)
     private var serverFull = false // the mini PC refused a photo for lack of space
+    /** why the mini PC cannot be reached; null when it answered last time */
+    var lost by mutableStateOf<String?>(null)
+    /** the album whose report is on the screen */
+    var reportRoll by mutableStateOf<RollModel?>(null)
     var syncingRolls by mutableStateOf(false)
     var lastSyncMs by mutableLongStateOf(0L)
     var dcpCount by mutableIntStateOf(0)
@@ -400,8 +423,6 @@ class NegativesAppState(val context: Context) {
     private var toastJob: Job? = null
     private var liveSyncJob: Job? = null
     private var midEditJob: Job? = null
-    /** rolls whose analysis was started here */
-    private val analysing = HashSet<String>()
     private var started = false
     private var convertSet: List<PhotoModel> = emptyList()
 
@@ -520,6 +541,7 @@ class NegativesAppState(val context: Context) {
         val clean = addr.trim()
         if (!NativeBridge.loaded || NativeBridge.nativeNetSet(clean) == 0) return false
         serverAddress = NativeBridge.nativeNetServer()
+        lost = null
         stopLiveSync()
         if (phase != AppPhase.Ready || !pluginReady) {
             started = false
@@ -1324,13 +1346,14 @@ class NegativesAppState(val context: Context) {
         pauseDownloads(r)
         r.gone = true
         if (activeRoll === r) activeRoll = null
+        if (reportRoll === r) reportRoll = null
         if (currentPhoto?.roll === r) currentPhoto = null
         for (p in r.photos) {
             p.eid?.let { engine?.remove(it); byId.remove(it) }
             onGpuDrop?.invoke(p.id)
         }
         rolls.remove(r)
-        listOf("s/${r.id}.json", "raw/${r.id}", "c/${r.id}", "out/${r.id}", "p/${r.id}-v2.json", "p/${r.id}-v3.json")
+        listOf("s/${r.id}.json", "raw/${r.id}", "c/${r.id}", "out/${r.id}", "p/${r.id}-v2.json", "p/${r.id}-v3.json", "r/${r.id}.json")
             .forEach { File("$dataDir/d/$it").deleteRecursively() }
     }
 
@@ -1341,6 +1364,7 @@ class NegativesAppState(val context: Context) {
                 discardPhotoLocal(p)
             }
         }
+        SyncClient.clearParts(File("$dataDir/d/raw/${r.id}"), all = true)
         tallyGhosts(r)
         writeLocalMetadata(r)
         if (r.ghosts.any { !r.previews.containsKey(it) }) scope.launch { fetchPreviews(r) }
@@ -1440,12 +1464,21 @@ class NegativesAppState(val context: Context) {
         syncingRolls = true
         syncIssue = null
         serverFull = false
+        var again = false
         return try {
             for (r in changedPhotos.map { it.roll }.distinct()) saveRollNow(r)
-            val (code, data) = SyncClient.request("GET", "/sync/rolls")
-            if (code != 200) throw Exception("Mini PC did not list its rolls (HTTP $code)")
-            val arr = JSONObject(String(data, Charsets.UTF_8)).optJSONArray("rolls") ?: JSONArray()
+            val here = serverAddress
+            val answer = runCatching { SyncClient.request("GET", "/sync/rolls") }
+            val arr = answer.getOrNull()?.takeIf { it.first == 200 }?.let { runCatching { JSONObject(String(it.second, Charsets.UTF_8)).optJSONArray("rolls") }.getOrNull() }
+            if (arr == null) {
+                online = false
+                // the permanent address may work when this one does not
+                if (tryHome()) { again = true; return false }
+                if (serverAddress != here || !canSync) return false
+                throw Exception(explainLost(answer.exceptionOrNull(), answer.getOrNull()?.first ?: 0, here, networkUp()).also { lost = it })
+            }
             online = true
+            lost = null
             val remoteIds = HashSet<String>()
             for (i in 0 until arr.length()) {
                 val item = arr.optJSONObject(i) ?: continue
@@ -1488,15 +1521,17 @@ class NegativesAppState(val context: Context) {
             }
             syncPreferences()
             lastSyncMs = System.currentTimeMillis()
+            learnHome()
             if (verbose) say("Everything is synced")
             true
         } catch (e: Throwable) {
-            val msg = "Sync failed: ${e.message}"
+            val msg = lost ?: "Sync did not finish. ${e.message ?: ""}"
             syncIssue = msg
             if (verbose) say(msg)
             false
         } finally {
             syncingRolls = false
+            if (again) syncNow(verbose)
         }
     }
 
@@ -1593,6 +1628,7 @@ class NegativesAppState(val context: Context) {
         liveSyncJob = scope.launch {
             var wait = 1000L
             var first = true
+            var missed = 0
             while (canSync && serverAddress == base) {
                 val supported = try {
                     SyncClient.streamEvents(
@@ -1600,7 +1636,12 @@ class NegativesAppState(val context: Context) {
                             withContext(Dispatchers.Main) {
                                 liveSyncConnected = true
                                 wait = 1000L
-                                if (!first) syncNow() // what happened while the link was down
+                                missed = 0
+                                if (!first || lost != null) { // what happened while the link was down
+                                    syncNow()
+                                    rolls.forEach { it.retries = 0 }
+                                    resumePersistedDownloads()
+                                }
                                 first = false
                             }
                         },
@@ -1611,6 +1652,7 @@ class NegativesAppState(val context: Context) {
                 } catch (_: Throwable) { true }
                 ensureActive() // a newer link may already be up
                 liveSyncConnected = false
+                if (supported && ++missed == 3 && lost == null) syncNow() // finds out what is wrong, and says so
                 if (!supported) return@launch // a mini PC from before 3.6: the usual sync still works
                 delay(wait)
                 wait = (wait * 2L).coerceAtMost(30000L)
@@ -1633,7 +1675,6 @@ class NegativesAppState(val context: Context) {
         when (type) {
             "roll" -> pullRoll(id, e.optJSONArray("photos")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: emptyList())
             "sensorcal" -> if (r != null) fetchCalibration(r)
-            "analyze" -> if (r != null && e.optString("status") != "running" && analysing.remove(id)) showAnalysis(r)
         }
     }
 
@@ -1671,35 +1712,31 @@ class NegativesAppState(val context: Context) {
         }
     }
 
-    /** native: our own measurements. The others also ask Neon, Astra or Opus on the mini PC what they make of the numbers. */
-    fun runRollAnalysis(r: RollModel, engineName: String) {
-        if (!canSync) { say("Connect to your mini PC first"); return }
-        scope.launch {
-            runCatching {
-                val (code, data) = SyncClient.request("POST", "/sync/analyze?id=${urlEnc(r.id)}&engine=$engineName", ByteArray(0))
-                if (code == 202) {
-                    analysing.add(r.id)
-                    say("Analysing ${r.name} on the mini PC. The result appears here when it is ready.")
-                } else say(runCatching { JSONObject(String(data, Charsets.UTF_8)).getString("error") }.getOrDefault("The mini PC could not start it ($code)"))
-            }.onFailure { say(it.message ?: "The mini PC cannot be reached") }
-        }
+    // The address of the mini PC
+    /** After a sync that worked: remember the permanent address, and stop using a temporary one. */
+    private suspend fun learnHome() {
+        val here = serverAddress
+        if (!here.startsWith("https")) return
+        val (code, data) = runCatching { SyncClient.request("GET", "/sync/ping") }.getOrNull() ?: return
+        if (code != 200 || serverAddress != here) return
+        val home = homeAddress(runCatching { JSONObject(String(data, Charsets.UTF_8)).optString("home") }.getOrNull(), here) ?: return
+        prefs.edit().putString("server.home", home).apply()
+        if (temporaryAddress(here) && SyncClient.answers(home) && serverAddress == here) adopt(home)
     }
-
-    fun showAnalysis(r: RollModel) {
-        if (!canSync) { say("Connect to your mini PC first"); return }
-        scope.launch {
-            runCatching {
-                val (code, data) = SyncClient.request("GET", "/sync/analyze?id=${urlEnc(r.id)}")
-                if (code != 200) { say("${r.name} was not analysed yet"); return@launch }
-                val j = JSONObject(String(data, Charsets.UTF_8))
-                val sum = j.optString("summary", "")
-                when (j.optString("status")) {
-                    "running" -> { analysing.add(r.id); say("Still working on ${r.name}…") }
-                    "done" -> askDialog = AskDialog("", r.name, sum, listOf("OK" to "ok"))
-                    else -> askDialog = AskDialog("", "Analysis did not finish", listOf(sum, j.optString("error", "")).filter { it.isNotEmpty() && it != "null" }.joinToString("\n\n"), listOf("OK" to "ok"))
-                }
-            }.onFailure { say(it.message ?: "The mini PC cannot be reached") }
-        }
+    /** After a sync that failed: true when the permanent address is known, works and is in use from now on. */
+    private suspend fun tryHome(): Boolean {
+        val here = serverAddress
+        val home = homeAddress(prefs.getString("server.home", null), here) ?: return false
+        if (!SyncClient.answers(home) || serverAddress != here) return false
+        adopt(home)
+        return true
+    }
+    private fun adopt(address: String) {
+        if (!NativeBridge.loaded || NativeBridge.nativeNetSet(address) == 0) return
+        serverAddress = NativeBridge.nativeNetServer()
+        stopLiveSync()
+        startLiveSync()
+        if (downloadingRolls.isEmpty()) resumePersistedDownloads()
     }
 
     private suspend fun syncPreferences() {
@@ -1798,6 +1835,7 @@ class NegativesAppState(val context: Context) {
         return caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) &&
             !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)
     }
+    private fun networkUp(): Boolean = context.getSystemService(android.net.ConnectivityManager::class.java)?.activeNetwork != null
     fun requestThumbnails(r: RollModel) { scope.launch { fetchPreviews(r) } }
 
     suspend fun fetchPreviews(r: RollModel) {
@@ -1910,63 +1948,67 @@ class NegativesAppState(val context: Context) {
         refreshForegroundNotification()
         val folder = File("$dataDir/d/raw/${r.id}")
         r.downloadJob = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
-            var failures = 0
-            val sem = Semaphore(2)
-            try {
-                while (!r.gone && !r.paused && canSync && failures < 3 && r.queue.isNotEmpty()) {
-                    if (!photoNetworkAllowed()) {
-                        r.waitingWifi = true
-                        delay(1000)
-                        continue
+            val destination = serverAddress
+            var failures = 0 // in a row: one photo that works means the connection is fine again
+            var full = false
+            withContext(Dispatchers.IO) { SyncClient.clearParts(folder, all = false); folder.mkdirs() }
+            fun ready() = !r.gone && !r.paused && canSync && serverAddress == destination && failures < 3 && !full
+            fun arrived(name: String, err: Throwable?) {
+                if (r.gone) return
+                r.fractions.remove(name)
+                when {
+                    err == null -> {
+                        failures = 0
+                        r.retries = 0
+                        syncIssue = null
+                        r.waiting.remove(name)
+                        r.downloadBatchDone++
+                        scanRoll(r)
+                        if (r.opened) loadLocalPhotos(r)
+                        if (r.openNext == name) {
+                            r.openNext = null
+                            r.photos.firstOrNull { it.name == name }?.let { currentPhoto = it }
+                        }
                     }
-                    r.waitingWifi = false
-                    val batch = ArrayList<String>()
-                    repeat(2) { if (r.queue.isNotEmpty()) batch.add(r.queue.removeFirst()) }
-                    batch.map { name ->
-                        async(Dispatchers.IO) {
-                            sem.withPermit {
+                    err is SyncClient.NeedsWifi -> r.queue.addFirst(name)
+                    err is SyncClient.Refused -> { r.waiting.remove(name); syncIssue = err.message; say(err.message ?: "") }
+                    else -> { failures++; r.queue.addLast(name); syncIssue = err.message }
+                }
+                persistDownloadQueue()
+                refreshForegroundNotification()
+            }
+            try {
+                kotlinx.coroutines.coroutineScope {
+                    val done = kotlinx.coroutines.channels.Channel<Pair<String, Throwable?>>(kotlinx.coroutines.channels.Channel.UNLIMITED)
+                    var active = 0
+                    while (true) {
+                        val network = photoNetworkAllowed()
+                        r.waitingWifi = !network && r.queue.isNotEmpty()
+                        while (network && ready() && active < 3 && r.queue.isNotEmpty()) {
+                            if (folder.usableSpace in 1L..1_500_000_000L) { full = true; break }
+                            val name = r.queue.removeFirst()
+                            active++
+                            launch(Dispatchers.IO) {
                                 val job = coroutineContext[Job]
                                 var last = 0L
-                                runCatching {
+                                val res = runCatching {
                                     SyncClient.downloadRaw(r.id, name, File(folder, name), ::photoNetworkAllowed) { bytes, size ->
                                         val now = android.os.SystemClock.elapsedRealtime()
                                         if (now - last >= 150 && size > 0L) {
                                             last = now
                                             scope.launch {
-                                                if (job?.isActive == true && r.waiting[name] == true)
-                                                    r.fractions[name] = bytes.toFloat() / size
+                                                if (job?.isActive == true && r.waiting[name] == true) r.fractions[name] = bytes.toFloat() / size
                                             }
                                         }
                                     }
                                 }
-                                    .let { Pair(name, it.exceptionOrNull()) }
+                                done.send(Pair(name, res.exceptionOrNull()))
                             }
                         }
-                    }.awaitAll().forEach { (name, err) ->
-                        if (r.gone) return@forEach
-                        r.fractions.remove(name)
-                        if (err is SyncClient.NeedsWifi) {
-                            r.queue.addFirst(name)
-                        } else if (err != null) {
-                            if (!r.paused && err !is IllegalStateException) {
-                                failures++
-                                syncIssue = err.message
-                                r.queue.addLast(name)
-                            } else {
-                                r.waiting.remove(name)
-                            }
-                        } else {
-                            r.waiting.remove(name)
-                            r.downloadBatchDone++
-                            scanRoll(r)
-                            if (r.opened) loadLocalPhotos(r)
-                            if (r.openNext == name) {
-                                r.openNext = null
-                                r.photos.firstOrNull { it.name == name }?.let { currentPhoto = it }
-                            }
-                        }
-                        persistDownloadQueue()
-                        refreshForegroundNotification()
+                        val got = done.tryReceive().getOrNull()
+                        if (got != null) { active--; arrived(got.first, got.second); continue }
+                        if (active == 0 && (!ready() || r.queue.isEmpty())) break
+                        delay(if (active > 0) 100L else 1000L)
                     }
                 }
             } finally {
@@ -1974,13 +2016,24 @@ class NegativesAppState(val context: Context) {
                 if (r.downloadJob !== coroutineContext[Job]) return@launch
                 r.fractions.clear()
                 r.waitingWifi = false
-                if (r.paused || r.gone || r.queue.isEmpty()) {
+                if (r.paused || r.gone || full || r.queue.isEmpty()) {
                     r.queue.clear(); r.waiting.clear(); r.downloadBatchTotal = 0; r.downloadBatchDone = 0
                 }
                 r.downloadJob = null
                 downloadingRolls.remove(r.id)
                 persistDownloadQueue()
                 refreshForegroundNotification()
+                if (full) { syncIssue = "This phone is almost full, so the download stopped."; say(syncIssue ?: "") }
+                else if (!r.gone && !r.paused && canSync && r.queue.isNotEmpty()) {
+                    if (serverAddress != destination) resumePersistedDownloads()
+                    else if (failures >= 3 && r.retries < 6) {
+                        // by itself again soon: after 10 seconds, 20, 40 …
+                        r.retries++
+                        val wait = 5000L shl r.retries
+                        if (r.retries == 1) say("The connection was lost. The download goes on by itself.")
+                        scope.launch { delay(wait); if (r.downloadJob == null && !r.paused && !r.gone) resumePersistedDownloads() }
+                    }
+                }
             }
         }
         r.downloadJob?.start()

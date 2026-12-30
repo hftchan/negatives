@@ -764,6 +764,31 @@ import SwiftUI
         ["place": .num(worst), "marks": J(n), "preview": .bool(shown), "changed": J(changed), "outside": J(outside), "fullSize": .bool(full), "ringBringsBack": .bool(gone && fresh), "scanBackExactly": .bool(same)])
     }),
     ("Settings and other screens", { [self] in m.showSettings = true; await shot("9-settings"); await pause(0.5); m.showSettings = false; await pause(0.8); return (true, [:]) }),
+    ("Roll report, no connection, and the permanent address", { [self] in
+      guard let r = roll, let one = r.photos.first?.name else { throw Fail("no roll") }
+      let names = r.photos.prefix(3).map(\.name), key = "/abcdefghijklmnopqrstuvwxyz"
+      let text: Obj = ["version": 2, "headline": .str("336 scans measured, 9 rolls. 12 worth scanning again."), "updatedAt": .num(Date().timeIntervalSince1970 * 1000), "summary": "Text",
+        "todo": .arr([.obj(["kind": "moved", "title": "Moved during the scan", "text": "The grain is blurred in one direction. Scan these again with a cable release or the self-timer.", "photos": .arr(names.map { .str($0) })]),
+                      .obj(["kind": "soft", "title": "Out of focus", "text": "Softer than the rest of the roll, everywhere in the frame.", "photos": .arr([.str(one)])])]),
+        "setup": .arr([.obj(["kind": "parallel", "title": "The right of the camera picture is softer in most scans", "text": "The right keeps about 83% of the fine grain that the left has.", "photos": .arr([])])]),
+        "map": .arr([0.97, 1, 0.85, 0.98, 0.99, 0.83, 0.93, 0.95, 0.8].map { .num($0) }),
+        "dust": .obj(["spots": 2, "worst": 4.2, "pixels": 0, "w": 6246, "h": 4170, "at": .arr([.arr([1200, 800, 4.2]), .arr([5000, 3300, 1.1])])]),
+        "rolls": .arr([.obj(["n": 1, "photos": 36, "first": .str(one), "last": .str(one), "light": 1.2, "grain": 1.06, "sharp": 0.94, "density": 0.8]), .obj(["n": 2, "photos": 1, "first": .str(one), "last": .str(one), "light": .null, "grain": .null, "sharp": .null, "density": .null])])]
+      RollReport.keep(r.id, Data(J.obj(text).text.utf8))
+      let back = RollReport.kept(r.id), read = back?.todo?.count == 2 && back?.rolls?.count == 2 && back?.rolls?[1].light == nil && back?.dust?.at.count == 2
+      m.path = [.roll(r)]; m.current = nil; await pause(0.8)
+      NotificationCenter.default.post(name: .tool, object: "report"); await shot("13-report")
+      NotificationCenter.default.post(name: .tool, object: "report"); await pause(0.9)
+      let temp = "https://a-b.trycloudflare.com" + key, good = "https://box.example.net:10000" + key
+      m.lost = Model.explain(URLError(.cannotFindHost), code: 0, server: temp); await shot("13-lost"); m.lost = nil; m.path = []
+      let told = Model.explain(URLError(.notConnectedToInternet), code: 0, server: good).hasPrefix("No internet") && Model.explain(nil, code: 404, server: good).contains("key") && Model.explain(nil, code: 0, server: "http://100.1.2.3:8790").contains("Tailscale") && Model.explain(nil, code: 530, server: temp).contains("temporary")
+      let address = Model.home(good, for: temp) == good && Model.home(good, for: good) == nil && Model.home(temp, for: good) == nil && Model.home("https://box.example.net/another-key-of-some-length", for: temp) == nil && Model.home("http://box.example.net" + key, for: temp) == nil && Model.home(nil, for: temp) == nil
+      // which answers are worth another try
+      func answer(_ c: Int, _ path: String = "/k/sync/raw", _ h: [String: String] = [:]) -> HTTPURLResponse { HTTPURLResponse(url: URL(string: "https://x.example" + path)!, statusCode: c, httpVersion: nil, headerFields: h)! }
+      let final = SyncClient.problem(answer(404), continued: false) is SyncClient.Refused && !(SyncClient.problem(answer(404, "/fast/x"), continued: false) is SyncClient.Refused), retry = [500, 502, 530, 429].allSatisfy { let e = SyncClient.problem(answer($0), continued: false); return e != nil && !(e is SyncClient.Refused) }
+      let part = SyncClient.problem(answer(206), continued: true) == nil && SyncClient.problem(answer(206), continued: false) != nil && SyncClient.whole(answer(206, "/", ["Content-Range": "bytes 4-9/10"]), 10) && !SyncClient.whole(answer(206, "/", ["Content-Range": "bytes 4-9/10"]), 6)
+      return (read && told && address && final && retry && part, ["report": .bool(read), "reasons": .bool(told), "address": .bool(address), "refused": .bool(final), "retry": .bool(retry), "secondPart": .bool(part)])
+    }),
     ("Work goes on behind other apps", { [self] in m.say("Go to the Home Screen for half a minute, then come back"); Keeper.shared.work("test", true); defer { Keeper.shared.work("test", false) }; let box = Locked((last: ms(), gap: 0.0, stop: false)); Thread.detachNewThread { while true { let s = box.use { b -> Bool in let n = ms(); b.gap = max(b.gap, n - b.last); b.last = n; return b.stop }; if s { return }; usleep(200_000) } }; var left = 0.0, back = 0.0; let N = NotificationCenter.default, a = N.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { _ in left = ms() }, c = N.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: nil) { _ in back = ms() }; defer { N.removeObserver(a); N.removeObserver(c) }; state["wait"] = "background"; save(); defer { box.use { $0.stop = true }; state["wait"] = nil }; guard await until(75, { left > 0 }) else { return (nil, ["note": "the app was not left"]) }; await until(180) { back > left }; let away = (back - left) / 1000, gap = box.use { $0.gap } / 1000; return (gap >= 5 ? false : away > 15 ? true : nil, ["secondsAway": round1(away), "longestPause": round1(gap)]) }),
     ("Which way is up, sub-rolls and edit marks", { [self] in
       let p = try need(); guard let h = p.shot, let pic = h.thumb else { throw Fail("no small picture") }; guard Upright.shared.works else { throw Fail("orient.bin is missing in the app") }

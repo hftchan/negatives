@@ -88,6 +88,13 @@ if (cfg.publicPort) {
   publicToken = fs.readFileSync(tokenFile, 'utf8').trim();
   if (publicToken.length < 20) throw Error('Public token in ' + tokenFile + ' is too short');
 }
+/** The address that never changes. A device that got in with a temporary one keeps this one instead (it already holds the key). */
+function permanent() {
+  try {
+    const l = fs.readFileSync(cfg.connection || path.join(stateDir, 'Negatives-connection.txt'), 'utf8').split(/\s+/).find(w => /^https:\/\/[^/]+\/./.test(w))?.replace(/\/+$/, '');
+    return l && l.endsWith('/' + publicToken) && !/\.trycloudflare\.com\//.test(l) ? l : '';
+  } catch { return ''; }
+}
 // Originals may take a quicker road than the permanent address (see fast.mjs)
 const fast = cfg.publicPort && cfg.fast ? fastRoute(cfg.fast, publicToken) : null;
 
@@ -464,7 +471,7 @@ async function handle(q, s, isPublic) {
       const j = rolls.status(id);
       return j ? send(200, JSON.stringify(j), TY.json) : send(404, 'no analysis yet');
     }
-    if (u.pathname === '/sync/ping') return send(200, JSON.stringify({ ok: true, sync: true, sse: true, sensorcal: true, orient: upright.on, previews: 3, engines: ENGINES, rolls: listAllRolls().length }), TY.json);
+    if (u.pathname === '/sync/ping') return send(200, JSON.stringify({ ok: true, sync: true, sse: true, sensorcal: true, orient: upright.on, previews: 3, engines: ENGINES, report: true, ...(isPublic && permanent() && { home: permanent() }), rolls: listAllRolls().length }), TY.json);
     if (u.pathname === '/sync/rolls') return send(200, JSON.stringify({ rolls: listAllRolls().map(upright.add) }), TY.json);
     if (u.pathname === '/sync/roll') {
       const id = u.searchParams.get('id') || '';
@@ -757,10 +764,12 @@ function streamFile(q, s, filePath, contentType, disposition, cache = 'no-cache'
   // The relay keeps a download open after the device has gone away. Three minutes without a byte moving ends it.
   s.setTimeout(180000, () => s.destroy());
   s.on('finish', () => q.socket?.setTimeout?.(0));
-  const base = { 'content-type': contentType, 'accept-ranges': 'bytes', 'cache-control': cache };
+  // With these a download that was cut off goes on where it stopped, also when the system does the downloading for the app
+  const tag = `"${size.toString(36)}-${Math.floor(st.mtimeMs).toString(36)}"`, changed = st.mtime.toUTCString();
+  const base = { 'content-type': contentType, 'accept-ranges': 'bytes', 'cache-control': cache, etag: tag, 'last-modified': changed };
   if (disposition) base['content-disposition'] = disposition;
-  const range = q.headers.range;
-  if (range && /^bytes=\d*-\d*$/.test(range)) {
+  const range = q.headers.range, only = q.headers['if-range'];
+  if (range && (!only || only === tag || only === changed) && /^bytes=\d*-\d*$/.test(range)) {
     const [a, b] = range.slice(6).split('-');
     const start = a ? parseInt(a, 10) : Math.max(0, size - parseInt(b, 10));
     const end = b && a ? Math.min(size - 1, parseInt(b, 10)) : size - 1;
@@ -774,7 +783,7 @@ function streamFile(q, s, filePath, contentType, disposition, cache = 'no-cache'
   }
   // pages carry their pictures as text, which packs a quarter smaller
   if (size > 1e4 && /^text\/|json/.test(contentType) && /\bgzip\b/.test(q.headers['accept-encoding'] || '') && q.method === 'GET') {
-    s.writeHead(200, { ...base, 'content-encoding': 'gzip', vary: 'accept-encoding' });
+    s.writeHead(200, { ...base, etag: 'W/' + tag, 'content-encoding': 'gzip', vary: 'accept-encoding' });
     const f = fs.createReadStream(filePath, { highWaterMark: 256 * 1024 }), z = zlib.createGzip({ level: 5 });
     f.on('error', () => s.destroy()); s.on('close', () => f.destroy());
     return f.pipe(z).pipe(s);

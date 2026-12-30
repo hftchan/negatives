@@ -20,7 +20,7 @@ private let transferSession: URLSession = {
   cfg.timeoutIntervalForRequest = 90
   cfg.timeoutIntervalForResource = 3600
   cfg.waitsForConnectivity = true
-  cfg.httpMaximumConnectionsPerHost = 2
+  cfg.httpMaximumConnectionsPerHost = 3
   return URLSession(configuration: cfg)
 }()
 
@@ -48,6 +48,9 @@ final class BackgroundTransfer: NSObject, URLSessionDownloadDelegate, @unchecked
     var results: [Int: Result<Void, Error>] = [:]
     var byKey: [String: URLSessionDownloadTask] = [:]
     var keyForId: [Int: String] = [:]
+    /// what came in before a transfer was cut off, and whether it could use mobile data
+    var rest: [String: (data: Data, wifiOnly: Bool)] = [:]
+    var continued = Set<Int>()
     var systemHandler: (() -> Void)?
     var daemonVerified = false
     var daemonFailed = false
@@ -62,7 +65,7 @@ final class BackgroundTransfer: NSObject, URLSessionDownloadDelegate, @unchecked
     cfg.allowsCellularAccess = true
     cfg.timeoutIntervalForRequest = 120
     cfg.timeoutIntervalForResource = 7200
-    cfg.httpMaximumConnectionsPerHost = 2
+    cfg.httpMaximumConnectionsPerHost = 3
     return URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
   }()
 
@@ -96,7 +99,8 @@ final class BackgroundTransfer: NSObject, URLSessionDownloadDelegate, @unchecked
       for (k, _) in matched { st.byKey.removeValue(forKey: k) }
       return Array(matched.values)
     }
-    for t in tasks { t.cancel() }
+    // didCompleteWithError keeps what came in, so Resume goes on from there
+    for t in tasks { t.cancel(byProducingResumeData: { _ in }) }
   }
 
   func download(url: URL, rollId: String, name: String, to destURL: URL) async throws {
@@ -110,7 +114,9 @@ final class BackgroundTransfer: NSObject, URLSessionDownloadDelegate, @unchecked
     req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
 
     try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
-      let task = session.downloadTask(with: req)
+      let wifiOnly = PhotoNetwork.restricted
+      let rest = lock.use { $0.rest.removeValue(forKey: key) }.flatMap { $0.wifiOnly == wifiOnly ? $0.data : nil }
+      let task = rest.map { session.downloadTask(withResumeData: $0) } ?? session.downloadTask(with: req)
       task.taskDescription = key
       let id = task.taskIdentifier
       let (dup, needsProbe) = lock.use { st -> (URLSessionDownloadTask?, Bool) in
@@ -119,6 +125,7 @@ final class BackgroundTransfer: NSObject, URLSessionDownloadDelegate, @unchecked
         st.keyForId[id] = key
         st.dests[id] = destURL
         st.waiters[id] = cont
+        if rest != nil { st.continued.insert(id) }
         return (old, !st.daemonVerified)
       }
       dup?.cancel()
@@ -178,11 +185,8 @@ final class BackgroundTransfer: NSObject, URLSessionDownloadDelegate, @unchecked
     let outcome: Result<Void, Error> = Result {
       guard let dest else { throw Fail("Missing download destination.") }
       guard let http = downloadTask.response as? HTTPURLResponse else { throw Fail("The mini PC did not respond.") }
-      guard http.statusCode == 200 else {
-        throw SyncClient.Refused(text: http.statusCode == 404
-          ? "The mini PC does not have this photo, or its address is not right."
-          : "The mini PC answered with error \(http.statusCode).")
-      }
+      let continued = lock.use { $0.continued.contains(id) }
+      if let e = SyncClient.problem(http, continued: continued) { throw e }
       let fm = FileManager.default
       let folder = dest.deletingLastPathComponent()
       try fm.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -191,9 +195,7 @@ final class BackgroundTransfer: NSObject, URLSessionDownloadDelegate, @unchecked
       try fm.moveItem(at: location, to: part)
       let size = try part.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
       guard size > 0 else { throw Fail("The download was empty.") }
-      guard http.expectedContentLength < 0 || Int64(size) == http.expectedContentLength else {
-        throw Fail("The download was cut short.")
-      }
+      guard SyncClient.whole(http, size) else { throw Fail("The download was cut short.") }
       try? fm.removeItem(at: dest)
       try fm.moveItem(at: part, to: dest)
     }
@@ -214,6 +216,11 @@ final class BackgroundTransfer: NSObject, URLSessionDownloadDelegate, @unchecked
     let daemonErr = error.map(Self.isDaemonError) ?? false
     let (cont, stored) = lock.use { st -> (CheckedContinuation<Void, Error>?, Result<Void, Error>?) in
       if daemonErr { st.daemonFailed = true }
+      st.continued.remove(id)
+      if let key = task.taskDescription {
+        if let part = (error as NSError?)?.userInfo[NSURLSessionDownloadTaskResumeData] as? Data { st.rest[key] = (part, task.originalRequest?.allowsCellularAccess == false) }
+        else if error == nil { st.rest[key] = nil }
+      }
       if let key = st.keyForId.removeValue(forKey: id), st.byKey[key]?.taskIdentifier == id {
         st.byKey.removeValue(forKey: key)
       }
@@ -398,6 +405,19 @@ enum SyncClient {
     deinit { flag.deallocate() }
   }
 
+  /// nil: fine. Refused: asking again is no use. Everything else gets another try: a busy or restarting mini PC, or the fast route that went away.
+  static func problem(_ r: HTTPURLResponse, continued: Bool) -> Error? {
+    let code = r.statusCode
+    if code == 200 || (code == 206 && continued) { return nil }
+    if continued || code >= 500 || code == 408 || code == 429 || r.url?.path.hasPrefix("/fast/") == true { return Fail("The mini PC answered with error \(code).") }
+    return Refused(text: code == 404 ? "The mini PC does not have this photo, or its address is not right." : "The mini PC answered with error \(code).")
+  }
+  /// Is the file as long as the mini PC said? For the second part of a photo that is the number after the slash.
+  static func whole(_ r: HTTPURLResponse, _ size: Int) -> Bool {
+    if r.statusCode == 206 { return r.value(forHTTPHeaderField: "Content-Range")?.split(separator: "/").last.flatMap { Int($0) }.map { $0 == size } ?? true }
+    return r.expectedContentLength < 0 || Int64(size) == r.expectedContentLength
+  }
+
   static func downloadRaw(rollId: String, name: String, to destURL: URL) async throws {
     let path = "/sync/raw?roll=\(enc(rollId))&name=\(enc(name))"
     let (url, plain) = try address(path)
@@ -437,13 +457,13 @@ enum SyncClient {
 
   /// Fetches a file; tries three times, and only a complete file gets its final name.
   static func download(path: String, to destURL: URL, sample: Bool = false, stopped: (@Sendable () async -> Bool)? = nil, progress: (@Sendable (Int64) -> Void)? = nil) async throws {
-    var problem: Error = Fail(unreachable)
+    var problem: Error = Fail(unreachable), rest: Data?
     for attempt in 0..<3 {
       if attempt > 0 { try await Task.sleep(nanoseconds: UInt64(attempt) * 1_500_000_000) }
-      do { return try await downloadOnce(path: path, to: destURL, sample: sample, stopped: stopped, progress: progress) }
+      do { return try await downloadOnce(path: path, to: destURL, sample: sample, rest: rest, stopped: stopped, progress: progress) }
       catch let e as Refused { throw Fail(e.text) }
       catch let e where e is NeedsWiFi || e is CancellationError { throw e }
-      catch { problem = error }
+      catch { problem = error; rest = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data }
     }
     throw problem
   }
@@ -452,7 +472,7 @@ enum SyncClient {
   }
   struct Refused: Error, LocalizedError { let text: String; var errorDescription: String? { text } }
 
-  private static func downloadOnce(path: String, to destURL: URL, sample: Bool, stopped: (@Sendable () async -> Bool)?, progress: (@Sendable (Int64) -> Void)?) async throws {
+  private static func downloadOnce(path: String, to destURL: URL, sample: Bool, rest: Data?, stopped: (@Sendable () async -> Bool)?, progress: (@Sendable (Int64) -> Void)?) async throws {
     let (url, plain) = try address(path)
     let fm = FileManager.default, folder = destURL.deletingLastPathComponent()
     try fm.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -483,28 +503,26 @@ enum SyncClient {
       var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)
       if path.hasPrefix("/sync/raw?") { request.allowsCellularAccess = !PhotoNetwork.restricted }
       request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
-      let code: Int = try await withCheckedThrowingContinuation { next in
+      let _: Int = try await withCheckedThrowingContinuation { next in
         let watch = Locked(nil as NSKeyValueObservation?)
-        let task = transferSession.downloadTask(with: request) { tmp, response, error in
+        let done: @Sendable (URL?, URLResponse?, Error?) -> Void = { tmp, response, error in
           watch.use { $0?.invalidate(); $0 = nil }
           next.resume(with: Result { () -> Int in
             if let error { throw error }
             guard let tmp, let http = response as? HTTPURLResponse else { throw Fail(unreachable) }
-            guard http.statusCode == 200 else { return http.statusCode }
+            if let e = SyncClient.problem(http, continued: rest != nil) { throw e }
             try fm.moveItem(at: tmp, to: part)
             let size = try part.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
-            guard http.expectedContentLength < 0 || Int64(size) == http.expectedContentLength else { throw Fail("The download was cut short.") }
+            guard whole(http, size) else { throw Fail("The download was cut short.") }
             return 200
           })
         }
+        let task = rest.map { transferSession.downloadTask(withResumeData: $0, completionHandler: done) } ?? transferSession.downloadTask(with: request, completionHandler: done)
         if let progress {
           let seen = task.observe(\.countOfBytesReceived) { t, _ in progress(t.countOfBytesReceived) }
           watch.use { $0 = seen }
         }
         task.resume()
-      }
-      guard code == 200 else {
-        throw Refused(text: code == 404 ? "The mini PC does not have this photo, or its address is not right." : "The mini PC answered with error \(code).")
       }
     }
     let bytes = try part.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
@@ -633,16 +651,25 @@ extension Model {
       if verbose { say(text) }
       return false
     }
+    // the permanent address may work when this one does not
+    func unreached(_ e: Error?, _ code: Int) async -> Bool {
+      online = false
+      let here = server
+      if await tryHome() { Task { @MainActor in self.syncNow(verbose: verbose, originals: originals) }; return false }
+      guard server == here, canSync else { return false }
+      lost = Self.explain(e, code: code, server: here)
+      return problem(lost ?? "")
+    }
     do {
       await flush()
       let destination = server
       func stopped() -> Bool { server != destination || !canSync }
-      let (code, data) = try await SyncClient.request(path: "/sync/rolls")
+      let code: Int, data: Data
+      do { (code, data) = try await SyncClient.request(path: "/sync/rolls") } catch { return stopped() ? false : await unreached(error, 0) }
       if stopped() { return false }
-      guard code == 200, let list = (try? J(parse: data))?["rolls"].array else {
-        return problem("The mini PC did not list its rolls. Check its address in Settings.")
-      }
+      guard code == 200, let list = (try? J(parse: data))?["rolls"].array else { return await unreached(nil, code) }
       online = true
+      lost = nil
       var remote: [String: J] = [:]
       for item in list {
         guard let id = item["id"].string, syncable(id) else { continue }
@@ -700,6 +727,7 @@ extension Model {
       }
       if unsent > 0 { return problem(serverFull ? SyncClient.DiskFull.text : "Some photos were not sent yet. They are safe here; tap Sync to try again.") }
       lastSync = Date()
+      await learnHome()
       if verbose { say("Everything is synced") }
       return true
     } catch {
@@ -891,6 +919,7 @@ extension Model {
 
   @MainActor func handleForeground() {
     isBackground = false
+    rolls.forEach { $0.retries = 0 }
     for r in rolls where !r.gone && r.needsScan {
       r.needsScan = false
       scan(r)
@@ -941,7 +970,7 @@ extension Model {
     return task
   }
 
-  /// Fetches one original at once, or all that are missing. Two at a time.
+  /// Fetches one original at once, or all that are missing. Three at a time.
   @discardableResult func fetchOriginals(_ r: Roll, first: String? = nil) -> Task<Bool, Never>? {
     guard canSync, !r.gone, syncable(r.id) else { return nil }
     r.paused = false
@@ -981,7 +1010,8 @@ extension Model {
 
   @MainActor private func runDownloads(_ r: Roll) async -> Bool {
     let destination = server, folder = Model.dir("d/raw/" + r.id)
-    var failures = 0, trouble: String?, outOfSpace = false, again = Set<String>()
+    // failures: how many in a row. One photo that works means the connection is fine again.
+    var failures = 0, trouble: String?, hiccup: String?, outOfSpace = false, again = Set<String>()
     Keeper.shared.work("sync-" + r.id, true)
     BackgroundTransfer.shared.ensureReady()
     // "repeat": photos can be asked for just as the last transfer ends
@@ -1006,8 +1036,7 @@ extension Model {
           catch { return (name, error) }
         }
       }
-      next()
-      next()
+      for _ in 0..<3 { next() }
       for await (name, err) in group {
         r.fractions[name] = nil
         let cancelled = err is CancellationError || ((err as NSError?)?.domain == NSURLErrorDomain && (err as NSError?)?.code == NSURLErrorCancelled)
@@ -1027,10 +1056,13 @@ extension Model {
           } else {
             // Re-queue transient failures so returning to foreground can seamlessly auto-resume!
             failures += 1
-            trouble = err.localizedDescription
+            hiccup = err.localizedDescription
             if !r.queue.contains(name) { r.queue.append(name) }
           }
         } else {
+          failures = 0
+          hiccup = nil
+          r.retries = 0
           r.waiting.remove(name)
           r.downloadBatchDone += 1
           if r.saved[name] == nil {
@@ -1052,7 +1084,8 @@ extension Model {
         next()
       }
     } } while !r.gone && !r.paused && canSync && server == destination && failures < 3 && !outOfSpace && !r.queue.isEmpty
-    if r.paused || r.gone || outOfSpace || trouble == nil {
+    let moved = server != destination && !r.queue.isEmpty
+    if r.paused || r.gone || outOfSpace || (hiccup == nil && !moved) {
       r.queue = []
       r.waiting = []
       r.downloadBatchTotal = 0
@@ -1067,11 +1100,20 @@ extension Model {
     r.waitingWiFi = false
     downloadingRolls.remove(r.id)
     Keeper.shared.work("sync-" + r.id, false)
-    if let trouble, !r.gone, !r.paused {
-      syncIssue = trouble
-      if !isBackground { say(trouble) }
+    if moved, canSync { resumePersistedDownloads(); return false }
+    if hiccup != nil, !r.gone, !r.paused, !outOfSpace, !isBackground, r.retries < 6 {
+      // by itself again soon: after 10 seconds, 20, 40 …
+      r.retries += 1
+      let wait = UInt64(5 << r.retries)
+      Task { @MainActor in try? await Task.sleep(nanoseconds: wait * 1_000_000_000); if r.download == nil, !r.paused, !r.gone, !self.isBackground { self.resumePersistedDownloads() } }
+      if r.retries == 1 { say("The connection was lost. The download goes on by itself.") }
+      return false
     }
-    return trouble == nil && !r.gone
+    if let t = trouble ?? hiccup, !r.gone, !r.paused {
+      syncIssue = t
+      if !isBackground { say(t) }
+    }
+    return trouble == nil && hiccup == nil && !r.gone
   }
 
   // MARK: live link
@@ -1081,7 +1123,7 @@ extension Model {
     let base = server
     guard let url = URL(string: base + "/sync/events"), url.scheme == "http" || url.scheme == "https" else { return }
     liveSyncTask = Task { @MainActor [weak self] in
-      var wait: UInt64 = 1, first = true
+      var wait: UInt64 = 1, first = true, missed = 0
       while !Task.isCancelled {
         guard let self, self.canSync, self.server == base else { return }
         do {
@@ -1094,7 +1136,9 @@ extension Model {
           guard code == 200, !Task.isCancelled else { throw Fail("no live link") }
           self.liveSyncConnected = true
           wait = 1
-          if !first { self.syncNow() } // what happened while the link was down
+          missed = 0
+          if !first || self.lost != nil { self.syncNow() } // what happened while the link was down
+          if !first || self.lost != nil { self.rolls.forEach { $0.retries = 0 }; self.resumePersistedDownloads() }
           first = false
           for try await line in bytes.lines {
             if Task.isCancelled { return }
@@ -1103,6 +1147,8 @@ extension Model {
         } catch {}
         if Task.isCancelled { return }
         self.liveSyncConnected = false
+        missed += 1
+        if missed == 3, self.lost == nil { self.syncNow() } // finds out what is wrong, and says so
         try? await Task.sleep(nanoseconds: wait * 1_000_000_000)
         wait = min(wait * 2, 30)
       }
@@ -1120,7 +1166,6 @@ extension Model {
     switch type {
     case "roll": await pullRoll(id, photos: (e["photos"].array ?? []).compactMap(\.string))
     case "sensorcal": if let r = rolls.first(where: { $0.id == id }) { fetchCalibration(r) }
-    case "analyze": if analysing.contains(id), e["status"].string != "running", let r = rolls.first(where: { $0.id == id }) { analysing.remove(id); showAnalysis(r) }
     default: break
     }
   }
@@ -1146,30 +1191,6 @@ extension Model {
       guard (try? data.write(to: file, options: .atomic)) != nil else { return }
       // small pictures made before are read again the next time the roll is loaded
       for p in r.photos { for e in [".json", ".s", ".t"] { try? FileManager.default.removeItem(atPath: p.src.cache + e) } }
-    }
-  }
-  /// native: our own measurements. The others also ask Neon, Astra or Opus on the mini PC what they make of the numbers.
-  func runRollAnalysis(_ r: Roll, engine: String) {
-    guard canSync, syncable(r.id) else { say("Connect to your mini PC first"); return }
-    Task { @MainActor in
-      do {
-        let (code, data) = try await SyncClient.request(method: "POST", path: "/sync/analyze?id=\(enc(r.id))&engine=\(engine)", body: Data(), timeout: 20)
-        guard code == 202 else { say((try? J(parse: data))?["error"].string ?? "The mini PC could not start it (\(code))"); return }
-        analysing.insert(r.id)
-        say("Analysing \(r.name) on the mini PC. The result appears here when it is ready.")
-      } catch { say(error.localizedDescription) }
-    }
-  }
-  func showAnalysis(_ r: Roll) {
-    guard canSync, syncable(r.id) else { say("Connect to your mini PC first"); return }
-    Task { @MainActor in
-      guard let (code, data) = try? await SyncClient.request(path: "/sync/analyze?id=" + enc(r.id), timeout: 15) else { say("The mini PC cannot be reached"); return }
-      guard code == 200, let j = try? J(parse: data) else { say("\(r.name) was not analysed yet"); return }
-      switch j["status"].string {
-      case "running": analysing.insert(r.id); say("Still working on \(r.name)…")
-      case "done": ask(r.name, j["summary"].string ?? "", [("OK", false, {})])
-      default: ask("Analysis did not finish", [j["summary"].string, j["error"].string].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n\n"), [("OK", false, {})])
-      }
     }
   }
 

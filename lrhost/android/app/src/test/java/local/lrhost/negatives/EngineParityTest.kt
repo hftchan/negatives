@@ -11,6 +11,53 @@ import kotlin.math.abs
 
 class EngineParityTest {
 
+    /** A photo that was cut off goes on where it stopped; when it is another photo by now, it starts again. */
+    @Test
+    fun aCutDownloadGoesOnWhereItStopped() {
+        val dir = java.nio.file.Files.createTempDirectory("parts").toFile()
+        val asked = java.util.Collections.synchronizedList(ArrayList<String>())
+        val answers = listOf(
+            "HTTP/1.1 200 OK\r\nETag: \"a\"\r\nContent-Length: 10\r\n\r\n0123",
+            "HTTP/1.1 206 Partial Content\r\nETag: \"a\"\r\nContent-Range: bytes 4-9/10\r\nContent-Length: 6\r\n\r\n456789",
+            "HTTP/1.1 200 OK\r\nETag: \"b\"\r\nContent-Length: 5\r\n\r\nother",
+            "HTTP/1.1 530 Gone\r\nContent-Length: 0\r\n\r\n",
+            "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n")
+        val server = java.net.ServerSocket(0, 5, java.net.InetAddress.getByName("127.0.0.1"))
+        val thread = kotlin.concurrent.thread {
+            for (a in answers) server.accept().use { c ->
+                val lines = c.getInputStream().bufferedReader()
+                asked += generateSequence { lines.readLine()?.takeIf { it.isNotEmpty() } }.joinToString("\n").lowercase()
+                c.getOutputStream().apply { write(a.replace("\r\n\r\n", "\r\nConnection: close\r\n\r\n").toByteArray()); flush() }
+            }
+        }
+        val part = java.io.File(dir, ".E.RAF.part"); val mark = java.io.File(dir, ".E.RAF.part.tag")
+        fun get() = runCatching { kotlinx.coroutines.runBlocking { SyncClient.fetchOnce("http://127.0.0.1:${server.localPort}/x", part, mark, { true }, null) } }.exceptionOrNull()
+        try {
+            assertNotNull(get()); assertEquals("0123", part.readText())
+            assertNull(get()); assertEquals("0123456789", part.readText())
+            assertTrue(asked[1], asked[1].contains("range: bytes=4-") && asked[1].contains("if-range: \"a\""))
+            assertNull(get()); assertEquals("other", part.readText()); assertEquals("\"b\"", mark.readText())
+            assertFalse("a server in trouble is worth another try", get() is SyncClient.Refused); assertEquals("other", part.readText())
+            mark.delete(); assertTrue(get() is SyncClient.Refused)
+        } finally { server.close(); thread.join(2000); dir.deleteRecursively() }
+    }
+
+    @Test
+    fun onlyThePermanentAddressOfThisMiniPcIsTakenOver() {
+        val key = "/abcdefghijklmnopqrstuvwxyz"; val temp = "https://a-b.trycloudflare.com$key"; val good = "https://box.example.net:10000$key"
+        val home = { a: String?, b: String -> local.lrhost.negatives.state.homeAddress(a, b) }
+        assertEquals(good, home(good, temp))
+        for (bad in listOf(null, "", temp, "http://box.example.net$key", "https://box.example.net/another-key-of-some-length", "https://me@box.example.net$key", "::")) assertNull(bad, home(bad, temp))
+        assertNull(home(good, good))
+        val why = { e: Throwable?, c: Int, a: String, n: Boolean -> local.lrhost.negatives.state.explainLost(e, c, a, n) }
+        assertTrue(why(null, 0, good, false).startsWith("No internet"))
+        assertTrue(why(null, 530, temp, true).contains("temporary"))
+        assertTrue(why(null, 404, good, true).contains("key"))
+        assertTrue(why(null, 0, "http://100.1.2.3:8790", true).contains("Tailscale"))
+        assertNull(SyncClient.problem(206, "/x", true)); assertTrue(SyncClient.problem(404, "/k/sync/raw", false) is SyncClient.Refused); assertFalse(SyncClient.problem(404, "/fast/x", false) is SyncClient.Refused)
+        assertEquals(Pair(4L, 10L), SyncClient.span("bytes 4-9/10")); assertNull(SyncClient.span("bytes */10"))
+    }
+
     @Test
     fun gainMapPaddingDoesNotShiftRows() {
         val a = byteArrayOf(1, 2, 3, 4, 5, 6)

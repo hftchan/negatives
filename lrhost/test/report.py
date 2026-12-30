@@ -59,6 +59,9 @@ class Roll(unittest.TestCase):
         self.assertIn('B2-soft', self.at['soft']); self.assertLessEqual(set(self.at['soft']), {'B2-soft', 'C2-twin'})
         self.assertIn('B3-right (right side)', self.r['summary'])
 
+    def test_map(self):
+        self.assertEqual(len(self.r['map']), 9); self.assertEqual(max(self.r['map']), 1); self.assertGreater(min(self.r['map']), .8)
+
     def test_twins(self):
         self.assertEqual(self.at['better'], ['C1-twin']); self.assertEqual(self.at['twins'], ['D1-twin', 'D2-twin'])
 
@@ -81,7 +84,8 @@ class Roll(unittest.TestCase):
         for n in (1, 2, 5):
             l = self.names[:n]; r = R.report(l, self.p, self.s, {}, {}); json.dumps(r, allow_nan=False); self.assertEqual(r['headline'].split()[0], str(n))
         r = R.report(['X.RAF'], {'X.RAF': {'error': 'bad'}}, {'X.RAF': None}, {}, {}); self.assertEqual(r['todo'][0]['kind'], 'unread')
-        R.report(self.names, self.p, {n: None for n in self.names}, {}, {})            # the film edge was never measured
+        r = R.report(self.names, {n: {k: v for k, v in p.items() if k in ('clip', 'iso', 'time')} | {'tiles': p['tiles'][:0]} for n, p in self.p.items()}, {n: None for n in self.names}, {}, {})
+        self.assertIn('not measured yet', r['headline'])                               # the film edge was never measured
 
     def test_cache(self):
         import tempfile

@@ -240,6 +240,34 @@ def _():
     wait(lambda: find('E1, converted'), 'the grid')
     return m[1]
 
+@step('The roll report is made on the mini PC and shown')
+def _():
+    if not find('More'): adb('shell', 'input', 'keyevent', 'BACK'); time.sleep(2)
+    tap('More'); tap('Roll Report')
+    head = wait(lambda: next((x for x in labels() if re.match(r'4 scans (measured|read)', x)), None), 'the headline', 240)
+    wait(lambda: find('Dust on the Camera Sensor') and find('Roll 1'), 'dust and rolls', 20)
+    shot('report')
+    adb('shell', 'input', 'keyevent', 'BACK'); wait(lambda: find('More'), 'the album again', 20)
+    return head
+
+@step('Without a connection it says so, and it recovers by itself')
+def _():
+    adb('shell', 'cmd', 'connectivity', 'airplane-mode', 'enable')
+    try: wait(lambda: find('No internet connection.*') and find('Try Again'), 'the reason', 60); shot('no-connection')
+    finally: adb('shell', 'cmd', 'connectivity', 'airplane-mode', 'disable')
+    wait(lambda: not find('No internet connection.*'), 'the connection', 120)
+
+@step('A download that loses its connection goes on by itself')
+def _():
+    tap('More'); tap('Remove Downloads Only')
+    wait(lambda: find('E1, not downloaded.*') and find('Download All.*'), 'photos on the mini PC', 60)
+    adb('shell', 'cmd', 'connectivity', 'airplane-mode', 'enable'); time.sleep(3)
+    try: tap('Download All.*'); time.sleep(12)
+    finally: adb('shell', 'cmd', 'connectivity', 'airplane-mode', 'disable')
+    wait(lambda: sum(bool(re.match(r'E\d, (converted|(not )?edited)', x)) for x in labels()) == 4, 'four photos', 240)
+    left = adb('shell', 'run-as', APP, 'ls', '-A', f'files/Negatives/d/raw/{ROLL}').split()
+    assert sorted(left) == names, left
+
 @step('Everything is still there after a restart')
 def _():
     time.sleep(2); adb('shell', 'am', 'force-stop', APP)

@@ -111,15 +111,9 @@ fun RollScreen(
                                 for (f in GridFilter.entries) {
                                     DropdownMenuItem(text = { Text(f.label) }, leadingIcon = { if (show == f) Icon(Icons.Default.Check, "Shown") }, onClick = { showMore = false; show = f })
                                 }
-                                if (state.canSync) {
-                                    HorizontalDivider()
-                                    DropdownMenuItem(text = { Text("Sensor Dust and Exposure") }, leadingIcon = { Icon(Icons.Default.Memory, null) }, onClick = { showMore = false; state.runRollAnalysis(roll, "native") })
-                                    DropdownMenuItem(text = { Text("Ask Neon") }, leadingIcon = { Icon(Icons.Default.AutoAwesome, null) }, onClick = { showMore = false; state.runRollAnalysis(roll, "neon") })
-                                    DropdownMenuItem(text = { Text("Ask Astra") }, leadingIcon = { Icon(Icons.Default.AutoAwesome, null) }, onClick = { showMore = false; state.runRollAnalysis(roll, "astra") })
-                                    DropdownMenuItem(text = { Text("Ask Opus") }, leadingIcon = { Icon(Icons.Default.AutoAwesome, null) }, onClick = { showMore = false; state.runRollAnalysis(roll, "opus") })
-                                    DropdownMenuItem(text = { Text("Show Analysis") }, leadingIcon = { Icon(Icons.Default.Info, null) }, onClick = { showMore = false; state.showAnalysis(roll) })
-                                    HorizontalDivider()
-                                }
+                                HorizontalDivider()
+                                DropdownMenuItem(text = { Text("Roll Report") }, leadingIcon = { Icon(Icons.Default.Info, null) }, onClick = { showMore = false; state.reportRoll = roll })
+                                HorizontalDivider()
                                 if (roll.photos.isNotEmpty() && roll.cloud.isNotEmpty()) {
                                     DropdownMenuItem(text = { Text("Remove Downloads Only") }, leadingIcon = { Icon(Icons.Default.CloudDone, null) }, onClick = { showMore = false; state.removeDownloadsOnly(roll) })
                                 }
@@ -129,6 +123,7 @@ fun RollScreen(
                     }
                 }
             )
+            if (!selecting) LostBanner(state)
             if (!selecting && (roll.ghosts.isNotEmpty() || isDownloadingThis)) {
                 AlbumDownloads(roll, state, drafting, { drafting = !drafting }, { selecting = true })
             }

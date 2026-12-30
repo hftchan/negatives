@@ -10,6 +10,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.Request
@@ -51,6 +52,15 @@ object SyncClient {
                 Pair(resp.code, resp.body?.bytes() ?: ByteArray(0))
             }
         }
+
+    /** Does a mini PC answer at this address? */
+    suspend fun answers(address: String): Boolean = withContext(Dispatchers.IO) {
+        runCatching {
+            NativeBridge.httpClient.newCall(Request.Builder().url("$address/sync/ping").header("Cache-Control", "no-cache").build()).execute().use {
+                it.code == 200 && JSONObject(it.body?.string() ?: "").optBoolean("sync")
+            }
+        }.getOrDefault(false)
+    }
 
     /** The live link to the mini PC. Returns when it closes; false when this mini PC does not have one. */
     suspend fun streamEvents(onConnected: suspend () -> Unit, onEvent: suspend (JSONObject) -> Unit): Boolean =
@@ -132,54 +142,92 @@ object SyncClient {
 
     class NeedsWifi : java.io.IOException("Waiting for Wi-Fi")
 
+    /** Asking again is no use: the mini PC does not have the photo, or the key in its address is wrong. */
+    class Refused(text: String) : Exception(text)
+
+    /** nil: fine. A busy or restarting mini PC, or a fast route that went away, is worth another try. */
+    internal fun problem(code: Int, path: String, continued: Boolean): Exception? = when {
+        code == 200 || (code == 206 && continued) -> null
+        code >= 500 || code == 408 || code == 429 || path.startsWith("/fast/") || continued -> java.io.IOException("The mini PC answered with error $code.")
+        code == 404 -> Refused("The mini PC does not have this photo, or its address is not right.")
+        else -> Refused("The mini PC answered with error $code.")
+    }
+    /** "bytes 4-9/10": where the answer starts and how long the whole photo is */
+    internal fun span(range: String?): Pair<Long, Long>? =
+        Regex("""bytes (\d+)-\d+/(\d+)""").matchEntire(range ?: "")?.destructured?.let { (a, n) -> Pair(a.toLong(), n.toLong()) }
+
+    private val busy = java.util.concurrent.ConcurrentHashMap<String, kotlinx.coroutines.sync.Mutex>()
+
+    /** Fetches one original. What came in before a cut stays in a hidden file, so the next try (also after a restart) goes on from there. */
     suspend fun downloadRaw(rollId: String, name: String, dest: File, allowed: () -> Boolean = { true }, onProgress: ((Long, Long) -> Unit)? = null) =
         withContext(Dispatchers.IO) {
-            val url = baseUrl() + "/sync/raw?roll=${urlEnc(rollId)}&name=${urlEnc(name)}"
-            dest.parentFile?.mkdirs()
-            val part = File(dest.parentFile, ".${UUID.randomUUID()}.part")
-            var lastErr: Throwable = Exception("Download failed")
-            for (attempt in 0..2) {
-                if (attempt > 0) kotlinx.coroutines.delay(attempt * 1500L)
-                try {
-                    coroutineContext.ensureActive()
-                    if (!allowed()) throw NeedsWifi()
-                    val req = Request.Builder().url(url).header("Accept-Encoding", "identity").get().build()
-                    NativeBridge.transferClient.newCall(req).execute().use { resp ->
-                        if (resp.code == 404) throw IllegalStateException("Mini PC does not have $name")
-                        if (resp.code != 200) error("HTTP ${resp.code}")
-                        val expected = resp.body?.contentLength() ?: -1L
-                        val input = resp.body?.byteStream() ?: error("Empty response")
-                        var got = 0L
-                        FileOutputStream(part).use { out ->
-                            val buf = ByteArray(128 * 1024)
-                            while (true) {
-                                coroutineContext.ensureActive()
-                                if (!allowed()) throw NeedsWifi()
-                                val r = input.read(buf)
-                                if (r <= 0) break
-                                out.write(buf, 0, r)
-                                got += r
-                                onProgress?.invoke(got, expected)
-                            }
-                        }
-                        if (got <= 0 || (expected > 0 && got != expected)) error("Download was cut short")
-                        coroutineContext.ensureActive()
+            // a transfer that was just paused may still be closing its file
+            busy.getOrPut(dest.path) { kotlinx.coroutines.sync.Mutex() }.withLock {
+                val url = baseUrl() + "/sync/raw?roll=${urlEnc(rollId)}&name=${urlEnc(name)}"
+                dest.parentFile?.mkdirs()
+                val part = File(dest.parentFile, ".${dest.name}.part")
+                val mark = File(part.path + ".tag")
+                var lastErr: Throwable = Exception("Download failed")
+                for (attempt in 0..2) {
+                    if (attempt > 0) kotlinx.coroutines.delay(attempt * 1500L)
+                    try {
+                        fetchOnce(url, part, mark, allowed, onProgress)
+                        ensureActive()
                         if (!part.renameTo(dest)) error("Could not finalize ${dest.name}")
-                        return@withContext
+                        mark.delete()
+                        return@withLock
+                    } catch (e: Throwable) {
+                        ensureActive()
+                        if (e is NeedsWifi || e is Refused) throw e
+                        lastErr = e
                     }
-                } catch (e: NeedsWifi) {
-                    part.delete()
-                    throw e
-                } catch (e: IllegalStateException) {
-                    part.delete()
-                    throw e
-                } catch (e: Throwable) {
-                    part.delete()
-                    lastErr = e
                 }
+                throw lastErr
             }
-            throw lastErr
         }
+
+    internal suspend fun fetchOnce(url: String, part: File, mark: File, allowed: () -> Boolean, onProgress: ((Long, Long) -> Unit)?) = coroutineScope {
+        if (!allowed()) throw NeedsWifi()
+        val tag = if (mark.exists()) mark.readText() else ""
+        val have = if (tag.isNotEmpty()) part.length() else 0L
+        val req = Request.Builder().url(url).header("Accept-Encoding", "identity")
+        if (have > 0L) req.header("Range", "bytes=$have-").header("If-Range", tag)
+        val call = NativeBridge.transferClient.newCall(req.get().build())
+        // reading blocks its thread: closing the connection is what makes Pause work at once
+        val stop = launch { try { awaitCancellation() } finally { call.cancel() } }
+        try {
+            call.execute().use { resp ->
+                if (resp.code == 416) { part.delete(); mark.delete() }
+                problem(resp.code, resp.request.url.encodedPath, have > 0L)?.let { throw it }
+                val body = resp.body ?: throw java.io.IOException("Empty response")
+                val span = if (resp.code == 206) span(resp.header("Content-Range")) else null
+                if (resp.code == 206 && span?.first != have) { part.delete(); mark.delete(); throw java.io.IOException("The download could not go on.") }
+                var got = if (span != null) have else 0L
+                val total = span?.second ?: body.contentLength()
+                if (span == null) { mark.delete(); FileOutputStream(part).close(); resp.header("ETag")?.takeIf { it.startsWith("\"") }?.let { mark.writeText(it) } }
+                FileOutputStream(part, true).use { out ->
+                    val input = body.byteStream()
+                    val buf = ByteArray(128 * 1024)
+                    while (true) {
+                        ensureActive()
+                        if (!allowed()) throw NeedsWifi()
+                        val n = input.read(buf)
+                        if (n < 0) break
+                        out.write(buf, 0, n)
+                        got += n
+                        onProgress?.invoke(got, total)
+                    }
+                }
+                if (got <= 0L || (total > 0L && got != total)) { if (got > total) { part.delete(); mark.delete() }; throw java.io.IOException("The download was cut short.") }
+            }
+        } finally { stop.cancel() }
+    }
+
+    /** What is left of downloads in this folder: all of it, or only what app versions before 4.1 could leave behind. */
+    fun clearParts(folder: File, all: Boolean) {
+        val old = Regex("""\.[0-9a-f-]{36}\.part""")
+        folder.listFiles()?.forEach { if (old.matches(it.name) || (all && it.name.startsWith(".") && (it.name.endsWith(".part") || it.name.endsWith(".part.tag")))) it.delete() }
+    }
 
     fun loadQueue(dataDir: String): List<Pair<String, String>> {
         val f = File("$dataDir/d/downloads.json")
