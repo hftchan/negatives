@@ -24,6 +24,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -377,6 +378,7 @@ class NegativesAppState(val context: Context) {
     var askDialog by mutableStateOf<AskDialog?>(null)
     var allowDialog by mutableStateOf<AllowDialog?>(null)
     var syncIssue by mutableStateOf<String?>(null)
+    private var serverFull = false // the mini PC refused a photo for lack of space
     /** why the mini PC cannot be reached; null when it answered last time */
     var lost by mutableStateOf<String?>(null)
     /** the album whose report is on the screen */
@@ -1407,12 +1409,12 @@ class NegativesAppState(val context: Context) {
                         online = true
                         applyMergedRoll(r, JSONObject(String(data, Charsets.UTF_8)))
                         for (photo in r.photos.toList()) {
-                            if (r.cloud[photo.name] == true || r.gone || !canSync || r.uploadAgain) continue
+                            if (r.cloud[photo.name] == true || r.gone || !canSync || r.uploadAgain || serverFull) continue
                             SyncClient.uploadRaw(r.id, photo.name, File(photo.src.file))
                             r.cloud[photo.name] = true
                         }
                     }
-                }
+                }.onFailure { if (it is SyncClient.DiskFull) { serverFull = true; syncIssue = it.message } }
             } while (r.uploadAgain)
         }
     }
@@ -1462,6 +1464,7 @@ class NegativesAppState(val context: Context) {
         if (!canSync || syncingRolls) return false
         syncingRolls = true
         syncIssue = null
+        serverFull = false
         var again = false
         return try {
             for (r in changedPhotos.map { it.roll }.distinct()) saveRollNow(r)
@@ -1647,7 +1650,11 @@ class NegativesAppState(val context: Context) {
                     )
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
-                } catch (_: Throwable) { true }
+                } catch (e: Throwable) {
+                    // the reason can change while the link is down: a network that was just going away still counts as one
+                    if (e is java.io.IOException && isActive && lost != null) explainLost(e, 0, base, networkUp()).let { lost = it; syncIssue = it }
+                    true
+                }
                 ensureActive() // a newer link may already be up
                 liveSyncConnected = false
                 if (supported && ++missed == 3 && lost == null) syncNow() // finds out what is wrong, and says so

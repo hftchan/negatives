@@ -91,6 +91,7 @@ final class FilmLabSession {
   var stopDownloads = false
   var downloadStatus = ""
   var syncIssue: String?
+  @ObservationIgnored var serverFull = false // the mini PC refused a photo for lack of space
   /// why the mini PC cannot be reached; nil when it answered last time
   var lost: String?
   var liveSyncConnected = false

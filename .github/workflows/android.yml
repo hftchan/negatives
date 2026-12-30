@@ -246,10 +246,13 @@ jobs:
           timeout 400 sh -c 'adb wait-for-device; until [ "$(adb shell getprop sys.boot_completed | tr -d "\r")" = 1 ]; do sleep 3; done' || { tail -40 emulator.log; exit 1; }
           curl -sf --retry 10 --retry-connrefused --retry-delay 1 http://127.0.0.1:8790/sync/ping
           # now and then the emulator starts without a network; switching it off and on brings it back
-          for i in 1 2 3 4; do
-            adb shell 'printf "GET /sync/ping HTTP/1.0\r\n\r\n" | toybox nc -w 5 10.0.2.2 8790' | grep -q '200' && break
-            echo "no network yet ($i)"; adb shell svc wifi disable; adb shell svc data disable; sleep 3; adb shell svc wifi enable; adb shell svc data enable; sleep 12
+          # (airplane mode does that also when wifi and data alone do not). Without one every step would fail for a reason that is not the app's
+          net=
+          for i in 1 2 3 4 5 6; do
+            if adb shell 'printf "GET /sync/ping HTTP/1.0\r\n\r\n" | toybox nc -w 5 10.0.2.2 8790' | grep -q '200'; then net=1; break; fi
+            echo "no network yet ($i)"; adb shell cmd connectivity airplane-mode enable; sleep 3; adb shell cmd connectivity airplane-mode disable; sleep 5; adb shell svc wifi enable; adb shell svc data enable; sleep 10
           done
+          [ -n "$net" ] || { echo "::error::The emulator has no network, so the app was not tested"; exit 1; }
       - name: Use the app
         run: python3 lrhost/test/android.py lrhost/android/app/build/outputs/apk/debug/app-debug.apk sample.raf http://127.0.0.1:8790 out
       - if: always()

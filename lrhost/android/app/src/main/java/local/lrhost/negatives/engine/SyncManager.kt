@@ -89,6 +89,8 @@ object SyncClient {
             }
         }
 
+    class DiskFull : Exception("The mini PC's disk is full, so new photos are not being sent. They are safe here. Free some space on it, then tap Sync.")
+
     suspend fun uploadRaw(rollId: String, name: String, file: File) = withContext(Dispatchers.IO) {
         val url = baseUrl() + "/sync/raw?roll=${urlEnc(rollId)}&name=${urlEnc(name)}"
         val req = Request.Builder()
@@ -97,6 +99,7 @@ object SyncClient {
             .post(file.asRequestBody(OCTET_MT))
             .build()
         val code = NativeBridge.transferClient.newCall(req).execute().use { it.code }
+        if (code == 507) throw DiskFull()
         if (code != 200 && code != 409) error("$name could not be sent (HTTP $code)")
     }
 

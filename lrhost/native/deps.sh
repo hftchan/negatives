@@ -4,7 +4,9 @@ set -euo pipefail
 K=$1;mkdir -p "$2";O=$(cd "$2" && pwd);S=$O/src;mkdir -p "$S" "$O/lib" "$O/include" "$O/log";J=${J:-$(getconf _NPROCESSORS_ONLN)};H=$(cd "$(dirname "$0")" && pwd)
 get(){ [ -f "$S/$2/.got" ]||{ mkdir -p "$S/$2";curl -fsSL --retry 3 "$1"|tar xz -C "$S/$2" --strip-components=1;touch "$S/$2/.got";}; }
 get https://github.com/LibRaw/LibRaw/archive/refs/tags/0.21.4.tar.gz raw & get https://www.lua.org/ftp/lua-5.1.5.tar.gz lua & get https://github.com/mm2/Little-CMS/releases/download/lcms2.16/lcms2-2.16.tar.gz lcms & get https://download.osgeo.org/libtiff/tiff-4.6.0.tar.gz tiff &
-get https://github.com/ImageMagick/ImageMagick/archive/refs/tags/7.1.1-47.tar.gz im & (get https://github.com/libjxl/libjxl/archive/refs/tags/v0.11.1.tar.gz jxl;cd "$S/jxl";[ -f third_party/highway/CMakeLists.txt ]||./deps.sh >"$O/log/jxl-deps" 2>&1) &
+get https://github.com/ImageMagick/ImageMagick/archive/refs/tags/7.1.1-47.tar.gz im & (get https://github.com/libjxl/libjxl/archive/refs/tags/v0.11.1.tar.gz jxl;cd "$S/jxl"
+ # one of its nine downloads can be refused for a moment; those that arrived are not fetched again
+ for wait in 5 20 60 0;do ./deps.sh >"$O/log/jxl-deps" 2>&1&&break;[ $wait = 0 ]&&{ echo "libjxl's own downloads failed:";tail -15 "$O/log/jxl-deps";exit 1;};sleep $wait;done) &
 for p in $(jobs -p);do wait "$p";done
 if [ "$K" = linux ];then CC=clang CXX=clang++ AR=ar RANLIB=ranlib T="" HOST=() CM=()
 elif [ "$K" = android-arm64 ] || [ "$K" = android-x86_64 ];then

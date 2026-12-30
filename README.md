@@ -57,7 +57,9 @@ native/build.sh iphoneos libs ask '' out     # out/Negatives.ipa
 
 Every device with the same address has the same rolls, edits, versions, presets and export settings. It happens by itself when the app opens and after each edit; the newest edit of a photo wins. Your originals are copied to your computer once.
 
-A roll from another device shows its small pictures at once. Its originals are fetched when you open it; rolls above 1.6 GB ask first, and a tap on one photo fetches just that one. *Remove Downloads Only* frees the space again. Deleting a roll deletes it on all devices, and `serve.mjs` keeps the originals in `sync/trash`.
+A roll from another device shows its small pictures at once. Its originals are fetched when you open it; rolls above 1.6 GB ask first, and a tap on one photo fetches just that one. *Remove Downloads Only* frees the space again. Deleting a roll deletes it on all devices, and `serve.mjs` keeps the originals in `sync/trash`. Nothing empties that folder by itself.
+
+The computer takes no new photos once they would leave less than 5 GB free on its disk; the app then says so, and edits still sync. Set `"keepFreeGB"` in `config.json` for another limit.
 
 To sync without Tailscale on the phone, set `"publicPort": 8791` in `config.json` and publish that port with Tailscale Funnel (`tailscale funnel --bg --https=10000 http://127.0.0.1:8791`). The address is then `https://<machine>.<tailnet>.ts.net:10000/<token>`, with the token the server wrote next to its settings. Whoever has the address has your photos: keep it private.
 
