@@ -6,6 +6,8 @@ binary=/b/neg
 if [ "${1:-}" = audit ]; then
   clang -O2 -I/n/c -I/o/include /n/test/JxlRoundTrip.c "${L[@]}" -lstdc++ -lm -lz -lpthread -o /b/neg-jxl-test
   /b/neg-jxl-test
+  clang -O2 -I/n/c /n/test/scan_test.c "${L[@]}" -lstdc++ -lm -lz -lpthread -o /b/neg-scan-test
+  /b/neg-scan-test
   # The Android export helpers also run on the host, including /dev/full.
   if [ -d /l/android ]; then
     for test in tiff_export ultra_hdr; do

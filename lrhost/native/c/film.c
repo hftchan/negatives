@@ -794,15 +794,28 @@ static int roll_cuts(const NFScan *s, const int *atFrame, const float *t, int m,
       if (sum < best[b + 1]) { best[b + 1] = sum; from[b + 1] = a; } } }
   k = 0; for (int b = m; b > 0; b = from[b]) k++;
   { int i = k; cut[k] = m; for (int b = m; b > 0; b = from[b]) cut[--i] = from[b]; }
-  while (k > 1) { float low = 9; int at = 0; for (int i = 0; i + 1 < k; i++) { float d = 0; for (int c = 0; c < 2; c++) d = fmaxf(d, fabsf(middle(t + c, cut[i], cut[i + 1], v) - middle(t + c, cut[i + 1], cut[i + 2], v))); if (d < low) { low = d; at = i + 1; } }
-    if (low >= ROLL_STEP) break;
-    if (low >= .005f) {
-      float left[2], right[2]; int x=cut[at];
-      if (response(s,atFrame,x-16>cut[at-1]?x-16:cut[at-1],x,left) &&
-          response(s,atFrame,x,cut[at+1],right) &&
-          hypotf(left[0]-right[0],left[1]-right[1])>.09f) break;
+  // Consider every candidate independently. After a merge the adjacent
+  // medians and curve evidence can change, so reassess the remaining cuts.
+  while (k > 1) {
+    float low = ROLL_STEP;
+    int at = 0;
+    for (int i = 1; i < k; i++) {
+      int a = cut[i-1], x = cut[i], b = cut[i+1];
+      float d = 0;
+      for (int c = 0; c < 2; c++)
+        d = fmaxf(d, fabsf(middle(t+c, a, x, v) - middle(t+c, x, b, v)));
+      if (d >= low) continue;
+      float left[2], right[2];
+      if (d >= .005f && response(s, atFrame, x-16 > a ? x-16 : a, x, left) &&
+          response(s, atFrame, x, x+16 < b ? x+16 : b, right) &&
+          hypotf(left[0]-right[0], left[1]-right[1]) > .09f) continue;
+      low = d;
+      at = i;
     }
-    memmove(cut + at, cut + at + 1, sizeof(int) * (size_t)(k - at)); k--; }
+    if (!at) break;
+    memmove(cut + at, cut + at + 1, sizeof(int) * (size_t)(k - at));
+    k--;
+  }
   free(best); free(v); free(from); return k;
 }
 int nf_rolls(const NFScan *s, const int *film, int n, int *roll) {

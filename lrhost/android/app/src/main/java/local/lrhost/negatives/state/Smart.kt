@@ -30,7 +30,7 @@ data class Seen(val look: List<Float>? = null, val film: Int? = null, val print:
         fun of(v: JSONObject) = Seen(
             v.optJSONArray("look")?.let { a -> List(a.length()) { a.optDouble(it).toFloat() } }?.takeIf { it.size == 4 && it.all(Float::isFinite) },
             (v.opt("film") as? Number)?.toInt(),
-            (v.opt("auto") as? String)?.takeIf { it.isNotEmpty() }
+            ((v.opt("auto4") as? String) ?: (v.opt("auto") as? String))?.takeIf { it.isNotEmpty() }
         )
     }
 }

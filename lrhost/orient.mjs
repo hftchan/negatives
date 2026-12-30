@@ -75,15 +75,24 @@ export function orientation({ cfg, stateDir, rollsDir, rollPaths, broadcast }) {
   async function develop(id, names, news) {
     const { rawDir, thumbsDir } = rollPaths(id), r = read(id), all = names.filter(n => r.photos[n]?.scan);
     if (!all.length) return;
-    const lines = await film.ask(`film ${all.length}\n${all.map(n => `${r.photos[n].camera || 0} ${scanFile(id, n)}`).join('\n')}`, all.length);
+    const reply = await film.ask(`film ${all.length}\n${all.map(n => `${r.photos[n].camera || 0} ${scanFile(id, n)}`).join('\n')}`, all.length);
+    const lines = Array.isArray(reply) ? reply : [reply];
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'negatives-film-')), pic = path.join(tmp, 'a.pic'), out = path.join(tmp, 'a.ppm');
     try {
       for (let i = 0; i < all.length && !stopped; i++) {
         const n = all[i], p = r.photos[n], v = lines[i].split(' '), group = Number(v[0]), edge = v.slice(1, 5).map(Number), values = v.slice(5);
         if (![36, 40].includes(values.length) || ![group, ...edge, ...values.map(Number)].every(Number.isFinite)) continue;
-        if (p.film !== group) { p.film = group; news(n); }
+        const recipe = (values.slice(31).every(x => Number(x) === 0) ? values.slice(0, 31) : values).join(' ');
+        // Older devices still use their original automatic prints. Send the new
+        // roll fit alongside them, even for a device with just one local RAF.
+        const current = Number(values[0]) === 4;
+        if (p.film !== group || (current && p.auto4 !== recipe)) {
+          p.film = group;
+          if (current) p.auto4 = recipe;
+          news(n);
+        }
         // learned from few photos before, and many more now: print it again
-        if (p.auto && !(p.of < 12 && all.length >= 2 * p.of)) continue;
+        if ((p.auto || (current && p.of)) && !(p.of < 12 && all.length >= 2 * p.of)) continue;
         try {
           const raw = path.join(rawDir, n);
           if (!(await film.ask(`scan ${raw}\t${out}\t${pic}`)).startsWith('ok')) continue;
@@ -93,7 +102,7 @@ export function orientation({ cfg, stateDir, rollsDir, rollPaths, broadcast }) {
           const x0 = Math.round(b[0] * w), y0 = Math.round(b[1] * h), cw = Math.round(b[2] * w) - x0, ch = Math.round(b[3] * h) - y0, cut = Buffer.allocUnsafe(cw * ch * 3);
           for (let y = 0; y < ch; y++) rgb.copy(cut, y * cw * 3, ((y + y0) * w + x0) * 3, ((y + y0) * w + x0 + cw) * 3);
           if (!await saveJpeg({ w: cw, h: ch, rgb: cut }, thumbsDir, n)) continue;
-          p.auto = (values.slice(31).every(x => Number(x) === 0) ? values.slice(0, 31) : values).join(' ');
+          if (!current) p.auto = recipe;
           p.of = all.length;
           news(n);
         } catch (e) { console.log('film', id, n, e.message); if (!fs.existsSync(rollPaths(id).dir)) return; }
@@ -164,7 +173,7 @@ export function orientation({ cfg, stateDir, rollsDir, rollPaths, broadcast }) {
     add(m) {
       if (!m || !on) return m;
       const seen = read(m.id).photos, photos = {};
-      for (const [n, p] of Object.entries(m.photos)) { const { look, film, auto } = seen[n] || {}; photos[n] = { ...p, ...(look && { look }), ...(film !== undefined && { film }), ...(auto && { auto }) }; }
+      for (const [n, p] of Object.entries(m.photos)) { const { look, film, auto, auto4 } = seen[n] || {}; photos[n] = { ...p, ...(look && { look }), ...(film !== undefined && { film }), ...(auto && { auto }), ...(auto4 && { auto4 }) }; }
       return { ...m, photos };
     },
     forget(id) { known.delete(id); },

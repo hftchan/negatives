@@ -5,7 +5,7 @@ import SwiftUI
 /// What is known about a photo without you. look: how likely each of 0...3 turns to the right is (natural logs); film: which film of the roll; print: Film Lab 2, all automatic
 struct Seen: Equatable { var look: [Float]?; var film: Int?; var print: String?
   init() {}
-  init(_ v: J) { look = v["look"].array.map { $0.compactMap { $0.number.map(Float.init) } }.flatMap { $0.count == 4 ? $0 : nil }; film = v["film"].int; print = v["auto"].string }
+  init(_ v: J) { look = v["look"].array.map { $0.compactMap { $0.number.map(Float.init) } }.flatMap { $0.count == 4 ? $0 : nil }; film = v["film"].int; print = v["auto4"].string ?? v["auto"].string }
   func write(to o: inout Obj) { if let look { o["look"] = .arr(look.map { .num(Double($0)) }) }; if let film { o["film"] = J(film) }; if let print { o["auto"] = .str(print) } }
   /// takes over what `o` knows
   mutating func take(_ o: Seen) -> Bool { let old = self; if let l = o.look { look = l }; if let f = o.film { film = f }; if let p = o.print { print = p }; return self != old } }
