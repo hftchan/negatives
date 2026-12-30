@@ -262,3 +262,37 @@ test('previews, deleted photos and the trash', { timeout: 15000 }, async t => {
   const single = await get('roll?id=live1');
   assert.equal(single.photos['A.RAF'].filmLab, '{"warmth":12}');
 });
+
+test('one cached scan gets new automatic curves without replacing its old print or edits',
+  { skip: process.platform === 'win32', timeout: 15000 }, async t => {
+    const { orientation } = await import('../orient.mjs');
+    const dir = mkdtempSync(join(tmpdir(), 'negatives-one-scan-'));
+    const name = 'A.RAF', id = 'single';
+    const values = Array(40).fill(0);
+    values[0] = 4;
+    values[1] = values[2] = values[3] = values[5] = values[8] = values[17] = 1;
+    values[22] = 0.1;
+    // Match the line protocol of film_cli. No re-scan should be necessary.
+    const line = [0, 0, 0, 1, 1, ...values].join(' ');
+    writeFileSync(join(dir, 'film_cli'), `#!/bin/sh
+read -r cmd || exit 1
+[ "$cmd" = "film 1" ] || exit 1
+read -r scan || exit 1
+echo "${line}"
+`, { mode: 0o700 });
+    for (const f of ['orient_cli', 'orient.bin', name]) writeFileSync(join(dir, f), '');
+    const cached = { size: 0, scan: true, of: 1, auto: 'previous', film: 0 };
+    writeFileSync(join(dir, 'orient.json'), JSON.stringify({ version: 1, photos: { [name]: cached } }));
+    const changed = Promise.withResolvers();
+    const o = orientation({ cfg: { orient: dir, orientQuiet: 0 }, stateDir: dir, rollsDir: dir,
+      rollPaths: () => ({ dir, rawDir: dir, thumbsDir: dir }), broadcast: changed.resolve });
+    t.after(() => { o.stop(); rmSync(dir, { recursive: true, force: true }); });
+    const timer = setTimeout(() => changed.reject(Error('No automatic print update')), 10000);
+    t.after(() => clearTimeout(timer));
+    o.check(id);
+    assert.deepEqual((await changed.promise).photos, [name]);
+    const p = o.add({ id, photos: { [name]: { filmLab: 'my edit' } } }).photos[name];
+    assert.equal(p.auto, 'previous');
+    assert.equal(p.auto4, values.slice(0, 31).join(' '));
+    assert.equal(p.filmLab, 'my edit');
+  });
