@@ -199,7 +199,10 @@ struct Preview: UIViewRepresentable { let photo: Photo, view: Viewport; var bare
   func makeUIView(context c: Context) -> Canvas { Canvas(photo, view) }
   func updateUIView(_ v: Canvas, context c: Context) { _ = (photo.rot, view.cropping, photo.shot?.id, view.size, photo.version, photo.framing, view.draft, view.adjustment); v.bare = bare; v.hold = hold; v.tapped = tapped; v.swiped = swiped; v.show(photo); v.dust(dusting, hairFrom); v.drawIfNeeded() } }
 
-final class Canvas: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate { private var photo: Photo; private let port: Viewport; var tapped: ((CGPoint) -> Void)?, swiped: ((Int) -> Void)?, hold: ((Bool) -> Void)?, bare = false; private var asked: [String: Int] = [:]; private weak var pan: UIPanGestureRecognizer?; private var lastSig: DrawState?
+final class Canvas: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate { private var photo: Photo; private let port: Viewport; var swiped: ((Int) -> Void)?, hold: ((Bool) -> Void)?, bare = false; private var asked: [String: Int] = [:]; private weak var pan: UIPanGestureRecognizer?; private var lastSig: DrawState?
+  private weak var twice: UITapGestureRecognizer?
+  /// while taps mean a place on the photo, two quick ones are two places and not a zoom
+  var tapped: ((CGPoint) -> Void)? { didSet { twice?.isEnabled = tapped == nil } }
   private struct DrawState: Equatable {
     let id: String
     let version, rotation, level: Int
@@ -211,7 +214,7 @@ final class Canvas: MTKView, MTKViewDelegate, UIGestureRecognizerDelegate { priv
   init(_ p: Photo, _ v: Viewport) { photo = p; port = v; super.init(frame: .zero, device: GPU.shared?.dev); colorPixelFormat = GPU.shared?.format ?? .bgra8Unorm
     if let ml = layer as? CAMetalLayer { ml.colorspace = CGColorSpace(name: CGColorSpace.displayP3); ml.maximumDrawableCount = 3; ml.presentsWithTransaction = false }
     clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1); isPaused = true; enableSetNeedsDisplay = false; delegate = self; presentsWithTransaction = false; preferredFramesPerSecond = 120; isMultipleTouchEnabled = true; isAccessibilityElement = true; accessibilityIdentifier = "preview"
-    let a = UIPinchGestureRecognizer(target: self, action: #selector(pinch)), b = UIPanGestureRecognizer(target: self, action: #selector(drag)), d = UITapGestureRecognizer(target: self, action: #selector(double)), t = UITapGestureRecognizer(target: self, action: #selector(tap)), h = UILongPressGestureRecognizer(target: self, action: #selector(press)); h.minimumPressDuration = 0.35; d.numberOfTapsRequired = 2; t.require(toFail: d); for g in [a, b, d, t, h] { g.delegate = self; addGestureRecognizer(g) }; pan = b
+    let a = UIPinchGestureRecognizer(target: self, action: #selector(pinch)), b = UIPanGestureRecognizer(target: self, action: #selector(drag)), d = UITapGestureRecognizer(target: self, action: #selector(double)), t = UITapGestureRecognizer(target: self, action: #selector(tap)), h = UILongPressGestureRecognizer(target: self, action: #selector(press)); h.minimumPressDuration = 0.35; d.numberOfTapsRequired = 2; t.require(toFail: d); for g in [a, b, d, t, h] { g.delegate = self; addGestureRecognizer(g) }; pan = b; twice = d
     v.canvases.add(self)
     NotificationCenter.default.addObserver(self, selector: #selector(redraw), name: .redraw, object: nil) }
   /// after a zoom or a pan: this picture and the one linked to it

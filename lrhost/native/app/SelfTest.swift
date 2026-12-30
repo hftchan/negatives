@@ -336,7 +336,8 @@ import SwiftUI
         let resumed = whole && b.ghosts.isEmpty && total == 4 && !over
         await until(120) { b.photos.count == 4 && b.photos.allSatisfy { $0.shot != nil } }
         // Wi-Fi only without Wi-Fi: wait, do not fail. When Wi-Fi is back it goes on by itself
-        m.removeDownloads(b)
+        // a photo whose edit is still being saved stays, so ask until all are gone
+        await until(60) { m.removeDownloads(b); return b.photos.isEmpty }
         UserDefaults.standard.set(true, forKey: "downloads.wifiOnly")
         PhotoNetwork.shared.pretend(false)
         let third = m.fetchSelected(b, names: [names[0], names[1]])
@@ -678,7 +679,7 @@ import SwiftUI
       defer { m.cancelFilmLab(); p.s = s0; p.framing = framing0; p.rot = rot0; m.engine.prepare([id], s0); port.reset(); m.path = [.roll(p.roll)] }
       m.path = [.roll(p.roll)]; await pause(0.8); m.edit(p); await until(30) { g.size(p.id) >= 1900 }
       m.startFilmLab([p], active: p); await until(60) { !m.plugBusy && p.filmLab?.print != nil }
-      NotificationCenter.default.post(name: .tool, object: "Repair"); m.dustTool = .dot; await pause(0.5)
+      NotificationCenter.default.post(name: .tool, object: "Repair"); await pause(0.8); m.dustTool = .dot; await pause(0.3) // another tab puts the tool away
       // a place on the sensor, on the screen, and back; also turned and straightened
       var worst = 0.0
       for r in 0...3 { for f in [Framing(), Framing(angle: 5, stretch: 8)] {

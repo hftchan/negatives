@@ -187,7 +187,7 @@ def _():
 
 @step('Dust is tapped away in the Repair tab and can come back')
 def _():
-    tap('E1, converted'); tap('Film Lab.*', 60); tap('Repair', 60); tap('Dust', 60)
+    tap('E1, converted'); tap('Edit', 60); tap('Repair', 60); tap('Dust', 60)
     w, h = map(int, re.findall(r'(\d+)x(\d+)', adb('shell', 'wm', 'size'))[-1])
     def spot(x, y): adb('shell', 'input', 'tap', str(int(w * x)), str(int(h * y))); time.sleep(1)
     spot(.45, .3); wait(lambda: find('1 mark removed'), 'the first mark', 30); shot('dust')
