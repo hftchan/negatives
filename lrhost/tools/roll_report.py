@@ -18,7 +18,7 @@ import json, multiprocessing as mp, os, struct, sys, time
 from pathlib import Path
 import numpy as np
 
-VERSION = 1
+VERSION = 2
 KINDS = ('.raf', '.dng', '.arw', '.nef', '.cr2', '.cr3', '.orf', '.rw2')
 GW, GH = 36, 26                 # the density grid of film.h
 ELECTRONS = 3.2                 # light particles per step of the X-T4's sensor at ISO 160: from the noise of even places
@@ -241,7 +241,7 @@ def recall(file):
         import io
         with np.load(io.BytesIO(file.read_bytes()), allow_pickle=False) as z:
             meta = json.loads(str(z['meta']))
-            if meta['version'] != VERSION: return {}
+            if meta['version'] not in (1, 2): return {}      # both measured the same way
             tiles, at, out = z['tiles'], 0, {}
             for n, p in meta['photos'].items():
                 k = p.pop('n'); p['tiles'] = tiles[at:at + k].astype(np.float32); at += k; out[n] = p
@@ -338,6 +338,15 @@ def findings(names, photos, scans, out, cards):
     return todo, setup, groups
 
 
+def evenness(names, out):
+    """how sharp each ninth of the camera picture usually is, against the sharpest one"""
+    z = [out[n]['zones'] for n in names if 'zones' in out.get(n, {})]
+    if len(z) < 12: return None
+    z = np.array([[np.nan if v is None else v for v in l] for l in z], float); z = z[:, ~np.isnan(z).all(0)] if np.isnan(z).all(0).any() else z
+    if z.shape[1] != 9: return None
+    m = np.nanmedian(z, 0); return [round(float(v / m.max()), 2) for v in m] if m.max() > 0 else None
+
+
 def advice(peak):
     if not peak: return None
     room = -np.log2(peak) - .33                          # a third of a stop is kept free
@@ -360,6 +369,7 @@ def report(names, photos, scans, films, prints):
     if failed: todo.append({'kind': 'unread', 'title': 'Could not be read', 'text': 'The file may be damaged. Copy it from the memory card again.', 'photos': failed})
     each = {n: {k: v for k, v in (('focus', round(o['focus'], 2) if 'focus' in o else None), ('zones', [None if v is None else round(v, 2) for v in o['zones']] if 'zones' in o else None), ('density', o.get('density')), ('clip', photos[n]['clip'])) if v is not None} for n, o in out.items()}
     head = f'{count(len(out), "scan")} measured, {count(len(rolls), "roll")}. ' + (f'{len({n for t in todo if t["kind"] in ("moved", "soft", "lean", "clipped") for n in t["photos"]})} worth scanning again.' if any(t['kind'] in ('moved', 'soft', 'lean', 'clipped') for t in todo) else 'No scan needs doing again.')
+    if out and not any('focus' in o for o in out.values()): head = f'{count(len(out), "scan")} read. The film in them is not measured yet, so focus and exposure are missing.'
     lines = [head] + [f'{t["title"]}{": " + listed(t["photos"]) if t["photos"] and t["kind"] not in ("twins", "better", "lean") else ""}. {t["text"]}' for t in todo + setup]
     lines.append('\n'.join(f'Roll {r["n"]}: {short(r["first"])} to {short(r["last"])}, {count(r["photos"], "photo")}' + (f', {round(100 * r["sharp"])}% sharp scans' if r['sharp'] is not None else '') + (f', grain {abs(round(100 * r["grain"] - 100))}% {"coarser" if r["grain"] > 1 else "finer"} than usual here' if r['grain'] and abs(r['grain'] - 1) >= .03 else '') + '.' for r in rolls))
     marks = {}
@@ -367,7 +377,7 @@ def report(names, photos, scans, films, prints):
         for n in x['photos']: marks.setdefault(n, []).append(x['kind'])
     for n, k in marks.items():
         if n in each: each[n]['marks'] = k
-    return {'version': VERSION, 'updatedAt': int(time.time() * 1000), 'headline': head, 'todo': todo, 'setup': setup, 'rolls': rolls, 'photos': each, 'summary': '\n\n'.join(lines)}
+    return {'version': VERSION, 'updatedAt': int(time.time() * 1000), 'headline': head, 'todo': todo, 'setup': setup, 'map': evenness(names, out), 'rolls': rolls, 'photos': each, 'summary': '\n\n'.join(lines)}
 
 
 def main(folder):

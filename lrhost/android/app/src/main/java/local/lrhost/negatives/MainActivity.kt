@@ -81,6 +81,10 @@ class MainActivity : ComponentActivity() {
                                 onPickWatchFolder = { watchFolderPickMode = true; usbFolderPicker.launch(null) }
                             )
                         }
+                        state.reportRoll != null -> {
+                            BackHandler { state.reportRoll = null }
+                            ReportScreen(roll = state.reportRoll!!, state = state, onClose = { state.reportRoll = null })
+                        }
                         state.currentPhoto != null && state.activeRoll != null -> {
                             BackHandler(enabled = !state.editingFilm) { state.currentPhoto = null }
                             EditorScreen(

@@ -29,7 +29,7 @@ android {
         minSdk = 31
         targetSdk = 37
         versionCode = appVersionCode.get()
-        versionName = "4.0"
+        versionName = "4.1"
 
         buildConfigField("String", "DEFAULT_MINIPC", "\"${minipcAddress.get().replace("\"", "\\\"")}\"")
 

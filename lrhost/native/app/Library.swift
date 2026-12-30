@@ -9,7 +9,7 @@ struct LibraryView: View { @Environment(Model.self) private var m; @State privat
       .safeAreaInset(edge: .bottom) {
         VStack(spacing: 6) {
           DownloadBanner(excludingRollId: nil)
-          if let issue = m.syncIssue { Text(issue).font(.footnote).foregroundStyle(.orange) }
+          if m.lost != nil { LostBanner() } else if let issue = m.syncIssue { Text(issue).font(.footnote).foregroundStyle(.orange) }
           StartStatus()
         }
       }
@@ -99,6 +99,7 @@ struct AddressView: View { @Environment(Model.self) private var m; @State privat
 struct RollView: View { let roll: Roll; @Environment(Model.self) private var m; @Environment(\.dismiss) private var dismiss; @State private var selecting = false; @State private var picked = Set<Photo>(); @State private var pickedGhosts = Set<String>(); @State private var renaming = false; @State private var name = ""; @State private var deleting = false; @State private var show = GridFilter.all; @State private var naming: FilmPart?
   private let columns = [GridItem(.adaptive(minimum: 112), spacing: 3)]; private var chosen: [Photo] { selecting ? roll.photos.filter(picked.contains) : roll.photos }
   @State private var drafting = false
+  @State private var reporting = false
   @State private var draft: DraftTarget?
   private var downloadableGhosts: [String] { roll.ghosts.filter(roll.cloud.contains) }
   private var totalSelected: Int { picked.count + pickedGhosts.count }
@@ -108,13 +109,17 @@ struct RollView: View { let roll: Roll; @Environment(Model.self) private var m; 
       if show != .all, roll.films.allSatisfy({ shown($0.names).isEmpty }) { ContentUnavailableView(show == .edited ? "No Edited Photos" : "Every Photo Is Edited", systemImage: "slider.horizontal.3").padding(.vertical, 40) }
       Text(footer).font(.footnote).foregroundStyle(.secondary).padding(.bottom, 24) }
       .safeAreaInset(edge: .top) {
+        VStack(spacing: 0) {
+        if !selecting { LostBanner() }
         if !selecting && (!roll.ghosts.isEmpty || m.downloadingRolls.contains(roll.id)) {
           AlbumDownloads(roll: roll, selecting: $selecting, drafting: $drafting)
         }
+        }
       }
+      .sheet(isPresented: $reporting) { ReportView(roll: roll).environment(m) }
       .sheet(item: $draft) { target in DraftEditor(roll: roll, name: target.id) }
       .navigationTitle(selecting ? (totalSelected == 0 ? "Select Photos" : "\(totalSelected) Selected") : roll.name).navigationBarTitleDisplayMode(.inline).navigationBarBackButtonHidden(selecting)
-      .toolbar { if selecting { ToolbarItem(placement: .topBarLeading) { Button(totalSelected == allSelectableCount && allSelectableCount > 0 ? "None" : "All") { if totalSelected == allSelectableCount { picked = []; pickedGhosts = [] } else { picked = Set(roll.photos); pickedGhosts = Set(downloadableGhosts) } } }; ToolbarItem(placement: .topBarTrailing) { Button("Done") { leave() }.bold() } } else { ToolbarItemGroup(placement: .topBarTrailing) { AddMenu(roll: roll) { Label("Add Photos", systemImage: "plus") }; Menu { Button("Select", systemImage: "checkmark.circle") { selecting = true }; Button("Rename", systemImage: "pencil") { name = roll.name; renaming = true }; Button("Rotate All", systemImage: "rotate.right") { m.rotate(roll.photos) }; Button("Turn All Upright", systemImage: "wand.and.rays") { m.autoRotate(roll.photos) }.disabled(roll.photos.isEmpty); Picker("Show", selection: $show) { ForEach(GridFilter.allCases) { Text($0.rawValue).tag($0) } }.pickerStyle(.inline); Menu("Analyse Roll", systemImage: "waveform.badge.magnifyingglass") { Button("Sensor Dust and Exposure", systemImage: "cpu") { m.runRollAnalysis(roll, engine: "native") }; Divider(); Button("Ask Neon", systemImage: "sparkles") { m.runRollAnalysis(roll, engine: "neon") }; Button("Ask Astra", systemImage: "wand.and.stars") { m.runRollAnalysis(roll, engine: "astra") }; Button("Ask Opus", systemImage: "brain") { m.runRollAnalysis(roll, engine: "opus") }; Divider(); Button("Show Result", systemImage: "doc.text.magnifyingglass") { m.showAnalysis(roll) } }.disabled(!m.canSync); Divider(); Button("Delete Roll", systemImage: "trash", role: .destructive) { deleting = true } } label: { Label("More", systemImage: "ellipsis.circle") } } } }
+      .toolbar { if selecting { ToolbarItem(placement: .topBarLeading) { Button(totalSelected == allSelectableCount && allSelectableCount > 0 ? "None" : "All") { if totalSelected == allSelectableCount { picked = []; pickedGhosts = [] } else { picked = Set(roll.photos); pickedGhosts = Set(downloadableGhosts) } } }; ToolbarItem(placement: .topBarTrailing) { Button("Done") { leave() }.bold() } } else { ToolbarItemGroup(placement: .topBarTrailing) { AddMenu(roll: roll) { Label("Add Photos", systemImage: "plus") }; Menu { Button("Select", systemImage: "checkmark.circle") { selecting = true }; Button("Rename", systemImage: "pencil") { name = roll.name; renaming = true }; Button("Rotate All", systemImage: "rotate.right") { m.rotate(roll.photos) }; Button("Turn All Upright", systemImage: "wand.and.rays") { m.autoRotate(roll.photos) }.disabled(roll.photos.isEmpty); Picker("Show", selection: $show) { ForEach(GridFilter.allCases) { Text($0.rawValue).tag($0) } }.pickerStyle(.inline); Button("Roll Report", systemImage: "waveform.badge.magnifyingglass") { reporting = true }; Divider(); Button("Delete Roll", systemImage: "trash", role: .destructive) { deleting = true } } label: { Label("More", systemImage: "ellipsis.circle") } } } }
       .alert("Rename Roll", isPresented: $renaming) { TextField("Name", text: $name); Button("Cancel", role: .cancel) {}; Button("Rename") { m.rename(roll, name) } }
       .alert("Name This Film", isPresented: Binding(get: { naming != nil }, set: { if !$0 { naming = nil } })) { TextField("Film", text: $name); Button("Cancel", role: .cancel) {}; Button("Save") { if let f = naming { m.nameFilm(roll, f.id, name) } } } message: { Text("For example the film and where you used it.") }
       .confirmationDialog(selecting ? "Delete \(picked.count) photo\(picked.count == 1 ? "" : "s")?" : "Delete “\(roll.name)”?", isPresented: $deleting, titleVisibility: .visible) { Button("Delete", role: .destructive) { withAnimation { if selecting { chosen.forEach(m.remove); leave() } else { m.deleteEverywhere(roll) } } }; if !selecting, !roll.photos.isEmpty, !roll.cloud.isEmpty { Button("Remove Downloads Only") { withAnimation { m.removeDownloads(roll) } } } } message: { Text(DeleteText.of(m)) }
@@ -153,7 +158,7 @@ struct RollView: View { let roll: Roll; @Environment(Model.self) private var m; 
           }
         }
       }
-      .onReceive(NotificationCenter.default.publisher(for: .tool)) { if $0.object as? String == "select" { selecting = true; picked = Set(roll.photos.prefix(3)) } else { leave() } }
+      .onReceive(NotificationCenter.default.publisher(for: .tool)) { if $0.object as? String == "report" { reporting.toggle() } else if $0.object as? String == "select" { selecting = true; picked = Set(roll.photos.prefix(3)) } else { leave() } }
       .onAppear { m.current = nil; m.open(roll); m.syncIfOld() }.onChange(of: m.phase) { m.open(roll) } }
   private var footer: String { roll.photos.isEmpty && !roll.ghosts.isEmpty ? "" : roll.coming > 0 ? "Adding \(roll.coming)…" : "\(roll.photos.count) photo\(roll.photos.count == 1 ? "" : "s")" + (roll.done > 0 ? ", \(roll.done) converted" : "") + (untouched > 0 && untouched < roll.films.reduce(0) { $0 + $1.names.count } ? ", \(untouched) not edited" : "") }
   private var untouched: Int { roll.films.reduce(0) { $0 + $1.names.filter { !mark($0).touched }.count } }

@@ -137,7 +137,7 @@ jobs:
           echo "PASS: Public APK privacy check clean."
 
           mkdir -p dist
-          cp "$APK" dist/Negatives-4.0.apk
+          cp "$APK" dist/Negatives-4.1.apk
 
       - name: Lock the apps, which contain those constants
         env:
@@ -149,7 +149,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: android-apk
-          path: dist/Negatives-4.0.apk.locked
+          path: dist/Negatives-4.1.apk.locked
 
   # the app used like a person would, on an emulator with a stand-in mini PC next to it (test/android.py)
   emulator:
@@ -235,6 +235,7 @@ jobs:
           sudo apt-get install -y -qq icc-profiles-free imagemagick >/dev/null || { sudo apt-get update -qq; sudo apt-get install -y -qq icc-profiles-free imagemagick >/dev/null; }
           ICC=$(find /usr/share/color/icc -iname 'srgb*.icc' | head -1); echo "$ICC"
           node lrhost/test/stand-in.mjs pc sample.raf "$ICC" 8790
+          sudo pip install --break-system-packages -q numpy rawpy pillow # for the roll report
           mkdir -p out; nohup node lrhost/serve.mjs pc/config.json > out/mini-pc.log 2>&1 &
           IMG='system-images;android-35;google_apis;x86_64'
           sdkmanager emulator platform-tools "$IMG" >/dev/null

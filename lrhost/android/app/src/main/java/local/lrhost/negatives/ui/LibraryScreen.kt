@@ -104,7 +104,8 @@ fun LibraryScreen(
                 verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
                 DownloadBanner(state = state, excludingRollId = null)
-                state.syncIssue?.let { issue ->
+                if (state.lost != null) LostBanner(state)
+                else state.syncIssue?.let { issue ->
                     Text(issue, color = FilmAmber, style = MaterialTheme.typography.bodySmall, modifier = Modifier.padding(horizontal = 16.dp))
                 }
                 StartStatusBar(state)

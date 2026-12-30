@@ -331,6 +331,14 @@ test('originals take the fast route and never depend on it', { timeout: 30000 },
   await listening(proc, 'fast route on');
   proc.stdout.resume();
   const token = readFileSync(join(dir, 'token'), 'utf8').trim(), pub = 'http://127.0.0.1:' + cfg.publicPort, home = pub + '/' + token;
+  // whoever holds the key can ask for the address that stays the same; a temporary one is never given out as that
+  const pinged = async () => (await (await fetch(home + '/sync/ping')).json()).home;
+  assert.equal(await pinged(), undefined);
+  writeFileSync(join(dir, 'Negatives-connection.txt'), `Address:\nhttps://a-b.trycloudflare.com/${token}\n`);
+  assert.equal(await pinged(), undefined);
+  writeFileSync(join(dir, 'Negatives-connection.txt'), `Address:\nhttps://box.example.net/${token}/\nhttp://10.0.0.1:1\n`);
+  assert.equal(await pinged(), 'https://box.example.net/' + token);
+  assert.equal((await (await fetch('http://127.0.0.1:' + cfg.port + '/sync/ping')).json()).home, undefined);
   const names = ['A 影 #1.RAF', 'B.RAF', 'C.RAF', 'D.RAF', 'E.RAF', 'F.RAF', 'G.RAF'], raw = Buffer.from('raw bytes of one photo');
   const at = (base, name) => base + '/sync/raw?' + new URLSearchParams({ roll: 'r1', name });
   for (const n of names) assert.equal((await fetch(at(home, n), { method: 'POST', body: raw })).status, 200);
@@ -352,6 +360,14 @@ test('originals take the fast route and never depend on it', { timeout: 30000 },
   for (const bad of [tail.replace('B.RAF', 'C.RAF'), tail.replace('r1', 'r2'), tail.replace(/until=\d/, 'until=9'), tail.replace(/fast\/./, 'fast/'), '/fast/', '/fast/x?name=ping', '/fast/%zz'])
     assert.equal((await get(pub + bad)).status, 404, bad);
   assert.equal((await fetch(pub + tail, { method: 'POST', body: 'x' })).status, 404);
+  // half a photo goes on where it stopped, unless it is another photo by now
+  const whole = await fetch(pub + tail), tag = whole.headers.get('etag');
+  await whole.arrayBuffer();
+  const part = (range, only) => fetch(pub + tail, { headers: { range, 'if-range': only } }).then(async r => [r.status, r.headers.get('content-range'), await r.text()]);
+  assert.deepEqual(await part('bytes=4-', tag), [206, `bytes 4-${raw.length - 1}/${raw.length}`, String(raw.subarray(4))]);
+  assert.deepEqual(await part('bytes=4-', whole.headers.get('last-modified')), [206, `bytes 4-${raw.length - 1}/${raw.length}`, String(raw.subarray(4))]);
+  assert.deepEqual(await part('bytes=4-', '"other"'), [200, null, String(raw)]);
+  assert.equal((await part(`bytes=${raw.length}-`, tag))[0], 416);
   // at home, on the private address, nothing is sent away
   assert.equal((await get(at('http://127.0.0.1:' + cfg.port, names[2]), { redirect: 'manual' })).status, 200);
 
@@ -388,7 +404,7 @@ test('the roll report: made when asked for, kept, made again when the roll chang
 echo "$2" >> "${dir}/calls"
 case "$2" in
   *sensor_cal.py) echo '{"version":2,"totalRaws":'$(ls "$3/raw" | wc -l)',"summary":"Dust: none.","dust":[{"x":1,"y":2,"drop":3}],"hot":[],"w":9,"h":9}' > "$3/sensorcal.json";;
-  *) echo "progress 1 2"; sleep 0.2; echo "progress 2 2"; echo '{"version":1,"rolls":[],"todo":[],"setup":[],"summary":"All sharp."}' > "$3/report.json";;
+  *) echo "progress 1 2"; sleep 0.2; echo "progress 2 2"; echo '{"version":2,"rolls":[],"todo":[],"setup":[],"summary":"All sharp."}' > "$3/report.json";;
 esac
 `;
   say(works);
@@ -412,7 +428,7 @@ esac
   assert.equal(a.look('r').body.running, false);
   // broken: said once, not tried over and over
   say('#!/bin/sh\necho "no module named numpy" >&2\nexit 1\n');
-  writeFileSync(join(dir, 'report.json'), '{"version":1,'); writeFileSync(join(rawDir, 'C.RAF'), 'x');
+  writeFileSync(join(dir, 'report.json'), '{"version":2,'); writeFileSync(join(rawDir, 'C.RAF'), 'x');
   a.look('r'); await settle();
   const bad = a.look('r');
   assert.equal(bad.code, 500); assert.match(bad.body.error, /numpy/); assert.equal(bad.body.running, false);

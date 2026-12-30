@@ -42,12 +42,12 @@ export function analysis({ cfg, rollPaths, broadcast }) {
     return JSON.parse(fs.readFileSync(calFile(id), 'utf8'));
   }
   const reportFile = id => path.join(rollPaths(id).dir, 'report.json');
-  const report = id => { try { const r = JSON.parse(fs.readFileSync(reportFile(id), 'utf8')); return r.version && Array.isArray(r.rolls) ? r : null; } catch { return null; } };
+  const report = id => { try { const r = JSON.parse(fs.readFileSync(reportFile(id), 'utf8')); return r.version === 2 && Array.isArray(r.rolls) ? r : null; } catch { return null; } };
   /** Is there a report on the raw files and the rolls that are there now? */
   function current(id) {
     try {
       const at = fs.statSync(reportFile(id)).mtimeMs, { rawDir, dir } = rollPaths(id), film = path.join(dir, 'orient.json');
-      return !!fresh(id) && fs.statSync(rawDir).mtimeMs <= at && (!fs.existsSync(film) || fs.statSync(film).mtimeMs <= at);
+      return !!report(id) && !!fresh(id) && fs.statSync(rawDir).mtimeMs <= at && (!fs.existsSync(film) || fs.statSync(film).mtimeMs <= at);
     } catch { return false; }
   }
   let line = Promise.resolve();                          // one album at a time: it reads every raw file
