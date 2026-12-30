@@ -446,12 +446,18 @@ async function handle(q, s, isPublic) {
       const c = rolls.calibration(id);
       return c ? send(200, c.text, 'text/plain; charset=utf-8') : send(404, 'not measured yet');
     }
+    if (u.pathname === '/sync/report') {
+      const id = u.searchParams.get('id') || '';
+      if (!ROLL_RE.test(id)) return send(400, 'bad roll id');
+      const { code, body } = rolls.look(id);
+      return send(code, JSON.stringify(body), TY.json);
+    }
     if (u.pathname === '/sync/analyze') {
       const id = u.searchParams.get('id') || '';
       if (!ROLL_RE.test(id)) return send(400, 'bad roll id');
       if (q.method === 'POST') {
         const engine = u.searchParams.get('engine') || 'native';
-        if (!ENGINES.includes(engine)) return send(400, 'bad engine');
+        if (!/^(native|neon|astra|opus)$/.test(engine)) return send(400, 'bad engine');
         const { code, ...r } = rolls.start(id, engine);
         return send(code, JSON.stringify(r), TY.json);
       }
