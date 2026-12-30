@@ -974,7 +974,8 @@ class NativeEngine(
                         sharpen.toFloat(), space.matrixFloat, space.curve, bits, channels,
                         plan.jniScalars, plan.jniInts,
                         plan.curve?.data, plan.main?.data, plan.rgb[0].data, plan.rgb[1].data, plan.rgb[2].data,
-                        plan.hsv, plan.look?.lut
+                        plan.hsv, plan.look?.lut,
+                        plan.film?.values, plan.film?.tools?.text, c, FloatArray(4) { b[it].toFloat() }
                     ) ?: error("Not enough memory to develop photo")
                 }
                 Pair(RawBitmap(outW, outH, bits, channels, bytes), st.info)
@@ -1006,7 +1007,8 @@ class NativeEngine(
                         sharpen.toFloat(), space.matrixFloat, space.curve,
                         plan.jniScalars, plan.jniInts,
                         plan.curve?.data, plan.main?.data, plan.rgb[0].data, plan.rgb[1].data, plan.rgb[2].data,
-                        plan.hsv, plan.look?.lut
+                        plan.hsv, plan.look?.lut,
+                        plan.film?.values, plan.film?.tools?.text, c, FloatArray(4) { b[it].toFloat() }
                     ) ?: error("Ultra HDR develop failed")
                 }
                 UltraHdrResult(res[0] as ByteArray, res[1] as ByteArray, outW, outH, res[2] as Int, res[3] as Int, st.info)

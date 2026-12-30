@@ -342,6 +342,10 @@ class NegativesAppState(val context: Context) {
     var dustSize by mutableStateOf(14.0)
     /** The first end of a hair. */
     var hairFrom by mutableStateOf<Pair<Double, Double>?>(null)
+    /** Which dodge or burn has its dots on the photo. */
+    var lightAt by mutableStateOf<Int?>(null)
+    /** Show in colour what is pure black or white. */
+    var showClipping by mutableStateOf(false)
     val plugWindows = mutableStateListOf<PlugWindow>()
     var toast by mutableStateOf<String?>(null)
     var plugBusy by mutableStateOf(false)
@@ -739,6 +743,7 @@ class NegativesAppState(val context: Context) {
             }
         }
         val pl = DevelopPlan(h.profile, h.neutral, p.settings, looksCache[u])
+        h.thumb?.let { pl.finish = pl.film?.finish(it, cropBox(p.settings), h.w) }
         p.cachedPlan = Pair(p.version, pl)
         return pl
     }
@@ -852,6 +857,7 @@ class NegativesAppState(val context: Context) {
         convertSet = ready
         val session = FilmLabSession(ready)
         filmLabSession = session
+        forgetSteps()
         plugBusy = true
         plugProgress = if (ready.size > 1) "Reading ${ready.size} negatives…" else "Reading the negative…"
         scope.launch {
@@ -960,7 +966,46 @@ class NegativesAppState(val context: Context) {
         sendSoon(p)
     }
 
-    fun updateFilmLab(p: PhotoModel, recipe: FilmLab.Recipe) {
+    // ---- Undo, while Film Lab is open ----
+    private val past = mutableStateMapOf<String, List<FilmLab.Recipe>>()
+    private val next = mutableStateMapOf<String, List<FilmLab.Recipe>>()
+    private var lastChange = Pair("", 0L)
+    fun canUndo(p: PhotoModel) = !past[p.id].isNullOrEmpty()
+    fun canRedo(p: PhotoModel) = !next[p.id].isNullOrEmpty()
+    private fun forgetSteps() { past.clear(); next.clear(); lastChange = Pair("", 0L); lightAt = null; showClipping = false }
+
+    /** One step per movement of a slider: changes that follow each other quickly are one. */
+    private fun remember(p: PhotoModel, before: FilmLab.Recipe?, after: FilmLab.Recipe) {
+        if (filmLabSession == null || before == null || before == after || (before.print == null && after.print != null)) return
+        val now = android.os.SystemClock.uptimeMillis()
+        val same = lastChange.first == p.id && now - lastChange.second < 600
+        lastChange = Pair(p.id, now)
+        if (same && canUndo(p)) return
+        past[p.id] = (past[p.id].orEmpty() + before).takeLast(60)
+        next.remove(p.id)
+    }
+
+    fun undoFilmLab(p: PhotoModel) {
+        val r = past[p.id]?.lastOrNull() ?: return; val now = p.filmLab ?: return
+        past[p.id] = past[p.id].orEmpty().dropLast(1); next[p.id] = next[p.id].orEmpty() + now
+        show(p, r)
+    }
+
+    fun redoFilmLab(p: PhotoModel) {
+        val r = next[p.id]?.lastOrNull() ?: return; val now = p.filmLab ?: return
+        next[p.id] = next[p.id].orEmpty().dropLast(1); past[p.id] = past[p.id].orEmpty() + now
+        show(p, r)
+    }
+
+    private fun show(p: PhotoModel, r: FilmLab.Recipe) {
+        val n = FilmPrint.parse(r.print)?.tools?.lights?.size ?: 0
+        lightAt?.let { if (it >= n) lightAt = null }
+        lastChange = Pair("", 0L)
+        updateFilmLab(p, r, step = false)
+    }
+
+    fun updateFilmLab(p: PhotoModel, recipe: FilmLab.Recipe, step: Boolean = true) {
+        if (step) remember(p, p.filmLab, recipe)
         p.filmLab = recipe
         val dev = FilmLab.developSettings(recipe)
         if (dev.length() == 0) return
@@ -1090,7 +1135,7 @@ class NegativesAppState(val context: Context) {
         }.apply()
         midEditJob?.cancel(); unsent.clear(); original.clear()
         filmLabSession = null
-        greyPick = false; dustTool = null; hairFrom = null
+        greyPick = false; dustTool = null; hairFrom = null; forgetSteps()
         for (p in session.photos) {
             p.eid?.let { engine?.prepare(listOf(it), p.settings) }
             redrawThumb(p)
@@ -1103,7 +1148,7 @@ class NegativesAppState(val context: Context) {
         midEditJob?.cancel(); unsent.clear()
         val sent = HashMap(original); original.clear()
         filmLabSession = null
-        greyPick = false; dustTool = null; hairFrom = null
+        greyPick = false; dustTool = null; hairFrom = null; forgetSteps()
         for (p in session.photos) {
             session.backups[p.id]?.let { (sJson, rec, wasDone) ->
                 p.settings = JSONObject(sJson)

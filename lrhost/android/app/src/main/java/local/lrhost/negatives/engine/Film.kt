@@ -10,7 +10,7 @@ import kotlin.math.max
 // Why it works the way it does: lrhost/docs/COLOUR-RESEARCH.md
 
 /** One photo's conversion: what was measured from its film, and the sliders. A row of numbers, the same on every device. */
-class FilmPrint private constructor(private val v: DoubleArray) {
+class FilmPrint private constructor(private val v: DoubleArray, /** Curves, mixer, light and detail; stored apart, so older versions still open the photo. */ val tools: PrintTools = PrintTools()) {
     enum class Look(val title: String) { ACCURATE("Accurate"), KODAK("Kodak paper"), FUJI("Fuji paper") }
 
     /** Places in the row; see nf_save in film.c. All run from -1 to 1 except EXPOSURE (stops) and LIGHT (0 to 1). */
@@ -31,10 +31,18 @@ class FilmPrint private constructor(private val v: DoubleArray) {
     val maker: Int get() = v[12].toInt().mod(3)
 
     /** %.6g like the iPhone app writes it. Omit unused trailing sliders in both recipe versions. */
-    val text: String get() = v.take(if ((FIRST until VALUES).all { v[it] == 0.0 }) FIRST else if ((36 until VALUES).all { v[it] == 0.0 }) 36 else VALUES).joinToString(" ") { number(it) }
+    private val numbers: String get() = v.take(if ((FIRST until VALUES).all { v[it] == 0.0 }) FIRST else if ((36 until VALUES).all { v[it] == 0.0 }) 36 else VALUES).joinToString(" ") { number(it) }
+    /** The numbers, and after a bar the tools. */
+    val text: String get() = tools.text.let { if (it.isEmpty()) numbers else "$numbers|$it" }
 
-    private fun edit(f: (DoubleArray) -> Unit) = FilmPrint(v.copyOf().also(f))
-    fun with(s: Slider, x: Double) = edit { it[s.at] = x }
+    private fun edit(f: (DoubleArray) -> Unit) = FilmPrint(v.copyOf().also(f), tools)
+    /** Shadows, Whites and Blacks of 4.0 leave the darks and lights their steps. An edit that already used the older ones keeps its look. */
+    fun with(s: Slider, x: Double) = edit { it[s.at] = x }.let { q ->
+        if (s in TONE && !old && tools.tone < 2 && x != 0.0 && TONE.all { this[it] == 0.0 }) q.with(tools.copy(tone = 2)) else q
+    }
+    fun with(t: PrintTools) = FilmPrint(v, t)
+    /** Uses the tone sliders from before 4.0, which cut off the darks and flattened the lights. */
+    val oldTone: Boolean get() = !old && tools.tone < 2 && TONE.any { this[it] != 0.0 }
     fun with(l: Look) = edit { it[13] = l.ordinal.toDouble() }
     /** Warmth and tint mean toning in black and white, so they start afresh when the film type changes. */
     fun withBw(on: Boolean) = if (on == bw) this else edit { n -> for (i in listOf(22, 23, 25, 26, 33, 34)) n[i] = 0.0; n[14] = if (on) 1.0 else 0.0 }
@@ -47,12 +55,12 @@ class FilmPrint private constructor(private val v: DoubleArray) {
     val room: Double get() = max(0.0, -kotlin.math.log2(maxOf(v[1], v[2], v[3]) / 0.85))
 
     /** Ready-made style i of [styles]. */
-    fun withStyle(i: Int): FilmPrint = NativeBridge.nativeFilmStyle(v, i)?.let(::FilmPrint) ?: this
+    fun withStyle(i: Int): FilmPrint = NativeBridge.nativeFilmStyle(v, i)?.let { FilmPrint(it, if (old) tools else tools.copy(tone = 2)) } ?: this
 
     /** Printed like another photo. On the same film also with the same light and exposure (true), else only its look (false). */
     fun matching(o: FilmPrint): Pair<FilmPrint, Boolean> {
         val same = v[12] == o.v[12] && (4..9).all { v[it].toFloat() == o.v[it].toFloat() }
-        return Pair(NativeBridge.nativeFilmMatch(v, o.v)?.let(::FilmPrint) ?: this, same)
+        return Pair(NativeBridge.nativeFilmMatch(v, o.v)?.let { FilmPrint(it, o.tools.copy(lights = tools.lights)) } ?: this, same)
     }
 
     /** The user's own styles are kept with the slider presets, so they reach every device the same way. */
@@ -65,30 +73,48 @@ class FilmPrint private constructor(private val v: DoubleArray) {
     /** Another photo's sliders and look on this photo's own film, light and range. */
     fun withLookOf(o: FilmPrint): FilmPrint {
         val src = if (o.old && !old) o.renewed() else o
-        return (if (src.old) this else renewed()).edit { n -> for (i in 13..15) n[i] = src.v[i]; for (i in 18 until VALUES) n[i] = src.v[i] }
+        return (if (src.old) this else renewed()).edit { n -> for (i in 13..15) n[i] = src.v[i]; for (i in 18 until VALUES) n[i] = src.v[i] }.with(src.tools.copy(lights = tools.lights))
     }
-    fun reset() = edit { n -> n[13] = 0.0; n[15] = 0.0; for (i in 18..35) n[i] = 0.0; n[Slider.LIGHT.at] = if (v[0] < 3) 0.5 else Slider.LIGHT.normal; if (!old && !bw) n[22] = 0.1 }
+    fun reset() = edit { n -> n[13] = 0.0; n[15] = 0.0; for (i in 18..35) n[i] = 0.0; n[Slider.LIGHT.at] = if (v[0] < 3) 0.5 else Slider.LIGHT.normal; if (!old && !bw) n[22] = 0.1 }.with(PrintTools())
 
     /** Made with an earlier version, so it keeps the colours it had. */
     val old: Boolean get() = v[0] < VERSION
     /** This version's colours, with the same sliders. */
-    fun renewed(): FilmPrint = if (!old) this else NativeBridge.nativeFilmRenew(v)?.let(::FilmPrint) ?: this
+    fun renewed(): FilmPrint = if (!old) this else NativeBridge.nativeFilmRenew(v)?.let { FilmPrint(it, tools) } ?: this
 
     /** The user tapped something grey; c: its camera colour. */
     fun withGrey(c: DoubleArray): FilmPrint {
         val d = FloatArray(3) { (-log10(max(c[it] / v[1 + it], 1e-4))).toFloat() }
-        return NativeBridge.nativeFilmGrey(v, d)?.let(::FilmPrint) ?: this
+        return NativeBridge.nativeFilmGrey(v, d)?.let { FilmPrint(it, tools) } ?: this
     }
 
     /** Colour table for the renderers. n: steps, 49 for colour Accurate, 33 for other previews and 97 for files. */
     fun bake(n: Int): Pair<FloatArray, FloatArray>? {
         if (!NativeBridge.loaded) return null
+        val key = "$n $numbers|${tools.colourOnly.text}"
+        synchronized(baked) { baked.firstOrNull { it.first == key }?.let { return it.second } }
         val gain = FloatArray(3)
-        val lut = NativeBridge.nativeFilmBake(v, n, gain) ?: return null
-        return Pair(gain, lut)
+        val lut = NativeBridge.nativeFilmBake(v, tools.text, n, gain) ?: return null
+        val made = Pair(gain, lut)
+        if (n < 97) synchronized(baked) { baked.addLast(Pair(key, made)); if (baked.size > 4) baked.removeFirst() }
+        return made
     }
 
-    fun write(to: JSONObject) { to.put(KEY, "${mark(to)} $text") }
+    /** What the light and detail tools need, measured on this picture; null without any. crop: 0..1. across: width of the full-size picture. */
+    fun finish(im: Pic, crop: DoubleArray, across: Int): Finish? {
+        if (!tools.spatial || !NativeBridge.loaded || im.ptr == 0L) return null
+        val p = NativeBridge.nativeFinish(v, tools.text, im.ptr, im.w, im.h, FloatArray(4) { crop[it].toFloat() })
+        return if (p == 0L) null else Finish(p, across)
+    }
+    /** For a finished file, which measures them itself. */
+    val values: DoubleArray get() = v
+
+    fun write(to: JSONObject) {
+        to.put(KEY, "${mark(to)} $numbers")
+        val t = tools.text
+        // "" rather than nothing: the plug-in side only ever adds keys
+        if (t.isNotEmpty() || to.has(PrintTools.KEY)) to.put(PrintTools.KEY, t)
+    }
 
     companion object {
         const val KEY = "NegativesFilm"
@@ -97,6 +123,9 @@ class FilmPrint private constructor(private val v: DoubleArray) {
         const val VERSION = 4
 
         const val USUAL_DETAIL = 70.0
+        private val TONE = listOf(Slider.SHADOWS, Slider.WHITES, Slider.BLACKS)
+        /** The last few tables: moving a light or detail tool does not change the colours. */
+        private val baked = ArrayDeque<Pair<String, Pair<FloatArray, FloatArray>>>()
 
         /** NR_FILM in native.h: from here on, full-size colour is made the way for scanned film. */
         private const val FILM_WAY = 2
@@ -123,8 +152,9 @@ class FilmPrint private constructor(private val v: DoubleArray) {
         /** Camera colour to density; the same for every photo. */
         val curve: CurveTable by lazy { CurveTable(NativeBridge.nativeFilmCurve()) }
 
-        fun parse(text: String?): FilmPrint? {
-            if (text.isNullOrEmpty()) return null
+        fun parse(whole: String?): FilmPrint? {
+            if (whole.isNullOrEmpty()) return null
+            val text = whole.substringBefore('|')
             val a = text.split(' ').filter { it.isNotEmpty() }.map { it.toDoubleOrNull() ?: return null }
             if ((a.size != VALUES && a.size != 36 && a.size != FIRST) || a[0] !in 1.0..VERSION.toDouble() || a[0] % 1.0 != 0.0 || a.any { !it.isFinite() || kotlin.math.abs(it) >= 1e6 }) return null
             // Match nf_load so corrupt synced prints fall back to the same curves on both platforms.
@@ -134,7 +164,7 @@ class FilmPrint private constructor(private val v: DoubleArray) {
                 (a[14] != 0.0 && a[14] != 1.0) || kotlin.math.abs(a[15]) >= 20.0 ||
                 a[17] <= 0.1 || a[17] >= 10.0) return null
             if (a.size == VALUES && ((36..37).any { a[it] !in listOf(-1.0, 0.0, 1.0) } || (38..39).any { a[it] !in 0.0..1.0 })) return null
-            return FilmPrint(a.toDoubleArray().copyOf(VALUES))
+            return FilmPrint(a.toDoubleArray().copyOf(VALUES), PrintTools.parse(whole.substringAfter('|', "")))
         }
 
         /** The older curves stay underneath, for Lightroom and older versions. If anything else changes them, this no longer applies. */
@@ -150,7 +180,7 @@ class FilmPrint private constructor(private val v: DoubleArray) {
             val t = s.opt(KEY) as? String ?: return null
             val cut = t.indexOf(' ')
             if (cut <= 0 || t.substring(0, cut).toIntOrNull() != mark(s)) return null
-            return parse(t.substring(cut + 1))
+            return parse(t.substring(cut + 1) + "|" + s.optString(PrintTools.KEY, ""))
         }
 
         /** One print of every film that was learned from a whole roll (eight photos or more), out of all the prints in the library. */
@@ -169,13 +199,115 @@ class FilmPrint private constructor(private val v: DoubleArray) {
         }
 
         /** C's %.6g: Java has no such format. */
-        internal fun number(x: Double): String {
+        internal fun number(x: Double, digits: Int = 6): String {
             if (x == 0.0) return if (1 / x < 0) "-0" else "0"
-            val e = String.format(Locale.ROOT, "%.5e", x)
+            val e = String.format(Locale.ROOT, "%.${digits - 1}e", x)
             val exp = e.substringAfter('e').toInt()
             fun trim(s: String) = if (s.contains('.')) s.trimEnd('0').trimEnd('.') else s
-            if (exp < -4 || exp >= 6) return trim(e.substringBefore('e')) + "e" + (if (exp < 0) "-" else "+") + Math.abs(exp).toString().padStart(2, '0')
-            return trim(java.math.BigDecimal(x).setScale(5 - exp, java.math.RoundingMode.HALF_EVEN).toPlainString())
+            if (exp < -4 || exp >= digits) return trim(e.substringBefore('e')) + "e" + (if (exp < 0) "-" else "+") + Math.abs(exp).toString().padStart(2, '0')
+            return trim(java.math.BigDecimal(x).setScale(digits - 1 - exp, java.math.RoundingMode.HALF_EVEN).toPlainString())
+        }
+    }
+}
+
+/** The tools of 4.0 as one photo has them. What they do is in native/c/tools.c; the text is what nf_tools reads, the same on every device. */
+data class PrintTools(
+    val tone: Int = 0,
+    val curves: List<List<Point>> = List(4) { STRAIGHT },
+    /** Per colour: hue, saturation, brightness. */
+    val mix: List<List<Double>> = List(8) { listOf(0.0, 0.0, 0.0) },
+    val vibrance: Double = 0.0, val vignette: Double = 0.0, val middle: Double = 0.5, val clarity: Double = 0.0, val mask: Double = 0.0,
+    val sharp: Double = 0.0, val radius: Double = 3.0, val grain: Double = 0.0, val even: Double = 0.0,
+    val lights: List<Light> = emptyList()
+) {
+    data class Point(val x: Double, val y: Double)
+    enum class Kind(val number: Int, val title: String) { ELLIPSE(1, "Circle"), GRADIENT(2, "Gradient"), OUTSIDE(3, "Around") }
+    /** A dodge or burn. Ellipse: middle and half width and height; gradient: from all to nothing; outside: everything but an ellipse. Places are parts of the uncropped picture. */
+    data class Light(val kind: Kind = Kind.ELLIPSE, val x: Double = 0.5, val y: Double = 0.5, val x2: Double = 0.2, val y2: Double = 0.2, val feather: Double = 0.6, val exposure: Double = 0.0, val warmth: Double = 0.0, val tint: Double = 0.0)
+    enum class Curve(val word: String, val title: String) { ALL("curve", "All"), RED("red", "Red"), GREEN("green", "Green"), BLUE("blue", "Blue") }
+
+    val text: String get() {
+        fun f(v: List<Double>) = v.joinToString(",") { short(it) }
+        val t = StringBuilder()
+        if (tone > 0) t.append(";tone=$tone")
+        for (c in Curve.entries) if (curves[c.ordinal] != STRAIGHT) t.append(";${c.word}=" + curves[c.ordinal].joinToString(",") { String.format(Locale.ROOT, "%.4f,%.4f", it.x, it.y) })
+        if (mix.any { m -> m.any { it != 0.0 } }) t.append(";mix=" + f(mix.flatten()))
+        for ((name, value, normal) in listOf(Triple("vibrance", vibrance, 0.0), Triple("vignette", vignette, 0.0), Triple("middle", middle, 0.5), Triple("clarity", clarity, 0.0), Triple("mask", mask, 0.0),
+            Triple("sharp", sharp, 0.0), Triple("radius", radius, 3.0), Triple("grain", grain, 0.0), Triple("even", even, 0.0))) if (value != normal) t.append(";$name=${short(value)}")
+        for (l in lights) t.append(";light=${l.kind.number}," + f(listOf(l.x, l.y, l.x2, l.y2, l.feather, l.exposure, l.warmth, l.tint)))
+        return if (t.isEmpty()) "" else "1$t"
+    }
+
+    /** The curve as it is used, n heights from left to right. */
+    fun line(c: Curve, n: Int): FloatArray? = if (NativeBridge.loaded) NativeBridge.nativeToolsCurve(text, c.ordinal, n) else null
+    /** What the colour table depends on. */
+    val colourOnly: PrintTools get() = PrintTools(tone = tone, curves = curves, mix = mix, vibrance = vibrance)
+    /** Changes the light before the table. */
+    val spatial: Boolean get() = vignette != 0.0 || clarity != 0.0 || mask != 0.0 || sharp != 0.0 || grain != 0.0 || even != 0.0 || lights.any { it.exposure != 0.0 || it.warmth != 0.0 || it.tint != 0.0 }
+
+    fun with(c: Curve, points: List<Point>) = copy(curves = curves.mapIndexed { i, l -> if (i == c.ordinal) points else l })
+    fun withMix(colour: Int, k: Int, x: Double) = copy(mix = mix.mapIndexed { i, l -> if (i == colour) l.mapIndexed { j, o -> if (j == k) x else o } else l })
+    fun with(i: Int, l: Light) = copy(lights = lights.mapIndexed { j, o -> if (j == i) l else o })
+
+    companion object {
+        const val KEY = "NegativesPrint"
+        val COLOURS = listOf("Red", "Orange", "Yellow", "Green", "Aqua", "Blue", "Purple", "Magenta")
+        val STRAIGHT = listOf(Point(0.0, 0.0), Point(1.0, 1.0))
+        /** NF_POINTS and NF_LIGHTS in film.h */
+        const val MOST_POINTS = 16
+        const val MOST_LIGHTS = 12
+
+        /** C's %.4g */
+        private fun short(x: Double): String = FilmPrint.number(x, 4)
+
+        /** Unreadable, or a later format: no tools, as in nf_tools. */
+        fun parse(text: String): PrintTools {
+            if (text.isEmpty() || (NativeBridge.loaded && NativeBridge.nativeToolsCurve(text, 0, 0) == null)) return PrintTools()
+            var t = PrintTools()
+            for (part in text.split(';').drop(1)) {
+                val k = part.substringBefore('=', ""); val v = part.substringAfter('=', "").split(',').map { it.trim().toDoubleOrNull() ?: return PrintTools() }
+                val x = v[0]
+                when (k) {
+                    "tone" -> t = t.copy(tone = x.toInt())
+                    "mix" -> if (v.size == 24) t = t.copy(mix = v.chunked(3))
+                    "light" -> if (v.size == 9) Kind.entries.firstOrNull { it.number == x.toInt() }?.let { t = t.copy(lights = t.lights + Light(it, v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8])) }
+                    "vibrance" -> t = t.copy(vibrance = x)
+                    "vignette" -> t = t.copy(vignette = x)
+                    "middle" -> t = t.copy(middle = x)
+                    "clarity" -> t = t.copy(clarity = x)
+                    "mask" -> t = t.copy(mask = x)
+                    "sharp" -> t = t.copy(sharp = x)
+                    "radius" -> t = t.copy(radius = x)
+                    "grain" -> t = t.copy(grain = x)
+                    "even" -> t = t.copy(even = x)
+                    else -> Curve.entries.firstOrNull { it.word == k }?.let { c -> if (v.size >= 4 && v.size % 2 == 0) t = t.with(c, v.chunked(2).map { Point(it[0], it[1]) }) }
+                }
+            }
+            return t
+        }
+    }
+}
+
+/** The maps nf_finish made from one photo and its tools; freed with the object. across: width of the full-size picture, for the distances of sharpness and grain. */
+class Finish(val ptr: Long, val across: Int) {
+    /** light?, base?, grey (3), clarity, mask, middle, sharp, grain, even, radius */
+    val info: FloatArray = NativeBridge.nativeFinishInfo(ptr) ?: FloatArray(12)
+    @Suppress("deprecation")
+    protected fun finalize() { NativeBridge.nativeFinishFree(ptr) }
+}
+
+/** How often each brightness occurs in the photo as it is printed. bins: 256 each for red, green, blue and brightness. low, high: the part of each colour without any detail left. */
+class Histogram(v: FloatArray) {
+    val bins: FloatArray = v.copyOf(1024)
+    val low = v.copyOfRange(1024, 1027).max()
+    val high = v.copyOfRange(1027, 1030).max()
+    companion object {
+        fun of(im: Pic, plan: DevelopPlan, b: DoubleArray): Histogram? {
+            val finish = plan.finish
+            val v = NativeBridge.nativeHistogram(im.ptr, im.w, im.h, FloatArray(4) { b[it].toFloat() }, ColorSpaceMode.SRGB.matrixFloat, ColorSpaceMode.SRGB.curve, finish?.ptr ?: 0L,
+                plan.jniScalars, plan.jniInts, plan.curve?.data, plan.main?.data, plan.rgb[0].data, plan.rgb[1].data, plan.rgb[2].data, plan.hsv, plan.look?.lut)
+            java.lang.ref.Reference.reachabilityFence(finish)
+            return v?.let(::Histogram)
         }
     }
 }

@@ -558,6 +558,11 @@ class DevelopPlan(val prof: CameraProfile, neutral: DoubleArray, settings: JSONO
     val curve: CurveTable? get() = if (plain) null else prof.curve
     val hsv: FloatArray? get() = if (plain) null else prof.hsv
 
+    /** The Film Lab 2 recipe this plan prints with. */
+    val film: FilmPrint?
+    /** The light and detail tools, once a picture of this photo was measured for them. */
+    @Volatile var finish: Finish? = null
+
     // Packed JNI arrays ready for zero-overhead native calls
     val jniScalars: FloatArray
     val jniInts: IntArray
@@ -567,6 +572,7 @@ class DevelopPlan(val prof: CameraProfile, neutral: DoubleArray, settings: JSONO
         val steps = if (fine) 97 else if (recipe != null && recipe.look == FilmPrint.Look.ACCURATE && !recipe.bw) 49 else 33
         val print = recipe?.bake(steps)
         plain = print != null
+        film = if (plain) recipe else null
         if (print != null) {
             val g = print.first
             fun one() = doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
@@ -660,13 +666,15 @@ fun renderPic(im: Pic, plan: DevelopPlan, b: DoubleArray, size: Pair<Int, Int>?,
     val f = if (size != null) min(1.0, min(size.first.toDouble() / cw, size.second.toDouble() / ch)) else 1.0
     val outW = max(1, floor(cw * f + 0.5).toInt())
     val outH = max(1, floor(ch * f + 0.5).toInt())
+    val finish = plan.finish ?: plan.film?.finish(im, b, im.w)
     val bytes = NativeBridge.nativeRenderPic(
         im.ptr, im.w, im.h, x0, y0, cw, ch, outW, outH,
         plan.jniScalars, plan.jniInts,
         plan.curve?.data, plan.main?.data, plan.rgb[0].data, plan.rgb[1].data, plan.rgb[2].data,
         plan.hsv, plan.look?.lut,
-        if (space == ColorSpaceMode.PRO_PHOTO) null else space.matrixFloat, space.curve, 8, stride
+        if (space == ColorSpaceMode.PRO_PHOTO) null else space.matrixFloat, space.curve, 8, stride, finish?.ptr ?: 0L
     ) ?: ByteArray(outW * outH * stride)
+    java.lang.ref.Reference.reachabilityFence(finish)
     return Pixels(outW, outH, bytes)
 }
 

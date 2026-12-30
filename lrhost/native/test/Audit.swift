@@ -224,6 +224,9 @@ func precondition(_ ok: @autoclosure () throws -> Bool, _ what: String = "", lin
       let fx = NR_DUST + 60 * NR_CHROMA_STEP + 15 * NR_GRAIN_STEP
       precondition(fileQuality(wire, best: true, clean: true) == NR_FILM + 70 + fx + NR_TEXTURE)
       precondition(fileQuality(wire, best: false, clean: false, period: 2) == NR_FILM + 70 + fx + NR_BAYER_FIX)
+      // the same text as Film.kt
+      let darkroom = "1;tone=2;curve=0.0000,0.0700,0.2500,0.1900,1.0000,1.0000;blue=0.0000,0.0000,0.5000,0.4600,1.0000,1.0000;mix=0,0,0,0.12,-0.3,0,0,0,0,0,0,0,0,0,0,-0.25,0.4,-0.1,0,0,0,0,0,0;vibrance=0.35;middle=0.62;clarity=-0.2;radius=5;even=1;light=1,0.4123,0.5,0.2,0.3,0.6,0.75,0,-0.1;light=2,0.5,0,0.5,1.02,0.6,-0.5,0,0"
+      precondition(PrintTools(text: darkroom).text == darkroom && PrintTools(text: "1;later=3,4;sharp=0.5").sharp == 0.5 && PrintTools(text: "1;curve=0,x") == PrintTools())
       let dust = "1 0.25000 0.50000 0.25000 0.50000 0.002500 0.10000 0.20000 0.30000 0.40000 0.001000"; var spotty = wire; DustMarks().write(to: &spotty); precondition(spotty[DustMarks.key] == nil)
       spotty[DustMarks.key] = .str(dust); var pointed = DustMarks(spotty)
       precondition(pointed.text == dust && pointed.hit(0.2, 0.3, tall: 2 / 3.0) == 1 && pointed.hit(0.251, 0.5, tall: 2 / 3.0) == 0 && pointed.hit(0.2, 0.31, tall: 2 / 3.0) == nil && !xmp(spotty, nil).contains(DustMarks.key))

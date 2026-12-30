@@ -165,8 +165,9 @@ fun EditorScreen(
     else if (tool == EditorTool.CROP) doubleArrayOf(cropL, cropT, cropR, cropB)
     else photo.crop
 
-    LaunchedEffect(photo.id, photo.version, photo.rot, activeFraming, effCrop.contentHashCode(), zoom, panX, panY, bareNegative, redrawTick, plan, compareRef, glView) {
+    LaunchedEffect(photo.id, photo.version, photo.rot, activeFraming, effCrop.contentHashCode(), zoom, panX, panY, bareNegative, redrawTick, plan, compareRef, glView, state.showClipping) {
         val v = glView ?: return@LaunchedEffect
+        v.renderer.clipping = state.showClipping
         val px = photo.pixels
         val asp = if (px.second > 0) px.first.toDouble() / px.second.toDouble() else 1.5
         v.renderer.currentDraw = DevelopRenderer.DrawRequest(
@@ -212,6 +213,7 @@ fun EditorScreen(
         val shot = photo.shot ?: return
         val sJson = if (ver != null) runCatching { JSONObject(ver.settings) }.getOrNull() ?: photo.settings else photo.settings
         val refPlan = DevelopPlan(shot.profile, shot.neutral, sJson, null)
+        shot.thumb?.let { refPlan.finish = refPlan.film?.finish(it, cropBox(sJson), shot.w) }
         compareRef = Pair(label, Pair(photo, refPlan))
         zoom = 1f; panX = 0f; panY = 0f
     }
@@ -419,6 +421,14 @@ fun EditorScreen(
                                 from?.let { at(it.first, it.second) }?.let { ring(it, it, 5.dp.toPx()) }
                             }
                         }
+                    }
+
+                    // Dodge and burn: the dots that move and size the chosen light
+                    if (tool == EditorTool.NONE && state.lightAt != null && compareRef == null) {
+                        val asp = photo.pixels.let { if (it.second > 0) it.first.toDouble() / it.second else 1.5 }
+                        LightHandles(photo, state, DevelopRenderer.DrawRequest(photoId = photo.id, plan = null,
+                            cropLeft = effCrop[0].toFloat(), cropTop = effCrop[1].toFloat(), cropRight = effCrop[2].toFloat(), cropBottom = effCrop[3].toFloat(),
+                            rot = photo.rot, framing = activeFraming, aspect = asp, zoom = zoom, panX = panX, panY = panY, bareNegative = false))
                     }
 
                     // A/B Reference Split Badge

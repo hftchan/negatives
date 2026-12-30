@@ -206,6 +206,44 @@ struct PlanScope {
     }
 };
 
+static bool loadFilm(JNIEnv *env, jdoubleArray jValues, NFPhoto &p) {
+    double v[NF_VALUES];
+    if (!jValues || env->GetArrayLength(jValues) != NF_VALUES) return false;
+    env->GetDoubleArrayRegion(jValues, 0, NF_VALUES, v);
+    return nf_load(v, NF_VALUES, &p) != 0;
+}
+
+static bool loadTools(JNIEnv *env, jstring jTools, NFPhoto &p) {
+    if (!jTools) return nf_tools(&p.tools, nullptr) != 0;
+    const char *t = env->GetStringUTFChars(jTools, nullptr);
+    if (!t) return false;
+    const bool ok = nf_tools(&p.tools, t) != 0;
+    env->ReleaseStringUTFChars(jTools, t);
+    return ok;
+}
+
+/** What the light and detail tools need for a finished file: measured on a small copy of the whole scan, as on iPhone. box: the crop, 0..1 of area. */
+struct FileFinish {
+    NRFinish *fin = nullptr;
+    FileFinish(JNIEnv *env, NRRaw *raw, jdoubleArray jFilm, jstring jTools, jintArray jArea, jfloatArray jBox, NRDevelop &d, NRPlan &plan) {
+        NFPhoto p;
+        if (!jFilm || !jTools || !jArea || !jBox || !loadFilm(env, jFilm, p) || !loadTools(env, jTools, p) || !p.tools.on) return;
+        jint a[4]; jfloat box[4];
+        env->GetIntArrayRegion(jArea, 0, 4, a);
+        env->GetFloatArrayRegion(jBox, 0, 4, box);
+        const int area[4] = {a[0], a[1], a[2], a[3]};
+        int w = 0, h = 0;
+        uint16_t *small = nr_raw_shrink(raw, area, 1100, &w, &h);
+        if (!small) { failed = true; return; }
+        fin = nf_finish(&p, small, w, h, box);
+        free(small);
+        for (int i = 0; i < 4; i++) d.area[i] = area[i];
+        plan.fin = fin;
+    }
+    bool failed = false;
+    ~FileFinish() { if (fin) nr_finish_free(fin); }
+};
+
 static jobjectArray makeReply(JNIEnv *env, const NRReply &r) {
     jclass objCls = env->FindClass("java/lang/Object");
     jobjectArray out = env->NewObjectArray(2, objCls, nullptr);
@@ -433,13 +471,17 @@ JNIEXPORT jbyteArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nat
     jint x0, jint y0, jint cw, jint ch, jint outW, jint outH,
     jfloatArray scalars, jintArray ints,
     jfloatArray curve, jfloatArray main, jfloatArray r, jfloatArray g, jfloatArray b, jfloatArray hsv, jfloatArray lut,
-    jfloatArray jSpaceM, jint spaceCurve, jint bits, jint stride) {
+    jfloatArray jSpaceM, jint spaceCurve, jint bits, jint stride, jlong finish) {
     if (!picPtr || outW <= 0 || outH <= 0) return nullptr;
     PlanScope ps(env, scalars, ints, curve, main, r, g, b, hsv, lut);
     size_t n = static_cast<size_t>(outW) * outH;
     auto *tmp = static_cast<float *>(malloc(n * 3 * sizeof(float)));
     if (!tmp) return nullptr;
     nr_cut(reinterpret_cast<const uint16_t *>(picPtr), pw, ph, x0, y0, cw, ch, outW, outH, tmp);
+    if (finish) {
+        const float place[4] = {float(x0) / pw, float(y0) / ph, float(x0 + cw) / pw, float(y0 + ch) / ph};
+        nr_finish_part(reinterpret_cast<const NRFinish *>(finish), tmp, outW, outH, place);
+    }
     nr_render(&ps.plan, tmp, tmp, n);
     size_t outBytes = n * static_cast<size_t>(stride) * static_cast<size_t>(bits / 8);
     jbyteArray out = env->NewByteArray(static_cast<jsize>(outBytes));
@@ -528,7 +570,8 @@ JNIEXPORT jbyteArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nat
     JNIEnv *env, jclass, jlong handle, jint best, jintArray jCrop, jint rot, jint outW, jint outH,
     jfloat sharpen, jfloatArray jSpaceM, jint spaceCurve, jint bits, jint stride,
     jfloatArray scalars, jintArray ints,
-    jfloatArray curve, jfloatArray main, jfloatArray r, jfloatArray g, jfloatArray b, jfloatArray hsv, jfloatArray lut) {
+    jfloatArray curve, jfloatArray main, jfloatArray r, jfloatArray g, jfloatArray b, jfloatArray hsv, jfloatArray lut,
+    jdoubleArray jFilm, jstring jTools, jintArray jArea, jfloatArray jBox) {
     if (!handle || outW <= 0 || outH <= 0 || (bits != 8 && bits != 16) ||
         (stride != 3 && stride != 4) || outW > INT32_MAX / outH / stride / (bits / 8)) return nullptr;
     int rw = 0, rh = 0;
@@ -547,6 +590,8 @@ JNIEXPORT jbyteArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nat
     d.rot = rot; d.W = outW; d.H = outH; d.sharpen = sharpen;
     env->GetFloatArrayRegion(jSpaceM, 0, 9, d.M);
     d.curve = spaceCurve; d.bits = bits; d.stride = stride;
+    FileFinish finish(env, reinterpret_cast<NRRaw *>(handle), jFilm, jTools, jArea, jBox, d, ps.plan);
+    if (finish.failed) return nullptr;
 
     size_t outBytes = static_cast<size_t>(outW) * outH * static_cast<size_t>(stride) * static_cast<size_t>(bits / 8);
     jbyteArray out = env->NewByteArray(static_cast<jsize>(outBytes));
@@ -563,7 +608,8 @@ JNIEXPORT jobjectArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_n
     JNIEnv *env, jclass, jlong handle, jint best, jintArray jCrop, jint rot, jint outW, jint outH,
     jfloat sharpen, jfloatArray jSpaceM, jint spaceCurve,
     jfloatArray scalars, jintArray ints,
-    jfloatArray curve, jfloatArray main, jfloatArray r, jfloatArray g, jfloatArray b, jfloatArray hsv, jfloatArray lut) {
+    jfloatArray curve, jfloatArray main, jfloatArray r, jfloatArray g, jfloatArray b, jfloatArray hsv, jfloatArray lut,
+    jdoubleArray jFilm, jstring jTools, jintArray jArea, jfloatArray jBox) {
     if (!handle || outW <= 0 || outH <= 0 || outW > INT32_MAX / outH / 4) return nullptr;
     int rw = 0, rh = 0;
     float sc[3] = {0, 0, 0};
@@ -581,6 +627,8 @@ JNIEXPORT jobjectArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_n
     d.rot = rot; d.W = outW; d.H = outH; d.sharpen = sharpen;
     env->GetFloatArrayRegion(jSpaceM, 0, 9, d.M);
     d.curve = spaceCurve; d.bits = 16; d.stride = 3;
+    FileFinish finish(env, reinterpret_cast<NRRaw *>(handle), jFilm, jTools, jArea, jBox, d, ps.plan);
+    if (finish.failed) return nullptr;
 
     const size_t npx = static_cast<size_t>(outW) * outH;
     std::unique_ptr<uint16_t[]> rgb(new (std::nothrow) uint16_t[npx * 3]);
@@ -1019,13 +1067,6 @@ JNIEXPORT jintArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nati
     return out;
 }
 
-static bool loadFilm(JNIEnv *env, jdoubleArray jValues, NFPhoto &p) {
-    double v[NF_VALUES];
-    if (!jValues || env->GetArrayLength(jValues) != NF_VALUES) return false;
-    env->GetDoubleArrayRegion(jValues, 0, NF_VALUES, v);
-    return nf_load(v, NF_VALUES, &p) != 0;
-}
-
 static jdoubleArray saveFilm(JNIEnv *env, const NFPhoto &p) {
     double v[NF_VALUES];
     nf_save(&p, v);
@@ -1061,9 +1102,10 @@ JNIEXPORT jdoubleArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_n
     return saveFilm(env, p);
 }
 
-JNIEXPORT jfloatArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeFilmBake(JNIEnv *env, jclass, jdoubleArray jValues, jint n, jfloatArray jGain) {
+JNIEXPORT jfloatArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeFilmBake(JNIEnv *env, jclass, jdoubleArray jValues, jstring jTools, jint n, jfloatArray jGain) {
     NFPhoto p;
     if (n < 2 || n > 128 || !loadFilm(env, jValues, p)) return nullptr;
+    loadTools(env, jTools, p);
     float gain[3];
     std::vector<float> lut(3 * static_cast<size_t>(n) * n * n);
     nf_bake(&p, n, gain, nullptr, lut.data());
@@ -1091,6 +1133,92 @@ JNIEXPORT jdoubleArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_n
     nf_save(&p, v);
     jdoubleArray out = env->NewDoubleArray(NF_VALUES);
     if (out) env->SetDoubleArrayRegion(out, 0, NF_VALUES, v);
+    return out;
+}
+
+// ---- The tools of 4.0 (native/c/tools.c, used through Film.kt) ----
+/** One curve as it is used: n heights from left to right. Without n: only whether the text can be read. */
+JNIEXPORT jfloatArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeToolsCurve(JNIEnv *env, jclass, jstring jTools, jint which, jint n) {
+    NFPhoto p{};
+    if (!loadTools(env, jTools, p) || n < 0 || n > 4096) return nullptr;
+    std::vector<float> y(static_cast<size_t>(n));
+    for (int i = 0; i < n; i++) y[i] = nf_curve(&p.tools, which, n > 1 ? float(i) / (n - 1) : 0.f);
+    jfloatArray out = env->NewFloatArray(n);
+    if (out && n) env->SetFloatArrayRegion(out, 0, n, y.data());
+    return out;
+}
+
+/** The numbers of native.h the shader needs, so both renderers use the same ones. */
+JNIEXPORT jfloatArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeFinishConstants(JNIEnv *env, jclass) {
+    const float c[6] = {NR_FLAT, NR_CONTOUR, NR_CLUMP, NR_THIN, NR_THIN_DENSE, NR_THIN_CLEAR};
+    jfloatArray out = env->NewFloatArray(6);
+    if (out) env->SetFloatArrayRegion(out, 0, 6, c);
+    return out;
+}
+
+JNIEXPORT jlong JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeFinish(JNIEnv *env, jclass, jdoubleArray jValues, jstring jTools, jlong picPtr, jint w, jint h, jfloatArray jCrop) {
+    NFPhoto p;
+    if (!picPtr || w <= 0 || h <= 0 || !loadFilm(env, jValues, p) || !loadTools(env, jTools, p)) return 0;
+    float crop[4];
+    env->GetFloatArrayRegion(jCrop, 0, 4, crop);
+    return reinterpret_cast<jlong>(nf_finish(&p, reinterpret_cast<const uint16_t *>(picPtr), w, h, crop));
+}
+
+JNIEXPORT void JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeFinishFree(JNIEnv *, jclass, jlong finish) {
+    if (finish) nr_finish_free(reinterpret_cast<NRFinish *>(finish));
+}
+
+JNIEXPORT jfloatArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeFinishInfo(JNIEnv *env, jclass, jlong finish) {
+    if (!finish) return nullptr;
+    const NRFinish &f = *reinterpret_cast<const NRFinish *>(finish);
+    const float v[12] = {f.light ? 1.f : 0.f, f.base ? 1.f : 0.f, f.grey[0], f.grey[1], f.grey[2], f.clarity, f.mask, f.middle, f.sharp, f.grain, f.even, f.radius};
+    jfloatArray out = env->NewFloatArray(12);
+    if (out) env->SetFloatArrayRegion(out, 0, 12, v);
+    return out;
+}
+
+/** On the drawing thread: the two maps as textures, half floats because every device can filter those. */
+JNIEXPORT void JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeGlUploadFinish(JNIEnv *, jclass, jlong finish, jint lightTex, jint baseTex) {
+    const auto *f = reinterpret_cast<const NRFinish *>(finish);
+    auto put = [](GLuint id, const float *v, int w, int h, int n) {
+        const float none[4] = {0, 0, 0, 0};
+        std::vector<float> a;
+        if (v && w > 0 && h > 0) {
+            a.assign(static_cast<size_t>(w) * h * 4, 0.f);
+            for (size_t i = 0; i < static_cast<size_t>(w) * h; i++) for (int c = 0; c < n; c++) a[4 * i + c] = v[n * i + c];
+        } else { w = h = 1; a.assign(none, none + 4); }
+        glBindTexture(GL_TEXTURE_2D, id);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
+        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, w, h, 0, GL_RGBA, GL_FLOAT, a.data());
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    };
+    put(static_cast<GLuint>(lightTex), f ? f->light : nullptr, f ? f->w : 0, f ? f->h : 0, 3);
+    put(static_cast<GLuint>(baseTex), f ? f->base : nullptr, f ? f->bw : 0, f ? f->bh : 0, 2);
+}
+
+/** Shares of all pixels: 256 each for red, green, blue and brightness, then pure black and pure white in each colour. */
+JNIEXPORT jfloatArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeHistogram(
+    JNIEnv *env, jclass, jlong picPtr, jint w, jint h, jfloatArray jCrop, jfloatArray jSpaceM, jint spaceCurve, jlong finish,
+    jfloatArray scalars, jintArray ints,
+    jfloatArray curve, jfloatArray main, jfloatArray r, jfloatArray g, jfloatArray b, jfloatArray hsv, jfloatArray lut) {
+    if (!picPtr || w <= 0 || h <= 0) return nullptr;
+    PlanScope ps(env, scalars, ints, curve, main, r, g, b, hsv, lut);
+    ps.plan.fin = reinterpret_cast<const NRFinish *>(finish);
+    float crop[4], m[9];
+    env->GetFloatArrayRegion(jCrop, 0, 4, crop);
+    env->GetFloatArrayRegion(jSpaceM, 0, 9, m);
+    std::vector<unsigned> n(1024, 0u);
+    unsigned clip[6] = {0, 0, 0, 0, 0, 0};
+    const int all = nr_histogram(&ps.plan, reinterpret_cast<const uint16_t *>(picPtr), w, h, crop, m, spaceCurve, n.data(), clip);
+    if (all <= 0) return nullptr;
+    std::vector<float> v(1030);
+    for (int i = 0; i < 1024; i++) v[i] = float(n[i]) / all;
+    for (int i = 0; i < 6; i++) v[1024 + i] = float(clip[i]) / all;
+    jfloatArray out = env->NewFloatArray(1030);
+    if (out) env->SetFloatArrayRegion(out, 0, 1030, v.data());
     return out;
 }
 

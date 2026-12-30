@@ -681,9 +681,13 @@ import SwiftUI
       m.startFilmLab([p], active: p); await until(60) { !m.plugBusy && p.filmLab?.print != nil }
       guard let r0 = p.filmLab, var q = r0.print.flatMap(FilmPrint.init(text:)) else { throw Fail("no film print; " + m.lastError) }
       let pic = try await m.engine.small(id)
+      let light = UnsafeBufferPointer(start: UnsafeRawPointer(pic.p).assumingMemoryBound(to: Float16.self), count: pic.w * pic.h * 4), step = Float(light.max() ?? 1) / 65535
+      let whole = UnsafeMutableBufferPointer<UInt16>.allocate(capacity: light.count); defer { whole.deallocate() }
+      for i in 0..<light.count { whole[i] = UInt16(min(65535, max(0, Float(light[i]) / step + 0.5))) }
       /// the small picture through the same C code that writes files, sharpness and grain included
       func file(_ plan: Plan) -> [UInt8] {
-        var d = NRDevelop(); d.px = UnsafePointer(pic.p); d.w = Int32(pic.w); d.h = Int32(pic.h); d.scale = (1, 1, 1); d.crop = (0, 0, d.w, d.h); d.W = d.w; d.H = d.h
+        // nr_develop takes the whole numbers of nr_raw_full
+        var d = NRDevelop(); d.px = UnsafePointer(whole.baseAddress!); d.w = Int32(pic.w); d.h = Int32(pic.h); d.scale = (step, step, step); d.crop = (0, 0, d.w, d.h); d.W = d.w; d.H = d.h
         let k = Space.sRGB.matrix.map(Float.init); d.curve = Space.sRGB.curve; d.M = (k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7], k[8]); d.bits = 8; d.stride = 4
         var o = [UInt8](repeating: 0, count: pic.w * pic.h * 4); _ = plan.with { w in o.withUnsafeMutableBytes { nr_develop(&d, w, $0.baseAddress!, nil) } }; return o
       }
