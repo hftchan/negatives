@@ -70,6 +70,25 @@ class PhotoModel(val roll: RollModel, val name: String, dataDir: String) {
     var cachedPlan: Pair<Int, DevelopPlan>? = null
     var thumbUploadedVersion = -1
     var dirty = false
+    /** the small picture on the device is still being read */
+    var thumbComing = false
+    /** what you changed: 1 light or colour, 2 the crop, 4 the white balance */
+    var touch by mutableIntStateOf(0)
+    /** Light or colour of your own. Until then the grids show the automatic print. */
+    val own: Boolean get() = (touch and 1) != 0 || filmLab != null
+    val mark: Mark
+        get() = when {
+            done -> Mark.CONVERTED
+            touch != 0 || filmLab != null || framing != Framing() || versions.isNotEmpty() || roll.turned.containsKey(name) -> Mark.ADJUSTED
+            else -> Mark.NONE
+        }
+
+    /** Looks again at what you changed; cheap enough for every slider step. */
+    fun judge() {
+        val h = shot
+        touch = if (h == null) snap?.let { NativeBridge.nativeTouched(it, 0.0, 0.0) } ?: 0
+        else NativeBridge.nativeTouched(jsonToLua(settings), h.wb[0], h.wb[1])
+    }
 
     val eid: Int? get() = shot?.id
     val crop: DoubleArray get() = cropBox(settings)
@@ -88,8 +107,7 @@ class RollModel(val id: String, name: String) {
     val photos = mutableStateListOf<PhotoModel>()
     val ghosts = mutableStateListOf<String>()
     val cloud = mutableStateMapOf<String, Boolean>()
-    val previews = mutableStateMapOf<String, Bitmap>()
-    val previewBytes = ConcurrentHashMap<String, ByteArray>()
+    val previews = mutableStateMapOf<String, SyncClient.Preview>()
     val waiting = mutableStateMapOf<String, Boolean>()
     val saved = ConcurrentHashMap<String, SavedEdit>()
     val sizes = ConcurrentHashMap<String, Long>()
@@ -109,6 +127,23 @@ class RollModel(val id: String, name: String) {
     var downloadJob: Job? = null
     var uploadJob: Job? = null
     var uploadAgain = false
+    var refreshJob: Job? = null
+
+    // What was found out without you, which photos you turned yourself, and the films in this roll (Smart.kt)
+    val seen = ConcurrentHashMap<String, Seen>()
+    val turned = mutableStateMapOf<String, Boolean>()
+    var films by mutableStateOf<List<FilmPart>>(emptyList())
+    /** goes up when something about photos that are not here changed */
+    var turns by mutableIntStateOf(0)
+    /** the photos on this device by name */
+    var here by mutableStateOf<Map<String, PhotoModel>>(emptyMap())
+    val filmNames = HashMap<String, String>()
+    var filmNamesAt = 0L
+    val marks = HashMap<String, Pair<Long, Mark>>()
+    var studying = false
+    var studyAgain = false
+    /** every photo by name, in the order they were scanned */
+    val order: List<String> get() = (photos.map { it.name } + ghosts).distinct().sortedWith(::compareNames)
 
     val doneCount: Int get() = photos.count { it.done }
     val totalCount: Int get() = photos.size + ghosts.size
@@ -336,6 +371,8 @@ class NegativesAppState(val context: Context) {
 
     private val byId = ConcurrentHashMap<Int, PhotoModel>()
     private val earlySettings = ConcurrentHashMap<Int, JSONObject>()
+    /** The program that sees which way is up; 0 when this device cannot run it. First use reads the app package, so not on the main thread. */
+    internal val orientNet: Long by lazy { if (NativeBridge.loaded) NativeBridge.nativeOrientOpen(context.assets) else 0L }
     private val inFlightLoad = ConcurrentHashMap.newKeySet<String>()
     private val changedPhotos = ConcurrentHashMap.newKeySet<PhotoModel>()
     private val saveJobs = ConcurrentHashMap<String, Job>()
@@ -493,11 +530,15 @@ class NegativesAppState(val context: Context) {
             val r = RollModel(id, j.optString("name", "Roll"))
             r.updatedAt = j.optLong("updatedAt", 0L)
             r.nameUpdatedAt = j.optLong("nameUpdatedAt", 0L)
+            r.takeFilmNames(j)
             j.optJSONObject("photos")?.let { po ->
                 for (k in po.keys()) {
                     val v = po.optJSONObject(k) ?: continue
                     val del = v.optLong("deletedAt", 0L)
                     if (del > 0L) { r.removed[k] = del; continue }
+                    r.seen[k] = Seen.of(v)
+                    // edits from before 3.7 do not say whether you turned it: then any turn counts
+                    if (if (v.has("turned")) v.optBoolean("turned") else v.optInt("rot", 0) != 0) r.turned[k] = true
                     r.saved[k] = SavedEdit(
                         rot = v.optInt("rot", 0),
                         snap = v.optString("snap", "").takeIf { it.isNotEmpty() && !v.isNull("snap") },
@@ -551,15 +592,23 @@ class NegativesAppState(val context: Context) {
                 p.rot = s.rot; p.snap = s.snap; p.framing = s.framing; p.versions = s.versions; p.filmLab = s.filmLab
             }
             val jpg = File("${p.src.cache}.jpg")
-            if (jpg.exists()) p.thumb = runCatching { BitmapFactory.decodeFile(jpg.path) }.getOrNull()
+            if (jpg.exists()) {
+                p.thumbComing = true
+                scope.launch {
+                    val bm = withContext(Dispatchers.IO) { runCatching { BitmapFactory.decodeFile(jpg.path) }.getOrNull() }
+                    p.thumbComing = false
+                    if (p.thumb == null) p.thumb = bm
+                }
+            }
             p.done = p.snap?.let(::isConvertedSnap) ?: false
+            p.judge()
             p
         } ?: emptyList()
         if (newList.isNotEmpty()) {
-            val combined = (r.photos + newList).sortedWith(compareBy { it.name.lowercase() })
+            val combined = (r.photos + newList).sortedWith { a, b -> compareNames(a.name, b.name) }
             r.photos.clear(); r.photos.addAll(combined)
             for (p in newList) {
-                r.removed.remove(p.name)?.let { t -> r.saved[p.name] = SavedEdit(updatedAt = t + 1) }
+                r.removed.remove(p.name)?.let { t -> r.saved[p.name] = SavedEdit(updatedAt = t + 1); r.turned.remove(p.name) } // imported again
             }
         }
         tallyGhosts(r)
@@ -568,15 +617,16 @@ class NegativesAppState(val context: Context) {
 
     fun tallyGhosts(r: RollModel) {
         val here = r.photos.mapTo(HashSet()) { it.name }
-        val list = r.saved.keys.filter { !here.contains(it) }.sortedBy { it.lowercase() }
+        val list = r.saved.keys.filter { !here.contains(it) }.sortedWith(::compareNames)
         if (r.ghosts.toList() != list) {
             if (list.any { !r.previews.containsKey(it) }) r.previewsTried = false
             r.ghosts.clear(); r.ghosts.addAll(list)
         }
+        sortFilms(r)
     }
 
     private fun loadInitialLocalThumbs() {
-        for (r in rolls) if (r.photos.any { it.thumb == null }) loadLocalPhotos(r)
+        for (r in rolls) if (r.photos.any { it.thumb == null && !it.thumbComing }) loadLocalPhotos(r)
     }
 
     fun openRoll(r: RollModel) {
@@ -601,7 +651,7 @@ class NegativesAppState(val context: Context) {
         val fresh = p.snap == null; val before = p.snap; val turned = p.rot
         scope.launch {
             try {
-                val s = eng.add(p.src, if (fresh) null else p.rot, p.snap)
+                val s = eng.add(p.src, if (fresh && p.roll.seen[p.name]?.look == null) null else p.rot, p.snap)
                 if (p.roll.gone || !p.roll.photos.contains(p)) {
                     eng.remove(s.id)
                 } else {
@@ -625,6 +675,7 @@ class NegativesAppState(val context: Context) {
             } finally {
                 inFlightLoad.remove(p.id)
                 p.roll.coming = (p.roll.coming - 1).coerceAtLeast(0)
+                if (p.roll.coming == 0 && !p.roll.gone) { upright(p.roll); study(p.roll) }
             }
         }
     }
@@ -681,20 +732,26 @@ class NegativesAppState(val context: Context) {
     }
 
     fun redrawThumb(p: PhotoModel) {
+        p.judge()
         if (p.dirty || p.shot?.thumb == null) return
         p.dirty = true
         scope.launch {
             delay(if (!editingFilm) 20L else 300L)
             p.dirty = false
-            val pic = p.shot?.thumb ?: return@launch
+            val shot = p.shot ?: return@launch
+            val pic = shot.thumb ?: return@launch
             val plan = planFor(p) ?: return@launch
+            // until you change light or colour yourself, the grids show the automatic print
+            val own = p.own
+            val print = p.roll.seen[p.name]?.print
             val b = cropBox(p.settings)
             val rot = p.rot
             val live = editingFilm
             val ver = p.version
-            val shouldUpload = !live && p.done && canSync && p.thumbUploadedVersion != ver
+            val shouldUpload = !live && own && canSync && p.thumbUploadedVersion != ver
             val (bmp, jpeg) = withContext(Dispatchers.Default) {
-                val px = renderPic(pic, plan, b, null, ColorSpaceMode.SRGB, stride = 4)
+                val px = if (own) renderPic(pic, plan, b, null, ColorSpaceMode.SRGB, stride = 4)
+                else automaticPicture(pic, plan, shot, print, b, engine?.filmEdge(p.src.cache))
                 var bm = Bitmap.createBitmap(px.w, px.h, Bitmap.Config.ARGB_8888)
                 bm.copyPixelsFromBuffer(ByteBuffer.wrap(px.data))
                 if ((rot and 3) != 0) {
@@ -711,9 +768,8 @@ class NegativesAppState(val context: Context) {
             p.thumb = bmp
             if (shouldUpload && jpeg != null && !p.roll.gone) {
                 p.thumbUploadedVersion = ver
-                p.roll.previews[p.name] = bmp
-                p.roll.previewBytes[p.name] = jpeg
-                scope.launch { SyncClient.uploadThumb(p.roll.id, p.name, jpeg) }
+                p.roll.previews[p.name] = SyncClient.Preview(jpeg, null, rot)
+                scope.launch { SyncClient.uploadThumb(p.roll.id, p.name, jpeg, rot) }
             }
         }
     }
@@ -737,10 +793,13 @@ class NegativesAppState(val context: Context) {
     fun rotatePhotos(list: List<PhotoModel>) {
         for (p in list) {
             p.rot = (p.rot + 1) and 3
+            p.roll.turned[p.name] = true
             p.eid?.let { engine?.rotate(it, p.rot) }
             redrawThumb(p)
             keepPhoto(p)
         }
+        // the photos next to these learn from it
+        for (r in list.map { it.roll }.distinct()) upright(r)
         gpuRedrawTick++
     }
 
@@ -813,15 +872,15 @@ class NegativesAppState(val context: Context) {
     suspend fun learnFilm(list: List<PhotoModel>) {
         val session = filmLabSession ?: return
         val roll = list.firstOrNull()?.roll ?: return
-        val all = roll.photos.filter { it.eid != null }.sortedWith { a, b -> compareNames(a.name, b.name) }
+        val parts = roll.films.flatMap { part -> part.names.map { it to part.id } }.toMap()
+        val groups = list.groupBy { parts[it.name] }
+        if (groups.size > 1) {
+            for (group in groups.values) { if (filmLabSession !== session) return; learnFilm(group) }
+            return
+        }
+        val section = groups.keys.first()
         val want = list.mapTo(HashSet()) { it.id }
-        val at = all.indices.filter { all[it].id in want }
-        val first = at.firstOrNull() ?: return
-        val last = at.last()
-        // the film is learned from at least 40 photos in a row when there are that many
-        val lo = max(0, first - max(0, 40 - (last - first + 1)) / 2)
-        val hi = min(all.size - 1, max(last, lo + 39))
-        val use = all.subList(max(0, min(lo, hi - 39)), hi + 1).toList()
+        val use = roll.photos.filter { it.eid != null && parts[it.name] == section }.sortedWith { a, b -> compareNames(a.name, b.name) }
         val scans = ArrayList<ByteArray>(); val cameras = ArrayList<Int>(); val from = ArrayList<PhotoModel>()
         for ((k, p) in use.withIndex()) {
             if (filmLabSession !== session) return
@@ -833,7 +892,7 @@ class NegativesAppState(val context: Context) {
         }
         if (scans.isEmpty()) return
         // a few photos alone say little about the film: remember the films learned before
-        val library = if (scans.size <= 6) rolls.flatMap { r -> r.saved.values.mapNotNull { it.filmLab?.print } } else emptyList()
+        val library = if (scans.size <= 6) roll.films.find { it.id == section }?.names?.mapNotNull { roll.seen[it]?.print }.orEmpty() else emptyList()
         val prints = runCatching { withContext(Dispatchers.Default) { FilmPrint.learn(scans, cameras, FilmPrint.films(library)) } }
             .onFailure { say(it.message ?: "The film could not be measured") }.getOrNull() ?: return
         if (filmLabSession !== session) return
@@ -1122,6 +1181,7 @@ class NegativesAppState(val context: Context) {
             val v = r.saved[k] ?: continue
             val entry = JSONObject().apply {
                 put("rot", v.rot)
+                put("turned", r.turned.containsKey(k))
                 put("snap", v.snap ?: JSONObject.NULL)
                 put("angle", v.framing.angle)
                 put("stretch", v.framing.stretch)
@@ -1129,12 +1189,14 @@ class NegativesAppState(val context: Context) {
                 if (v.versions.isNotEmpty()) put("versions", EditVersion.listToJsonString(v.versions))
                 if (v.filmLab != null) put("filmLab", v.filmLab.toJson().toString())
             }
+            r.seen[k]?.write(entry)
             po.put(k, entry)
         }
         for ((k, t) in r.removed) po.put(k, JSONObject().put("deletedAt", t).put("updatedAt", t))
         val root = JSONObject().apply {
             put("id", r.id); put("name", r.name)
             put("nameUpdatedAt", r.nameUpdatedAt); put("updatedAt", r.updatedAt)
+            put("films", r.filmNamesJson()); put("filmsUpdatedAt", r.filmNamesAt)
             put("photos", po)
         }
         val f = File("$dataDir/d/s/${r.id}.json")
@@ -1179,7 +1241,7 @@ class NegativesAppState(val context: Context) {
             onGpuDrop?.invoke(p.id)
         }
         rolls.remove(r)
-        listOf("s/${r.id}.json", "raw/${r.id}", "c/${r.id}", "out/${r.id}", "p/${r.id}-v2.json")
+        listOf("s/${r.id}.json", "raw/${r.id}", "c/${r.id}", "out/${r.id}", "p/${r.id}-v2.json", "p/${r.id}-v3.json")
             .forEach { File("$dataDir/d/$it").deleteRecursively() }
     }
 
@@ -1261,6 +1323,7 @@ class NegativesAppState(val context: Context) {
             val v = r.saved[name]
             val e = JSONObject().apply {
                 put("rot", v?.rot ?: 0)
+                put("turned", r.turned.containsKey(name))
                 put("snap", v?.snap ?: JSONObject.NULL)
                 put("angle", v?.framing?.angle ?: 0.0)
                 put("stretch", v?.framing?.stretch ?: 0.0)
@@ -1274,6 +1337,7 @@ class NegativesAppState(val context: Context) {
         return JSONObject().apply {
             put("id", r.id); put("name", r.name)
             put("updatedAt", max(r.updatedAt, 1L)); put("nameUpdatedAt", r.nameUpdatedAt)
+            put("films", r.filmNamesJson()); put("filmsUpdatedAt", r.filmNamesAt)
             put("photos", po)
         }
     }
@@ -1347,7 +1411,7 @@ class NegativesAppState(val context: Context) {
         }
     }
 
-    private fun hasPendingEdit(p: PhotoModel): Boolean =
+    internal fun hasPendingEdit(p: PhotoModel): Boolean =
         changedPhotos.contains(p) || (editingFilm && (currentPhoto === p || convertSet.contains(p)))
 
     private fun applyMergedRoll(r: RollModel, remote: JSONObject) {
@@ -1361,6 +1425,7 @@ class NegativesAppState(val context: Context) {
         val loaded = r.photos.associateBy { it.name }
         val reloadList = ArrayList<Triple<PhotoModel, String, Int>>()
         val newCloud = HashSet<String>()
+        var learned = r.takeFilmNames(remote)
 
         for (k in po.keys()) {
             if (k.isEmpty() || k.startsWith(".") || k.contains('/') || k.contains('\\')) continue
@@ -1371,6 +1436,11 @@ class NegativesAppState(val context: Context) {
             val ts = v.optLong("updatedAt", 0L)
             val mine = r.saved[k]
             val loadedPhoto = loaded[k]
+            val knew = r.seen[k] ?: Seen(); val knows = knew.with(Seen.of(v))
+            if (knows != knew) {
+                r.seen[k] = knows; learned = true
+                if (loadedPhoto != null && !loadedPhoto.own) redrawThumb(loadedPhoto)
+            }
             if (loadedPhoto != null && hasPendingEdit(loadedPhoto)) continue
             if (v.optLong("deletedAt", 0L) > 0L) {
                 if (ts > max(mine?.updatedAt ?: 0L, r.removed[k] ?: 0L)) {
@@ -1392,6 +1462,8 @@ class NegativesAppState(val context: Context) {
             val filmLab = v.optString("filmLab", "").takeIf { it.isNotEmpty() && !v.isNull("filmLab") }
                 ?.let { runCatching { FilmLab.Recipe.fromJson(JSONObject(it)) }.getOrNull() }
             r.saved[k] = SavedEdit(rot, snap, framing, versions, filmLab, ts)
+            // apps from before 3.7 do not say whether you turned it: then any turn counts
+            if (if (v.has("turned") && !v.isNull("turned")) v.optBoolean("turned") else rot != 0) r.turned[k] = true else r.turned.remove(k)
             changed = true
             if (loadedPhoto != null) {
                 val oldRot = loadedPhoto.rot
@@ -1408,14 +1480,15 @@ class NegativesAppState(val context: Context) {
         }
         if (!remote.optBoolean("partial")) r.cloud.clear() // otherwise only some photos were asked for
         newCloud.forEach { r.cloud[it] = true }
-        tallyGhosts(r)
-        if (changed) writeLocalMetadata(r)
+        tallyGhosts(r) // also sorts the films again
+        if (changed) r.turns++
+        if (learned || changed) { upright(r); writeLocalMetadata(r) }
         if (reloadList.isNotEmpty()) {
             scope.launch {
-                for ((p, snap, rot) in reloadList) {
+                for ((p, snap, _) in reloadList) {
                     val id = p.eid ?: continue
                     if (p.snap != snap || hasPendingEdit(p)) continue
-                    runCatching { engine?.restoreEdit(id, snap, rot) }
+                    runCatching { engine?.restoreEdit(id, snap, p.rot) }
                     redrawThumb(p)
                     if (currentPhoto === p) gpuRedrawTick++
                 }
@@ -1485,7 +1558,7 @@ class NegativesAppState(val context: Context) {
         val remote = runCatching { JSONObject(String(data, Charsets.UTF_8)) }.getOrNull() ?: return
         if (remote.optString("id") != id) return
         // new and deleted rolls: the full sync knows what to do
-        if (known == null || remote.optLong("deletedAt", 0L) > 0L) syncAll() else applyMergedRoll(known, remote)
+        if (known == null || remote.optLong("deletedAt", 0L) > 0L) syncAll() else { applyMergedRoll(known, remote); refreshPreviews(known) }
     }
 
     // Measurements of a roll
@@ -1608,49 +1681,50 @@ class NegativesAppState(val context: Context) {
         ed.apply()
     }
 
-    // ---- Rough-Positive Previews ----
+    // ---- Small pictures of photos whose original is not here ----
+    private fun previewFile(r: RollModel) = File("$dataDir/d/p/${r.id}-v3.json")
+
     private fun loadCachedPreviews(r: RollModel) {
-        val f = File("$dataDir/d/p/${r.id}-v2.json")
+        val f = previewFile(r)
         if (!f.exists()) return
-        scope.launch(Dispatchers.IO) {
-            val map = runCatching {
-                val obj = JSONObject(f.readText())
-                val out = LinkedHashMap<String, Pair<ByteArray, Bitmap>>()
-                for (k in obj.keys()) {
-                    val b = java.util.Base64.getMimeDecoder().decode(obj.optString(k))
-                    val bm = BitmapFactory.decodeByteArray(b, 0, b.size) ?: continue
-                    out[k] = Pair(b, bm)
-                }
-                out
-            }.getOrNull() ?: return@launch
-            withContext(Dispatchers.Main) {
-                for ((k, v) in map) { r.previewBytes[k] = v.first; r.previews[k] = v.second }
+        scope.launch {
+            val map = withContext(Dispatchers.IO) { runCatching { SyncClient.readPreviews(JSONObject(f.readText())).first }.getOrNull() } ?: return@launch
+            if (r.previews.isEmpty()) r.previews.putAll(map)
+        }
+    }
+
+    /** The small pictures this device does not have yet, some at a time: the automatic print, or your own edit from another device. */
+    suspend fun fetchPreviews(r: RollModel) {
+        if (!canSync || r.gone) return
+        var got = false
+        for (round in 0 until 60) {
+            val have = r.previews.mapNotNull { (k, p) -> p.tag?.let { Pair(k, it) } }.toMap()
+            val (list, more) = SyncClient.fetchPreviews(r.id, have) ?: break
+            if (r.gone) return
+            r.previewsTried = true
+            if (list.isNotEmpty()) { r.previews.putAll(list); got = true }
+            if (!more) break
+        }
+        if (!got || r.gone) return
+        val all = r.previews.toMap()
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val f = previewFile(r)
+                f.parentFile?.mkdirs()
+                val tmp = File("${f.path}.tmp")
+                tmp.writeText(SyncClient.writePreviews(all))
+                tmp.renameTo(f)
+                File("$dataDir/d/p/${r.id}-v2.json").delete()
             }
         }
     }
 
-    suspend fun fetchPreviews(r: RollModel) {
-        if (!canSync || r.gone) return
-        val rawMap = SyncClient.fetchPositivePreviews(r.id) ?: return
-        if (r.gone) return
-        r.previewsTried = true
-        val decoded = withContext(Dispatchers.Default) {
-            val out = LinkedHashMap<String, Bitmap>()
-            val json = JSONObject()
-            for ((k, b) in rawMap) {
-                json.put(k, java.util.Base64.getEncoder().encodeToString(b))
-                BitmapFactory.decodeByteArray(b, 0, b.size)?.let { out[k] = it }
-            }
-            runCatching {
-                val f = File("$dataDir/d/p/${r.id}-v2.json")
-                f.parentFile?.mkdirs()
-                f.writeText(json.toString())
-            }
-            out
-        }
-        for ((k, bm) in decoded) {
-            r.previews[k] = bm
-            rawMap[k]?.let { r.previewBytes[k] = it }
+    /** Another device changed a photo, or the mini PC finished its automatic prints: soon, and once for many. */
+    private fun refreshPreviews(r: RollModel) {
+        r.refreshJob?.cancel()
+        r.refreshJob = scope.launch {
+            delay(1500L)
+            if (!r.gone && r.ghosts.isNotEmpty()) fetchPreviews(r)
         }
     }
 

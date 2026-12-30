@@ -92,25 +92,41 @@ object SyncClient {
         if (code != 200 && code != 409) error("$name could not be sent (HTTP $code)")
     }
 
-    suspend fun uploadThumb(rollId: String, name: String, jpeg: ByteArray) = withContext(Dispatchers.IO) {
+    suspend fun uploadThumb(rollId: String, name: String, jpeg: ByteArray, rot: Int) = withContext(Dispatchers.IO) {
         runCatching {
-            val url = baseUrl() + "/sync/thumb?roll=${urlEnc(rollId)}&name=${urlEnc(name)}"
+            val url = baseUrl() + "/sync/thumb?roll=${urlEnc(rollId)}&name=${urlEnc(name)}&rot=${rot and 3}"
             val req = Request.Builder().url(url).post(jpeg.toRequestBody(JPEG_MT)).build()
             NativeBridge.httpClient.newCall(req).execute().close()
         }
     }
 
-    suspend fun fetchPositivePreviews(rollId: String): Map<String, ByteArray>? = withContext(Dispatchers.IO) {
-        val (code, data) = runCatching { request("GET", "/sync/previews?roll=${urlEnc(rollId)}&invert=1") }.getOrNull()
-            ?: return@withContext null
+    /** tag: which version of the picture this is; rot: how it was turned when it was drawn (your own edits only) */
+    class Preview(val jpg: ByteArray, val tag: String?, val rot: Int)
+
+    /** Small pictures of photos whose original is not here, some at a time. have: the tags of the ones already here. Second: there are more. */
+    suspend fun fetchPreviews(rollId: String, have: Map<String, String>): Pair<Map<String, Preview>, Boolean>? = withContext(Dispatchers.IO) {
+        val ask = JSONObject().put("have", JSONObject(have)).toString().toByteArray(Charsets.UTF_8)
+        val (code, data) = runCatching { request("POST", "/sync/previews?roll=${urlEnc(rollId)}&invert=1", ask) }.getOrNull() ?: return@withContext null
         if (code != 200) return@withContext null
-        val obj = runCatching { JSONObject(String(data, Charsets.UTF_8)) }.getOrNull() ?: return@withContext null
-        val out = LinkedHashMap<String, ByteArray>()
-        for (k in obj.keys()) {
-            val b64 = obj.optString(k, "")
-            if (b64.isNotEmpty()) runCatching { out[k] = Base64.getMimeDecoder().decode(b64) }
+        runCatching { readPreviews(JSONObject(String(data, Charsets.UTF_8))) }.getOrNull()
+    }
+
+    /** Also understands a mini PC from before 3.7, which sends all of them at once as plain pictures. */
+    internal fun readPreviews(j: JSONObject): Pair<Map<String, Preview>, Boolean> {
+        val list = j.optJSONObject("photos") ?: j
+        val out = LinkedHashMap<String, Preview>()
+        for (k in list.keys()) {
+            val o = list.optJSONObject(k)
+            val b = runCatching { Base64.getMimeDecoder().decode(o?.optString("jpg") ?: list.optString(k)) }.getOrNull()?.takeIf { it.isNotEmpty() } ?: continue
+            out[k] = Preview(b, o?.optString("tag")?.takeIf { it.isNotEmpty() }, o?.optInt("rot", 0) ?: 0)
         }
-        out
+        return Pair(out, j.optJSONObject("photos") != null && j.optBoolean("more"))
+    }
+
+    internal fun writePreviews(all: Map<String, Preview>): String {
+        val photos = JSONObject()
+        for ((k, p) in all) photos.put(k, JSONObject().put("jpg", Base64.getEncoder().encodeToString(p.jpg)).put("rot", p.rot).apply { if (p.tag != null) put("tag", p.tag) })
+        return JSONObject().put("photos", photos).toString()
     }
 
     suspend fun downloadRaw(rollId: String, name: String, dest: File, onProgress: ((Long, Long) -> Unit)? = null) =

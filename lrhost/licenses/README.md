@@ -13,3 +13,5 @@ The Emscripten runtime (MIT) is included by the compiler: https://github.com/ems
 `native/c/xtrans.c` follows LibRaw's `src/demosaic/xtrans_demosaic.cpp` (Frank Markesteijn's algorithm), rewritten to be faster. It is used under the same LGPL 2.1.
 
 The camera calibration numbers in `web/camraw.js`, `native/engine/Camraw.swift` and the Android `Camraw.kt`, and where Saturation belongs in the pipeline, were measured on Camera Raw by the RAWmakase project: https://github.com/pch/rawmakase (MIT, `RAWmakase.txt`).
+
+The weights that tell which way up a photo is come from tinylens/image-orientation-small (Apache 2.0, `ImageOrientation.txt`). `tools/get_orient.sh` fetches and packs them.

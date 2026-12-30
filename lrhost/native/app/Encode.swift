@@ -12,7 +12,7 @@ enum Format: String, CaseIterable, Codable, Identifiable { case jpeg = "JPEG", h
   var symbol: String { ["JPEG": "photo", "HEIC": "photo.badge.checkmark", "PNG": "square.on.square.dashed", "TIFF": "printer", "JPEG XL": "sparkles", "AVIF": "globe", "DNG": "camera.aperture"][rawValue]! }
   var depths: [Int] { self == .heic ? [8, 10] : [.png, .tiff, .jxl].contains(self) ? [8, 16] : [8] }; var lossy: Bool { [.jpeg, .heic, .jxl, .avif].contains(self) }
   static let available: [Format] = { let t = CGImageDestinationCopyTypeIdentifiers() as? [String] ?? []; return allCases.filter { $0 != .avif || t.contains("public.avif") } }() }
-struct ExportOptions: Codable, Equatable { var format = Format.jpeg, quality = 0.92, lossless = false, depth: [String: Int] = [:], space = Space.p3, long = 0, sharpen = 0.5, facts = true, compress = true, mask = false, naming = 0
+struct ExportOptions: Codable, Equatable { var format = Format.jpeg, quality = 0.92, lossless = false, depth: [String: Int] = [:], space = Space.p3, long = 0, sharpen = 0.0, facts = true, compress = true, mask = false, naming = 0
   var asScanned: Bool? // absent in options saved by older versions
   var clean: Bool { get { asScanned != true } set { asScanned = !newValue } }
   var bits: Int {
@@ -84,8 +84,8 @@ extension Model {
     let long: Int? = o.long == 0 ? nil : o.long
     // Zoom uses a one-pass full-sensor texture. Bayer has only one quality
     // setting. A high-quality X-Trans export must still use all three passes.
-    let quality = fileQuality(st.settings, best: best, clean: o.clean), cleaned = quality >= NR_CLEAN && st.info.period == 6 // the lens and dust repairs run on the processor
-    let zoom = !cleaned && (quality != 1 || st.info.period == 2) ? GPU.shared?.fullSensor(photoID, quality) : nil
+    let quality = fileQuality(st.settings, best: best, clean: o.clean, period: st.info.period), cleaned = quality >= NR_CLEAN // the lens and dust repairs run on the processor
+    let zoom = (quality != 1 || st.info.period == 2) ? GPU.shared?.fullSensor(photoID, quality) : nil
     let plan = Plan(st.prof, st.neutral, st.settings, st.look, fine: true)
     let b = box(st.settings), c = st.info.crop.map(Double.init)
     let x0 = Int(c[0] + b[0] * c[2]), y0 = Int(c[1] + b[1] * c[3])
@@ -102,7 +102,7 @@ extension Model {
       let t0 = ms()
       var srcTex: MTLTexture?, srcScale = SIMD3<Float>(1, 1, 1), mode = "gpu"
       // Heterogeneous scheduler: try GPU demosaic without blocking; if GPU is busy and CPU demosaic slot is free, run 6-core CPU in parallel!
-      if cleaned {
+      if cleaned && zoom == nil {
         // one at a time: this holds two full-size pictures
         Model.cpuDemosaicLock.lock(); defer { Model.cpuDemosaicLock.unlock() }
         if let done = (try? self.engine.withRaw(st.src.file, { h, _ -> (tex: MTLTexture, scale: SIMD3<Float>)? in

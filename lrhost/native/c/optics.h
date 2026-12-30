@@ -85,6 +85,9 @@ int nr_dust_repair(const uint16_t *src, uint16_t *dst, int w, int h,
 
 /* What finished files get: the lens's colour fringes (skipped when the photo has too little detail to measure them), then dust and hairs that lie
    on a plain background. One photo at a time, for the memory. dust: 0 when nothing was repaired */
+int nr_repair(uint16_t *rgba, int w, int h, int flags, int *lens, int *dust);
+int nr_denoise(uint16_t *rgba, int w, int h, int chroma, int grain);
+int nr_bayer_hot(const NRSensor *, int *at, uint16_t *value, int most);
 void nr_clean(uint16_t *rgba, int w, int h, int is_bw, int *lens, int *dust);
 
 /* ============================================================================

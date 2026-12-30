@@ -164,6 +164,8 @@ fun ExportSheetDialog(
                         }
                     }
 
+                    Text("Extra sharpening · ${(opts.sharpen * 100).roundToInt()}%")
+                    Slider(value = opts.sharpen.toFloat(), onValueChange = { opts = opts.copy(sharpen = it.toDouble()) }, steps = 3)
                     // Colour space
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                         Text("Colour Space", modifier = Modifier.weight(1f))
@@ -215,7 +217,7 @@ fun ExportSheetDialog(
                     Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.fillMaxWidth()) {
                         Column(Modifier.weight(1f)) {
                             Text("Clean up film scans")
-                            Text("Removes colour fringes of the lens, and dust and hairs on plain areas such as sky. For Film Lab 2 prints from X-Trans cameras.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("Default for Auto in Film Lab 2 → Repair on X-Trans scans. Explicit On or Off takes priority.", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                         Switch(checked = opts.clean, onCheckedChange = { opts = opts.copy(clean = it) })
                     }

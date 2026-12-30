@@ -1,6 +1,8 @@
 package local.lrhost.negatives
 
 import local.lrhost.negatives.engine.*
+import local.lrhost.negatives.state.Seen
+import local.lrhost.negatives.state.compareNames
 import org.json.JSONArray
 import org.json.JSONObject
 import org.junit.Assert.*
@@ -200,18 +202,22 @@ class EngineParityTest {
         assertNull(FilmPrint.of(JSONObject(s.toString()).put("ToneCurvePV2012Red", arr(0.0, 255.0, 255.0, 0.0))))
         assertNull(FilmPrint.of(JSONObject(s.toString()).put(FilmPrint.KEY, "")))
         assertNull(FilmPrint.parse("1 2 3"))
-        for (version in listOf("2", "3")) {
+        for (version in listOf("2", "3", "4")) {
             val current = version + sharedPrint.drop(1)
             assertEquals(current, FilmPrint.parse(current)!!.text)
-            assertEquals(version != "3", FilmPrint.parse(current)!!.old)
+            assertEquals(version != "4", FilmPrint.parse(current)!!.old)
         }
-        assertNull(FilmPrint.parse("4" + sharedPrint.drop(1)))
+        assertNull(FilmPrint.parse("5" + sharedPrint.drop(1)))
         assertNull(FilmPrint.parse("2.5" + sharedPrint.drop(1)))
         for ((index, bad) in listOf(1 to "0", 12 to "-1", 12 to "6", 13 to "0.5", 14 to "2", 15 to "20", 17 to "0", 18 to "NaN")) {
             val fields = sharedPrint.split(' ').toMutableList()
             fields[index] = bad
             assertNull(FilmPrint.parse(fields.joinToString(" ")))
         }
+        val fx = "4" + sharedPrint.drop(1) + " 0 0 0 0 0 1 -1 0.6 0.15"
+        val repaired = FilmPrint.parse(fx)!!
+        assertEquals(fx, repaired.text)
+        assertEquals(72 + 512 + 4096 + 60 * 32768 + 15 * 4194304, FilmPrint.fileQuality(JSONObject(s.toString()).also { repaired.write(it) }, true, true))
         // the newest sliders, and rows of the first version
         val newer = "$sharedPrint 0.4 -0.5 0.1 -0.2 0.25"
         assertEquals(newer, FilmPrint.parse(newer)!!.text)
@@ -282,5 +288,38 @@ class EngineParityTest {
         check("""{"GreenHue":-70,"GreenSaturation":60,"BlueSaturation":100}""", 1.34086, 0.08706, -0.42792, 0.0025, 1.30438, -0.30688, -0.05116, -0.423, 1.47416)
         assertNull(calibration(JSONObject()))
         assertNull(calibration(JSONObject("""{"RedHue":0}""")))
+    }
+
+    @Test
+    fun whatTheMiniPcFoundOutIsKeptAndTheNewestWins() {
+        val j = JSONObject("""{"look":[-0.1,-3,-4,-5],"film":2,"auto":"3 1 1","rot":1}""")
+        val s = Seen.of(j)
+        assertEquals(listOf(-0.1f, -3f, -4f, -5f), s.look)
+        assertEquals(2, s.film)
+        assertEquals(s, Seen.of(JSONObject().also(s::write)))
+        assertEquals(s, s.with(Seen()))
+        assertEquals(5, s.with(Seen(film = 5)).film)
+        // broken or missing answers count as unknown
+        assertEquals(Seen(), Seen.of(JSONObject("""{"look":[1,2,3],"film":null,"auto":null}""")))
+        assertEquals(Seen(), Seen.of(JSONObject("""{"look":[1,2,3,"x"]}""")))
+    }
+
+    @Test
+    fun previewsOfBothKindsOfMiniPcAreUnderstood() {
+        val b = java.util.Base64.getEncoder().encodeToString(byteArrayOf(1, 2, 3))
+        val (now, more) = SyncClient.readPreviews(JSONObject("""{"photos":{"a.RAF":{"jpg":"$b","tag":"u7","rot":3},"b.RAF":{"jpg":"$b","tag":"a1"}},"more":true}"""))
+        assertTrue(more)
+        assertEquals(3, now["a.RAF"]!!.rot); assertEquals("u7", now["a.RAF"]!!.tag); assertEquals(0, now["b.RAF"]!!.rot)
+        val (again, _) = SyncClient.readPreviews(JSONObject(SyncClient.writePreviews(now)))
+        assertEquals(now.keys, again.keys)
+        assertEquals("a1", again["b.RAF"]!!.tag); assertArrayEquals(byteArrayOf(1, 2, 3), again["a.RAF"]!!.jpg)
+        val (old, end) = SyncClient.readPreviews(JSONObject("""{"a.RAF":"$b"}"""))
+        assertFalse(end)
+        assertNull(old["a.RAF"]!!.tag); assertArrayEquals(byteArrayOf(1, 2, 3), old["a.RAF"]!!.jpg)
+    }
+
+    @Test
+    fun photosAreInTheOrderTheyWereScanned() {
+        assertEquals(listOf("DSCF9.RAF", "DSCF10.RAF", "dscf11.raf", "DSCF100.RAF"), listOf("DSCF100.RAF", "dscf11.raf", "DSCF9.RAF", "DSCF10.RAF").sortedWith(::compareNames))
     }
 }

@@ -67,7 +67,7 @@ test('phone ↔ tablet roll, edits and RAW handoff', { timeout: 15000 }, async t
   const final = await tablet.preferences(settings);
   assert.equal(final[preset].value, null);
   assert.equal(final['editor.grid'].value, 'Fine');
-  const first = { updatedAt: 10, snap: 'edit A', rot: 1, angle: 7.5, stretch: -12,
+  const first = { updatedAt: 10, snap: 'edit A', rot: 1, turned: true, angle: 7.5, stretch: -12,
     versions: JSON.stringify([{ name: 'Daylight' }]), filmLab: JSON.stringify({ warmth: 6 }) };
   await phone.save({ [name]: first, [other]: { updatedAt: 10, rot: 0 } }, 10);
   await phone.upload();
@@ -148,7 +148,25 @@ test('previews, deleted photos and the trash', { timeout: 15000 }, async t => {
   assert.deepEqual(await get('previews?roll=none'), {});
   const userThumb = Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.alloc(180, 9)]);
   await post('thumb?roll=r1&name=A.RAF', userThumb);
+  // a picture from a device is only shown for a photo that you edited yourself
+  assert.deepEqual(await get('previews?roll=r1&invert=1'), { 'A.RAF': thumb.toString('base64') });
+  await roll({ 'A.RAF': { updatedAt: 6, filmLab: 'x', rot: 1 } }, 6);
   assert.deepEqual(await get('previews?roll=r1&invert=1'), { 'A.RAF': userThumb.toString('base64') });
+  const asked = await post('previews?roll=r1&invert=1', JSON.stringify({ have: {} }));
+  assert.equal(asked.photos['A.RAF'].jpg, userThumb.toString('base64'));
+  assert.equal(asked.photos['A.RAF'].tag[0], 'u');
+  assert.deepEqual((await post('previews?roll=r1&invert=1', JSON.stringify({ have: { 'A.RAF': asked.photos['A.RAF'].tag, 'B.RAF': asked.photos['B.RAF']?.tag } }))).photos, {}, 'nothing twice');
+
+  // turned by you: old apps do not say so, new ones do
+  assert.equal((await get('rolls')).rolls[0].photos['A.RAF'].turned, true);
+  assert.equal((await roll({ 'A.RAF': { updatedAt: 7, rot: 2, turned: false } }, 7)).photos['A.RAF'].turned, false);
+
+  // names of the films in a roll: the newest win, and a device that knows nothing of them changes nothing
+  const films = (films, filmsUpdatedAt) => post('roll?id=r1', JSON.stringify({ id: 'r1', name: 'Film', updatedAt: 7, nameUpdatedAt: 1, photos: {}, films, filmsUpdatedAt }));
+  assert.deepEqual((await films({ 'A.RAF': ' Fujifilm 400 ', '../x': 'no', 'B.RAF': 7 }, 20)).films, { 'A.RAF': 'Fujifilm 400' });
+  assert.deepEqual((await films({ 'A.RAF': 'old' }, 19)).films, { 'A.RAF': 'Fujifilm 400' });
+  assert.deepEqual((await roll({}, 8)).films, { 'A.RAF': 'Fujifilm 400' });
+  assert.deepEqual((await films({}, 21)).films, {});
 
   // one photo deleted on one device; an old copy from the other must not bring it back, a newer edit must
   await roll({ 'B.RAF': { updatedAt: 9, deletedAt: 9 } }, 9);
@@ -279,3 +297,37 @@ test('a disk that is almost full takes edits but no photos', { timeout: 15000 },
   const r = await fetch('http://127.0.0.1:' + cfg.port + '/sync/roll?id=r1', { method: 'POST', body: JSON.stringify({ id: 'r1', updatedAt: 5, photos: { 'B.RAF': { updatedAt: 5, snap: 'b' } } }) });
   assert.equal((await r.json()).photos['B.RAF'].snap, 'b');
 });
+
+test('one cached scan gets new automatic curves without replacing its old print or edits',
+  { skip: process.platform === 'win32', timeout: 15000 }, async t => {
+    const { orientation } = await import('../orient.mjs');
+    const dir = mkdtempSync(join(tmpdir(), 'negatives-one-scan-'));
+    const name = 'A.RAF', id = 'single';
+    const values = Array(40).fill(0);
+    values[0] = 4;
+    values[1] = values[2] = values[3] = values[5] = values[8] = values[17] = 1;
+    values[22] = 0.1;
+    // Match the line protocol of film_cli. No re-scan should be necessary.
+    const line = [0, 0, 0, 1, 1, ...values].join(' ');
+    writeFileSync(join(dir, 'film_cli'), `#!/bin/sh
+read -r cmd || exit 1
+[ "$cmd" = "film 1" ] || exit 1
+read -r scan || exit 1
+echo "${line}"
+`, { mode: 0o700 });
+    for (const f of ['orient_cli', 'orient.bin', name]) writeFileSync(join(dir, f), '');
+    const cached = { size: 0, scan: true, of: 1, auto: 'previous', film: 0 };
+    writeFileSync(join(dir, 'orient.json'), JSON.stringify({ version: 1, photos: { [name]: cached } }));
+    const changed = Promise.withResolvers();
+    const o = orientation({ cfg: { orient: dir, orientQuiet: 0 }, stateDir: dir, rollsDir: dir,
+      rollPaths: () => ({ dir, rawDir: dir, thumbsDir: dir }), broadcast: changed.resolve });
+    t.after(() => { o.stop(); rmSync(dir, { recursive: true, force: true }); });
+    const timer = setTimeout(() => changed.reject(Error('No automatic print update')), 10000);
+    t.after(() => clearTimeout(timer));
+    o.check(id);
+    assert.deepEqual((await changed.promise).photos, [name]);
+    const p = o.add({ id, photos: { [name]: { filmLab: 'my edit' } } }).photos[name];
+    assert.equal(p.auto, 'previous');
+    assert.equal(p.auto4, values.slice(0, 31).join(' '));
+    assert.equal(p.filmLab, 'my edit');
+  });

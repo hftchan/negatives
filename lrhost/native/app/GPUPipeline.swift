@@ -136,7 +136,7 @@ static inline int xt_hex(constant XTP &p, int r3, int c3, int k) {
 
 /* Camera-scanned film: 24x24 threadgroup-SRAM tiled 7x7 joint filter + 18x18 HaloGuard + radial corner adaptation
  * Uses the same gain, filter and clamp as nr_xfilm_adaptive in c/optics.c. */
-struct XFP { int pitch, w, h; float mix, green; float black[36]; float gain[144]; };
+struct XFP { int pitch, w, h; float mix, green; int textureMode; float black[36]; float gain[144]; };
 kernel void xfilm_k(
   device const ushort *raw [[buffer(0)]],
   constant XFP &p [[buffer(1)]],
@@ -207,6 +207,10 @@ kernel void xfilm_k(
   float low = mix * (0.2f + 0.5f * min(l, 1.f));
   float top = mix <= 0.7f ? mix * 1.42f : 0.994f + 0.02f * (mix - 0.7f);
   float much = low + (top - low) * (d * d) / (d * d + 4.f * p.green * ag + 300.f * p.green * p.green);
+  if (p.textureMode != 0) {
+    float edge = d*d / (d*d + 4.f*p.green*ag + 300.f*p.green*p.green + .0036f*ag*ag);
+    much = .14f*p.mix + (mix-.14f*p.mix)*edge;
+  }
   float3 u = max(a, 0.f);
   float3 lo3 = float3(1e9f), hi3 = float3(0.f);
   for (int j = 0; j <= 2; j++) {
@@ -835,7 +839,7 @@ private struct BayerParams {
 }
 
 private struct XFParams {
-  var pitch: Int32 = 0, w: Int32 = 0, h: Int32 = 0, mix: Float = 0, green: Float = 1
+  var pitch: Int32 = 0, w: Int32 = 0, h: Int32 = 0, mix: Float = 0, green: Float = 1, textureMode: Int32 = 0
 }
 
 private struct XTParams {
@@ -967,11 +971,16 @@ final class GPUPipeline {
   }
 
   /// Upload CPU-demosaiced uint16 RGBA buffer (from nr_raw_full) to an .rgba16Unorm MTLTexture (~2ms on 51 GB/s UMA)
-  func uploadDemosaiced(_ px: UnsafePointer<UInt16>, w: Int, h: Int, scale: [Float]) -> (tex: MTLTexture, scale: SIMD3<Float>)? {
-    let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Unorm, width: w, height: h, mipmapped: false)
+  func uploadDemosaiced(_ px: UnsafePointer<UInt16>, w: Int, h: Int, scale: [Float], mipmapped: Bool = false) -> (tex: MTLTexture, scale: SIMD3<Float>)? {
+    let desc = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Unorm, width: w, height: h, mipmapped: mipmapped)
     desc.usage = [.shaderRead]; desc.storageMode = .shared
     guard let tex = dev.makeTexture(descriptor: desc) else { return nil }
     tex.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: px, bytesPerRow: w * 8)
+    if mipmapped && tex.mipmapLevelCount > 1 {
+      guard let cmd = queue.makeCommandBuffer(), let blit = cmd.makeBlitCommandEncoder() else { return nil }
+      blit.generateMipmaps(for: tex); blit.endEncoding(); cmd.commit(); cmd.waitUntilCompleted()
+      guard cmd.status == .completed else { return nil }
+    }
     return (tex, SIMD3<Float>(scale[0] * 65535.0, scale[1] * 65535.0, scale[2] * 65535.0))
   }
 
@@ -1019,7 +1028,7 @@ final class GPUPipeline {
     }
 
     guard s.period == 6 else { return nil }
-    let film = quality & (NR_CLEAN - 1)
+    let film = quality & (NR_TEXTURE - 1)
     if film >= NR_FILM {
       var weights = [Float](repeating: 0, count: 10584), gain = [Float](repeating: 0, count: 144), sensor = s
       if nr_xfilm_setup(&sensor, &weights, &gain) != 0 {
@@ -1032,7 +1041,7 @@ final class GPUPipeline {
           let pos = Int(at[i])
           cells[pos / w * Int(s.pitch) + pos % w] = good[i]
         }
-        let head = XFParams(pitch: s.pitch, w: s.w, h: s.h, mix: Float(film - NR_FILM) / 100, green: s.mul.1)
+        let head = XFParams(pitch: s.pitch, w: s.w, h: s.h, mix: Float(film - NR_FILM) / 100, green: s.mul.1, textureMode: quality & NR_TEXTURE)
         var bytes = withUnsafeBytes(of: head) { Data($0) }
         // Explicit Float($0): [UInt32].map(Float.init) resolves to Float.init(bitPattern: UInt32)!
         for x in copyCFA(s).1.map({ Float($0) }) + gain { withUnsafeBytes(of: x) { bytes.append(contentsOf: $0) } }

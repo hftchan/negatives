@@ -1266,15 +1266,94 @@ int nr_dust_repair(const uint16_t *src, uint16_t *dst, int w, int h,
   return 1;
 }
 
-void nr_clean(uint16_t *rgba, int w, int h, int is_bw, int *lens, int *dust) {
+// Bayer neighbours two sites away have the same colour and black level.
+// Require a quiet ring and an isolated extreme, preserving small real features.
+int nr_bayer_hot(const NRSensor *s, int *at, uint16_t *value, int most) {
+  if (!s || !s->raw || s->period != 2 || !at || !value || most <= 0 ||
+      s->w < 5 || s->h < 5 || s->pitch < s->w || s->w > INT_MAX/s->h) return 0;
+  int n = 0, step = s->pitch;
+  int floor = opt_icl((int)(s->white / 80), 24, 1024);
+  for (int y = 2; y < s->h-2; ++y) for (int x = 2; x < s->w-2; ++x) {
+    const uint16_t *p = s->raw + (size_t)y*step + x;
+    int v = *p;
+    if (abs(v - p[-2]) < floor || abs(v - p[2]) < floor) continue;
+    int lo = 65535, hi = 0, sum = 0;
+    for (int dy = -2; dy <= 2; dy += 2) for (int dx = -2; dx <= 2; dx += 2) {
+      if (!dx && !dy) continue;
+      int a = p[dy*step + dx];
+      if (a < lo) lo = a;
+      if (a > hi) hi = a;
+      sum += a;
+    }
+    int mid = (sum - hi - lo + 3)/6;
+    int signal = mid - (int)s->black[y&1][x&1];
+    if (abs(v-mid) < floor + 3*(hi-lo) + abs(signal)/2) continue;
+    // Reject detail visible to adjacent colours as well.
+    int busy = 0;
+    for (int d = 0; d < 4; d++) {
+      int off = d == 0 ? -1 : d == 1 ? 1 : d == 2 ? -step : step;
+      if (abs(p[off] - p[-off]) > floor || abs(2*p[off] - p[off-2*(d<2?step:1)] - p[off+2*(d<2?step:1)]) > 2*floor) busy = 1;
+    }
+    if (!busy) { at[n] = y*s->w+x; value[n++] = (uint16_t)mid; if (n == most) return n; }
+  }
+  return n;
+}
+
+// Filter chromatic and common-mode residuals independently in camera space.
+// The local channel ratios remove only coloured noise when grain is zero.
+// Three original rows suffice even for in-place processing of a large scan.
+int nr_denoise(uint16_t *rgba, int w, int h, int chroma, int grain) {
+  if (!rgba || w < 3 || h < 3 || w > INT_MAX/24) return 0;
+  if (!chroma && !grain) return 1;
+  size_t row = (size_t)w*4;
+  uint16_t *buf = malloc(3*row*sizeof *buf);
+  if (!buf) return 0;
+  memcpy(buf, rgba, 2*row*sizeof *buf);
+  float color = opt_icl(chroma,0,100)*.01f, smooth = opt_icl(grain,0,100)*.01f;
+  for (int y=1; y<h-1; y++) {
+    uint16_t *next = buf + ((y+1)%3)*row;
+    memcpy(next, rgba + (y+1)*row, row*sizeof *buf);
+    const uint16_t *r[3] = {buf + ((y-1)%3)*row, buf + (y%3)*row, next};
+    for (int x=1; x<w-1; ++x) {
+      const uint16_t *p = r[1]+4*x;
+      float sum[3] = {0}, weight = 0;
+      float inv[3];
+      for (int c=0;c<3;c++) inv[c] = 1.f/(4096.f + 12.f*p[c] + .0016f*p[c]*p[c]);
+      for (int j=0;j<3;j++) for (int i=-1;i<=1;i++) {
+        const uint16_t *q = r[j]+4*(x+i);
+        float d = 0;
+        for (int c=0;c<3;c++) { float a = (float)p[c]-q[c]; d += a*a*inv[c]; }
+        float a = 1.f/(1.f + .0625f*d*d);
+        weight += a;
+        for (int c=0;c<3;c++) sum[c] += a*q[c];
+      }
+      float l = p[0]+2*p[1]+p[2], mean = sum[0]+2*sum[1]+sum[2];
+      if (mean < 1.f) continue;
+      for (int c=0;c<3;c++) {
+        float same = sum[c]*l/mean;
+        float v = p[c] + color*(same-p[c]);
+        if (l > 0) v *= 1.f + smooth*(mean/(weight*l)-1.f);
+        rgba[y*row+4*x+c] = (uint16_t)(opt_cl(v,0,65535)+.5f);
+      }
+    }
+  }
+  free(buf);
+  return 1;
+}
+
+int nr_repair(uint16_t *rgba, int w, int h, int flags, int *lens, int *dust) {
   static pthread_mutex_t one = PTHREAD_MUTEX_INITIALIZER;
   pthread_mutex_lock(&one);
   NRCA ca; NRDustStats st = {0};
-  int ok = nr_ca_fit(rgba, w, h, &ca) && nr_ca_apply(rgba, rgba, w, h, &ca);
-  int done = nr_dust_repair(rgba, rgba, w, h, .7f, is_bw, NULL, &st);
+  int ok = (flags & NR_FRINGE) && nr_ca_fit(rgba,w,h,&ca) && nr_ca_apply(rgba,rgba,w,h,&ca);
+  int done = !(flags & NR_DUST) || nr_dust_repair(rgba,rgba,w,h,.7f,!!(flags & NR_GREY),NULL,&st);
   pthread_mutex_unlock(&one);
   if (lens) *lens = ok;
   if (dust) *dust = done ? st.speck_count + st.hair_count : 0;
+  return done;
+}
+void nr_clean(uint16_t *rgba, int w, int h, int is_bw, int *lens, int *dust) {
+  nr_repair(rgba,w,h,NR_FRINGE|NR_DUST|(is_bw?NR_GREY:0),lens,dust);
 }
 
 /* ============================================================================
@@ -1289,7 +1368,7 @@ void nr_clean(uint16_t *rgba, int w, int h, int is_bw, int *lens, int *dust) {
 
 typedef struct {
   const uint16_t *raw;
-  int pitch, w, h, n, halo_guard;
+  int pitch, w, h, n, halo_guard, texture;
   float black[6][6], gain[12][12], mix, green;
   float W[2][36][3][49];
   uint16_t *out;
@@ -1433,6 +1512,10 @@ static void xfa_block(void *ctx, int blk, int worker) {
       float l = ag * invBright;
       float low = mix * (0.2f + 0.5f * (l > 1.f ? 1.f : l));
       float much = low + (top - low) * (d * d) / (d * d + slope * ag + floor_);
+      if (J->texture) {
+        float edge = d*d / (d*d + slope*ag + floor_ + .0036f*ag*ag);
+        much = .14f*J->mix + (mix-.14f*J->mix)*edge;
+      }
       int xl = x > 0 ? x - 1 : 0, xr = x + 1 < w ? x + 1 : w - 1;
       for (int c = 0; c < 3; c++) {
         float u = aRow[3 * x + c] > 0.f ? aRow[3 * x + c] : 0.f;
@@ -1483,7 +1566,7 @@ int nr_xfilm_adaptive(const NRSensor *s, float detail, int halo_guard, uint16_t 
   for (int i = 0; i < 36; i++) J->black[i / 6][i % 6] = (float)s->black[i / 6][i % 6];
   J->raw = s->raw; J->pitch = s->pitch; J->w = s->w; J->h = s->h; J->n = s->w / 6 + 4;
   J->mix = opt_cl(detail, 0.f, 1.f); J->green = s->mul[1];
-  J->halo_guard = halo_guard ? 1 : 0; J->out = out;
+  J->texture = halo_guard == 2; J->halo_guard = halo_guard ? 1 : 0; J->out = out;
   if ((J->at = (int *)malloc(NR_HOT * sizeof(int))) &&
       (J->v = (uint16_t *)malloc(NR_HOT * sizeof(uint16_t)))) {
     J->hot = nr_hot(s, J->at, J->v, NR_HOT);

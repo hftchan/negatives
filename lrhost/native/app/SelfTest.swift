@@ -240,7 +240,7 @@ import SwiftUI
         await m.flush()
         // Verify converted/user thumbnail upload + rough-positive preview endpoint
         let thumbData = b.previews[name] ?? Data()
-        if thumbData.count > 100 { try? await SyncClient.uploadThumb(rollId: "synctest", name: name, jpeg: thumbData) }
+        if thumbData.count > 100 { try? await SyncClient.uploadThumb(rollId: "synctest", name: name, jpeg: thumbData, rot: 0) }
         // looking at a photo must not count as an edit, or it would replace a real one
         let quiet = b.photos.first?.rot == turned && b.saved[name]?.updatedAt == edit?.updatedAt
         // an edit that arrives while the photo is open
@@ -261,7 +261,7 @@ import SwiftUI
           m.scan(b)
           m.loadLocalPhotos(b)
           let time = (b.saved[name]?.updatedAt ?? 0) + 1000, rot = (turned + 2) & 3
-          let other: Obj = ["rot": J(rot), "snap": .str(first), "updatedAt": .num(Double(time)), "hasRaw": .bool(true)]
+          let other: Obj = ["rot": J(rot), "turned": .bool(true), "snap": .str(first), "updatedAt": .num(Double(time)), "hasRaw": .bool(true)]
           let different = b.saved[name]?.snap != first && b.photos.first?.shot == nil
           m.applyMergedRoll(b, remote: .obj(["id": .str("synctest"), "updatedAt": .num(Double(time)), "photos": .obj([name: .obj(other)])]))
           await until(60) { b.photos.first?.shot != nil }
@@ -535,8 +535,8 @@ import SwiftUI
 
       // 1c. Scan Detail: the same full-size colours from the graphics chip and the processor
       let sharpDiff: Double = try await m.engine.raw.run { [engine = self.m.engine!, file = p.src.file] in guard let gp = GPUPipeline.shared else { return 0 }
-        guard let dm = try engine.withRawSensor(file, { s, _ in gp.demosaicTexture(s, quality: NR_FILM + 70, mipmapped: false) }) else { throw Fail("Scan Detail failed on the graphics chip") }
-        return try engine.withRaw(file) { h, _ in var w: Int32 = 0, k: Int32 = 0, sc: [Float] = [0, 0, 0]; guard let px = nr_raw_full(h.h, NR_FILM + 70, &w, &k, &sc), let up = gp.uploadDemosaiced(px, w: Int(w), h: Int(k), scale: sc) else { throw Fail("Scan Detail failed on the processor") }
+        guard let dm = try engine.withRawSensor(file, { s, _ in gp.demosaicTexture(s, quality: NR_FILM + 70 + NR_TEXTURE, mipmapped: false) }) else { throw Fail("Scan Detail failed on the graphics chip") }
+        return try engine.withRaw(file) { h, _ in var w: Int32 = 0, k: Int32 = 0, sc: [Float] = [0, 0, 0]; guard let px = nr_raw_full(h.h, NR_FILM + 70 + NR_TEXTURE, &w, &k, &sc), let up = gp.uploadDemosaiced(px, w: Int(w), h: Int(k), scale: sc) else { throw Fail("Scan Detail failed on the processor") }
           let at = [Int(w) / 3, Int(k) / 3, 640, 640], pics = [dm, up].map { gp.developBitmap(tex: $0.tex, texScale: $0.scale, plan: q2, crop: at, long: nil, rot: 0, space: .p3, bits: 8, channels: 4, sharpen: 0) }
           guard let a = pics[0], let b = pics[1] else { throw Fail("develop") }; return diff([UInt8](a.data), [UInt8](b.data)).0 } }
 
@@ -599,6 +599,18 @@ import SwiftUI
     }),
     ("Settings and other screens", { [self] in m.showSettings = true; await shot("9-settings"); await pause(0.5); m.showSettings = false; await pause(0.8); return (true, [:]) }),
     ("Work goes on behind other apps", { [self] in m.say("Go to the Home Screen for half a minute, then come back"); Keeper.shared.work("test", true); defer { Keeper.shared.work("test", false) }; let box = Locked((last: ms(), gap: 0.0, stop: false)); Thread.detachNewThread { while true { let s = box.use { b -> Bool in let n = ms(); b.gap = max(b.gap, n - b.last); b.last = n; return b.stop }; if s { return }; usleep(200_000) } }; var left = 0.0, back = 0.0; let N = NotificationCenter.default, a = N.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { _ in left = ms() }, c = N.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: nil) { _ in back = ms() }; defer { N.removeObserver(a); N.removeObserver(c) }; state["wait"] = "background"; save(); defer { box.use { $0.stop = true }; state["wait"] = nil }; guard await until(75, { left > 0 }) else { return (nil, ["note": "the app was not left"]) }; await until(180) { back > left }; let away = (back - left) / 1000, gap = box.use { $0.gap } / 1000; return (gap >= 5 ? false : away > 15 ? true : nil, ["secondsAway": round1(away), "longestPause": round1(gap)]) }),
+    ("Which way is up, sub-rolls and edit marks", { [self] in
+      let p = try need(); guard let h = p.shot, let pic = h.thumb else { throw Fail("no small picture") }; guard Upright.shared.works else { throw Fail("orient.bin is missing in the app") }
+      let one = render(pic, Plan(h.profile, h.neutral, FULL, nil), [0, 0, 1, 1], size: nil, space: .sRGB, stride: 4)
+      // the same picture turned four ways must get four answers that differ by exactly those turns
+      func turned(_ q: Pixels) -> Pixels { let a = [UInt8](q.a), w = q.w, h = q.h; var o = [UInt8](repeating: 255, count: a.count); for y in 0..<h { for x in 0..<w { let from = (y * w + x) * 4, to = (x * h + h - 1 - y) * 4; for c in 0..<4 { o[to + c] = a[from + c] } } }; return Pixels(w: h, h: w, a: Data(o)) }
+      var q = one, best = [Int](), t = ms(), sure = [Double](); for _ in 0..<4 { guard let l = Upright.shared.look(q), let i = l.indices.max(by: { l[$0] < l[$1] }) else { throw Fail("no answer") }; best.append(i); sure.append(Double(exp(l[i]))); q = turned(q) }; t = (ms() - t) / 4
+      let turns = (0..<4).allSatisfy { best[$0] == (best[0] + 4 - $0) % 4 }
+      // two rolls that differ only a little in the colour of the film edge, with one bad edge
+      var scans = [NFScan](repeating: NFScan(), count: 48); for i in 0..<48 { let r = Float(pow(10, 0.05 + (i < 26 ? 0 : 0.012) + (i % 3 == 0 ? 0.001 : 0) + (i == 9 ? 0.05 : 0))); scans[i].edge.has.0 = 1; scans[i].edge.side.0 = (r, 1, 0.33) }
+      var roll = [Int32](repeating: 0, count: 48); let rolls = nf_rolls(scans, nil, 48, &roll), cut = roll.firstIndex(of: 1) ?? -1
+      var s = FULL; let plain = no_touched(J.obj(s).lua, 0, 0); s["Exposure2012"] = .num(0.5); let bright = no_touched(J.obj(s).lua, 0, 0)
+      return (turns && rolls == 2 && cut == 26 && plain == 0 && bright & 1 == 1, ["turns": .str("\(best)"), "sure": .str(sure.map { String(format: "%.2f", $0) }.joined(separator: " ")), "msEach": .num(t), "rolls": .num(Double(rolls)), "secondStarts": .num(Double(cut)), "marks": .str("\(plain) \(bright)")]) }),
     ("Deleting frees the space", { [self] in if let r = roll { m.delete(r) }; await pause(0.5); let F = FileManager.default; return (!F.fileExists(atPath: Model.dir("d/raw/selftest")) && !F.fileExists(atPath: Model.dir("d/s/selftest.json")) && roll == nil, ["error": .str(m.lastError)]) })]
   private func checkExports(_ p: Photo) async throws -> (Bool, Obj) {
     guard let id = p.eid else { throw Fail("Photo not loaded") }

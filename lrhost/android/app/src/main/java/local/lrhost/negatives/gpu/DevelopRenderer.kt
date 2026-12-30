@@ -6,7 +6,6 @@ import android.opengl.EGLConfig
 import android.opengl.EGLContext
 import android.opengl.EGLDisplay
 import android.opengl.EGLSurface
-import android.opengl.GLES31
 import android.opengl.GLES32
 import android.opengl.GLSurfaceView
 import android.os.Process
@@ -63,7 +62,8 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
     private var rawLoc = -1
     private var hsvLoc = -1
     private var lutLoc = -1
-    private var curveSsbo = 0
+    private var curveTex = 0
+    private var curveLoc = -1
     private var dummyTex3d = 0
     private var viewW = 1
     private var viewH = 1
@@ -81,6 +81,10 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
     /** Which photo the one full-size texture shows, and how its colour was made. */
     @Volatile var fullMade: Pair<String, Int>? = null
 
+    /** Called when Android threw the graphics context away and made a new one: every picture has to be sent again. */
+    @Volatile var onContextLost: (() -> Unit)? = null
+    private var hadContext = false
+
     fun hasLevel(photoId: String, minLevel: Int): Boolean = synchronized(texLock) {
         texCache.any { it.id == photoId && it.level >= minLevel }
     }
@@ -94,7 +98,7 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
     }
 
     override fun onSurfaceCreated(gl: GL10?, config: javax.microedition.khronos.egl.EGLConfig?) {
-        hw.gpuRenderer = GLES32.glGetString(GLES32.GL_RENDERER) ?: "OpenGL ES 3.2"
+        hw.gpuRenderer = GLES32.glGetString(GLES32.GL_RENDERER) ?: "OpenGL ES"
         hw.attachRenderThread(Process.myTid(), hw.displayRefreshHz)
 
         program = linkProgram(VERT_SHADER, FRAG_SHADER)
@@ -102,12 +106,16 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
         rawLoc = GLES32.glGetUniformLocation(program, "uRaw")
         hsvLoc = GLES32.glGetUniformLocation(program, "uHsv")
         lutLoc = GLES32.glGetUniformLocation(program, "uLut")
+        curveLoc = GLES32.glGetUniformLocation(program, "uCurves")
 
+        // a plain texture: storage buffers need OpenGL ES 3.1, and everything else here works with 3.0
         val bufs = IntArray(1)
-        GLES32.glGenBuffers(1, bufs, 0)
-        curveSsbo = bufs[0]
-        GLES32.glBindBuffer(GLES31.GL_SHADER_STORAGE_BUFFER, curveSsbo)
-        GLES32.glBufferData(GLES31.GL_SHADER_STORAGE_BUFFER, 5 * CurveTable.LEN * 4, null, GLES32.GL_DYNAMIC_DRAW)
+        GLES32.glGenTextures(1, bufs, 0)
+        curveTex = bufs[0]
+        GLES32.glBindTexture(GLES32.GL_TEXTURE_2D, curveTex)
+        GLES32.glTexStorage2D(GLES32.GL_TEXTURE_2D, 1, GLES32.GL_R32F, CURVE_ROW, 5 * CurveTable.LEN / CURVE_ROW)
+        for (k in intArrayOf(GLES32.GL_TEXTURE_MIN_FILTER, GLES32.GL_TEXTURE_MAG_FILTER)) GLES32.glTexParameteri(GLES32.GL_TEXTURE_2D, k, GLES32.GL_NEAREST)
+        for (k in intArrayOf(GLES32.GL_TEXTURE_WRAP_S, GLES32.GL_TEXTURE_WRAP_T)) GLES32.glTexParameteri(GLES32.GL_TEXTURE_2D, k, GLES32.GL_CLAMP_TO_EDGE)
 
         val tex = IntArray(1)
         GLES32.glGenTextures(1, tex, 0)
@@ -115,6 +123,9 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
         NativeBridge.nativeGlUpload3DLutTex(dummyTex3d, floatArrayOf(0f, 0f, 0f), 1, 1, 1, false)
         lastPlanIdentity = null
         synchronized(texLock) { texCache.clear(); lutCache.clear() }
+        fullMade = null
+        if (hadContext) onContextLost?.invoke()
+        hadContext = true
     }
 
     override fun onSurfaceChanged(gl: GL10?, width: Int, height: Int) {
@@ -184,7 +195,6 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
             uploadCurves(plan)
             lastPlanIdentity = plan
         }
-        GLES31.glBindBufferBase(GLES31.GL_SHADER_STORAGE_BUFFER, 0, curveSsbo)
 
         java.util.Arrays.fill(uniforms, 0f)
         place(req, entry.w, entry.h, vpW, vpH, uniforms)
@@ -235,6 +245,10 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
         GLES32.glBindTexture(GLES32.GL_TEXTURE_3D, lutTex)
         GLES32.glUniform1i(lutLoc, 2)
 
+        GLES32.glActiveTexture(GLES32.GL_TEXTURE3)
+        GLES32.glBindTexture(GLES32.GL_TEXTURE_2D, curveTex)
+        GLES32.glUniform1i(curveLoc, 3)
+
         GLES32.glDrawArrays(GLES32.GL_TRIANGLE_STRIP, 0, 4)
     }
 
@@ -244,9 +258,12 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
         val zeros = FloatArray(CurveTable.LEN)
         val curves = arrayOf(plan.curve?.data ?: zeros, plan.main?.data ?: zeros, plan.rgb[0].data, plan.rgb[1].data, plan.rgb[2].data)
         for (c in curves) fb.put(c, 0, CurveTable.LEN)
+        if (lastPlanIdentity == null) android.util.Log.d("Negatives", "drawing: film ${plan.plain}, table ${plan.look?.n}, gains ${plan.M[0]} ${plan.M[4]} ${plan.M[8]}, curve ${plan.rgb[0].data[0]} ${plan.rgb[0].data[2048]}")
         curveFloatBuf.rewind()
-        GLES32.glBindBuffer(GLES31.GL_SHADER_STORAGE_BUFFER, curveSsbo)
-        GLES32.glBufferSubData(GLES31.GL_SHADER_STORAGE_BUFFER, 0, 5 * CurveTable.LEN * 4, curveFloatBuf)
+        GLES32.glActiveTexture(GLES32.GL_TEXTURE3)
+        GLES32.glBindTexture(GLES32.GL_TEXTURE_2D, curveTex)
+        GLES32.glPixelStorei(GLES32.GL_UNPACK_ALIGNMENT, 4)
+        GLES32.glTexSubImage2D(GLES32.GL_TEXTURE_2D, 0, 0, 0, CURVE_ROW, 5 * CurveTable.LEN / CURVE_ROW, GLES32.GL_RED, GLES32.GL_FLOAT, curveFloatBuf)
     }
 
     private fun getOrUpload3D(data: FloatArray, w: Int, h: Int, d: Int, repeatY: Boolean): Int {
@@ -339,6 +356,8 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
     }
 
     companion object {
+        /** half of CurveTable.LEN: every device can have a texture this wide */
+        private const val CURVE_ROW = 2049
         private val TURNS = arrayOf(
             floatArrayOf(1f, 0f, 0f, 1f, 0f, 0f),
             floatArrayOf(0f, 1f, -1f, 0f, 0f, 1f),
@@ -406,7 +425,7 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
             )
         }
 
-        private const val VERT_SHADER = """#version 320 es
+        private const val VERT_SHADER = """#version 300 es
 precision highp float;
 uniform float u[72];
 out vec2 vUv;
@@ -418,7 +437,7 @@ void main() {
 }
 """
 
-        private const val FRAG_SHADER = """#version 320 es
+        private const val FRAG_SHADER = """#version 300 es
 precision highp float;
 precision highp sampler2D;
 precision highp sampler3D;
@@ -428,7 +447,8 @@ uniform float u[72];
 uniform sampler2D uRaw;
 uniform sampler3D uHsv;
 uniform sampler3D uLut;
-layout(std430, binding = 0) readonly buffer Curves { float t[]; };
+uniform highp sampler2D uCurves; // the curves one after the other, two rows of 2049 each
+float t(int n) { return texelFetch(uCurves, ivec2(n % 2049, n / 2049), 0).r; }
 
 vec3 E(vec3 x) {
     vec3 hi = 1.055 * pow(max(x, vec3(1e-9)), vec3(1.0 / 2.4)) - 0.055;
@@ -444,7 +464,8 @@ float T(int k, float x) {
     float cx = clamp(x, 0.0, 1.0) * 4096.0;
     int i = int(cx);
     int base = k * 4098 + i;
-    return t[base] + (t[base + 1] - t[base]) * (cx - float(i));
+    float a = t(base);
+    return a + (t(base + 1) - a) * (cx - float(i));
 }
 vec3 tone(int k, vec3 c) {
     float a = max(c.r, max(c.g, c.b));

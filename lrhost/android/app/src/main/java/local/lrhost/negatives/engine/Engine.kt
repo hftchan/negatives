@@ -48,7 +48,9 @@ data class LoadedShot(
     val rot: Int,
     val w: Int,
     val h: Int,
-    val thumb: Pic?
+    val thumb: Pic?,
+    /** white balance as shot: temperature, tint */
+    val wb: DoubleArray = doubleArrayOf(0.0, 0.0)
 )
 
 data class PhotoSnapshot(
@@ -110,7 +112,7 @@ class NativeEngine(
     companion object {
         const val BIG = 2200
         const val SMALL = 1100
-        const val THUMB = 320
+        const val THUMB = 480
         const val CV = 3
         const val PACK_PATH = "/dcp-pack?v=2"
         fun hasPack(): Boolean = NativeBridge.loaded &&
@@ -132,7 +134,11 @@ class NativeEngine(
 
     private class CachedRaw(val path: String, val handle: Long, val info: RawInfo, val j: JSONObject) {
         val lock = Any()
-        fun close() = NativeBridge.nativeRawClose(handle)
+        // rawLock protects both the cache and the lease count. A handle may
+        // be evicted while a decoder is queued on its per-file lock.
+        var leases = 0
+        var retired = false
+        fun close() { retired = true; if (leases == 0) NativeBridge.nativeRawClose(handle) }
     }
 
     private enum class LookStatus { LOADING, NONE, READY }
@@ -601,6 +607,7 @@ class NativeEngine(
             if (idx >= 0) {
                 val hit = rawLru.removeAt(idx)
                 rawLru.add(hit)
+                hit.leases++
                 return hit
             }
         }
@@ -619,8 +626,10 @@ class NativeEngine(
                 entry.close()
                 val hit = rawLru.removeAt(dup)
                 rawLru.add(hit)
+                hit.leases++
                 return hit
             }
+            entry.leases++
             rawLru.add(entry)
             while (rawLru.size > hw.decodedRaws) rawLru.removeAt(0).close()
         }
@@ -629,7 +638,11 @@ class NativeEngine(
 
     fun <T> withRaw(path: String, use: (Long, RawInfo, JSONObject) -> T): T {
         val entry = cachedRaw(path)
-        return synchronized(entry.lock) { use(entry.handle, entry.info, entry.j) }
+        try {
+            return synchronized(entry.lock) { use(entry.handle, entry.info, entry.j) }
+        } finally {
+            synchronized(rawLock) { if (--entry.leases == 0 && entry.retired) entry.close() }
+        }
     }
 
     private fun shrinkRaw(handle: Long, info: RawInfo, maxLong: Int): Pic {
@@ -684,8 +697,18 @@ class NativeEngine(
         if (mf.exists()) {
             val m = runCatching { JSONObject(mf.readText()) }.getOrNull()
             if (m != null && m.optInt("v") == CV && m.optLong("size") == size) {
-                val t = readCachedPic("${src.cache}.t", m.optJSONArray("thumb"))
-                if (t != null) {
+                val kept = readCachedPic("${src.cache}.t", m.optJSONArray("thumb"))
+                if (kept != null) {
+                    var t: Pic = kept
+                    // small pictures from before 3.7 were 320 pixels
+                    if (kotlin.math.max(t.w, t.h) < THUMB) readCachedPic("${src.cache}.s", m.optJSONArray("small"))?.let { a ->
+                        if (kotlin.math.max(a.w, a.h) > THUMB) runCatching {
+                            val b = shrinkPic(a, THUMB)
+                            b.readBytes()?.let { File("${src.cache}.t").writeBytes(it) }
+                            mf.writeText(m.put("thumb", JSONArray().put(b.w).put(b.h)).toString())
+                            t = b
+                        }
+                    }
                     val i = RawInfo(m.getJSONObject("i"))
                     val ex = m.optJSONObject("ex")
                     return ReadResult(i, ex, profileFor(camName(ex, i), camXYZ(m.getJSONObject("i"))), null, t)
@@ -740,7 +763,7 @@ class NativeEngine(
             val id = eval("return tostring(LR.add(${jsonToLua(arg)}))").toIntOrNull() ?: photos.size
             if (r.small != null) smallInternal(id)
             if (!snap.isNullOrEmpty()) eval("LR.unsnap($id,${luaString(snap)})")
-            LoadedShot(id, i, r.prof, n, p.rot, i.crop[2], i.crop[3], r.thumb)
+            LoadedShot(id, i, r.prof, n, p.rot, i.crop[2], i.crop[3], r.thumb, doubleArrayOf(floor(tt[0] + 0.5), floor(tt[1] + 0.5)))
         }.await()
     }
 
@@ -776,6 +799,14 @@ class NativeEngine(
 
     private val filmScans = object : LinkedHashMap<String, ByteArray>(64, 0.75f, true) {
         override fun removeEldestEntry(e: MutableMap.MutableEntry<String, ByteArray>?) = size > 600
+    }
+
+    /** Where the picture is inside the film's edges, if that was measured: left, top, right, bottom. Reads a small file the first time. */
+    fun filmEdge(cache: String): DoubleArray? {
+        val b = synchronized(filmScans) { filmScans["$cache.film"] } ?: runCatching { File("$cache.film2").takeIf { it.exists() }?.readBytes() }.getOrNull()
+            ?.takeIf { it.size == NativeBridge.nativeFilmScanSize() }?.also { synchronized(filmScans) { filmScans["$cache.film"] = it } } ?: return null
+        val f = java.nio.ByteBuffer.wrap(b).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+        return DoubleArray(4) { f.getFloat(4 * (3 + it)).toDouble() } // NFEdge.rect in film.h
     }
 
     /** Film Lab 2: measure one scan (film edge and densities). Kept in memory and next to the photo's other small files. */
@@ -935,7 +966,7 @@ class NativeEngine(
                 val plan = DevelopPlan(st.prof, st.neutral, st.settings, st.look, fine = true)
                 val bytes = withRaw(st.src.file) { h, _, _ ->
                     NativeBridge.nativeDevelop(
-                        h, FilmPrint.fileQuality(st.settings, best, clean), intArrayOf(x0, y0, cw, ch), st.rot, outW, outH,
+                        h, FilmPrint.fileQuality(st.settings, best, clean, st.info.period), intArrayOf(x0, y0, cw, ch), st.rot, outW, outH,
                         sharpen.toFloat(), space.matrixFloat, space.curve, bits, channels,
                         plan.jniScalars, plan.jniInts,
                         plan.curve?.data, plan.main?.data, plan.rgb[0].data, plan.rgb[1].data, plan.rgb[2].data,
@@ -967,7 +998,7 @@ class NativeEngine(
                 val plan = DevelopPlan(st.prof, st.neutral, st.settings, st.look, fine = true)
                 val res = withRaw(st.src.file) { h, _, _ ->
                     NativeBridge.nativeDevelopUltraHdr(
-                        h, FilmPrint.fileQuality(st.settings, best, clean), intArrayOf(x0, y0, cw, ch), st.rot, outW, outH,
+                        h, FilmPrint.fileQuality(st.settings, best, clean, st.info.period), intArrayOf(x0, y0, cw, ch), st.rot, outW, outH,
                         sharpen.toFloat(), space.matrixFloat, space.curve,
                         plan.jniScalars, plan.jniInts,
                         plan.curve?.data, plan.main?.data, plan.rgb[0].data, plan.rgb[1].data, plan.rgb[2].data,

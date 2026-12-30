@@ -39,7 +39,7 @@ One C file does the colour on every device: `native/c/film.c`. Its constants are
 
 **Controls:** exposure, contrast, highlights, shadows, blacks; warmth, tint, light correction; warmth in shadows and in highlights; saturation, skies, stone and skin, greens; three looks; Set Grey.
 
-**Storage:** the edit is one line of 36 numbers (31 in the first version), the same on every device, with a check number over the ordinary tone curves. If another tool changes those curves, the film print steps aside. The older conversion stays underneath, so older app versions and Lightroom still show a picture.
+**Storage:** the edit is one line of numbers (31 in the first version, 36 in 2.3, 40 since app version 3.9), the same on every device, with a check number over the ordinary tone curves. If another tool changes those curves, the film print steps aside. The older conversion stays underneath, so older app versions and Lightroom still show a picture.
 
 ### First prototype, for the record
 

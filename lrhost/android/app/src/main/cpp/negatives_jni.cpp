@@ -1,4 +1,5 @@
 #include <jni.h>
+#include <android/asset_manager_jni.h>
 #include <android/log.h>
 #include <GLES3/gl32.h>
 #include <signal.h>
@@ -14,6 +15,7 @@
 #include "tiff_export.h"
 
 #include "native.h"
+#include "orient.h"
 #include "ultra_hdr.h"
 #include <new>
 
@@ -276,6 +278,16 @@ JNIEXPORT jobjectArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_n
     env->DeleteLocalRef(handleObj);
     env->DeleteLocalRef(longCls);
     env->DeleteLocalRef(objCls);
+    return out;
+}
+
+JNIEXPORT jintArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeScanReport(JNIEnv *env, jclass, jlong handle, jint quality) {
+    NRRaw *raw = reinterpret_cast<NRRaw *>(handle);
+    int w, h; float sc[3]; NRScanReport r{};
+    if (!raw || !nr_raw_full(raw, quality, &w, &h, sc) || !nr_raw_report(raw, &r)) return nullptr;
+    jint v[] = {r.spots, r.calibrated, r.hot, r.dust, r.lens};
+    jintArray out = env->NewIntArray(5);
+    if (out) env->SetIntArrayRegion(out, 0, 5, v);
     return out;
 }
 
@@ -858,37 +870,16 @@ JNIEXPORT void JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeGlU
     size_t count = static_cast<size_t>(w) * h * d;
     jfloat *src = env->GetFloatArrayElements(jRgb, nullptr);
     if (!src) return;
-    bool unitRange = true;
-    for (size_t i = 0; i < count * 3; i++) {
-        if (!(src[i] >= 0.0f && src[i] <= 1.0f)) { unitRange = false; break; }
-    }
-    // Extension support belongs to the current context, which may be recreated.
-    const char *exts = reinterpret_cast<const char *>(glGetString(GL_EXTENSIONS));
-    const bool hasNorm16 = exts && std::strstr(exts, "GL_EXT_texture_norm16");
-
     glBindTexture(GL_TEXTURE_3D, static_cast<GLuint>(texId));
     glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-    if (unitRange && hasNorm16) {
-        // 16-bit normalized integer LUT (65,535 steps vs 2,048 in FP16 [0.5, 1.0]), matching iOS GPU.swift!
-        std::vector<uint16_t> rgba16(count * 4, 65535);
-        for (size_t i = 0; i < count; i++) {
-            rgba16[4 * i + 0] = static_cast<uint16_t>(src[3 * i + 0] * 65535.0f + 0.5f);
-            rgba16[4 * i + 1] = static_cast<uint16_t>(src[3 * i + 1] * 65535.0f + 0.5f);
-            rgba16[4 * i + 2] = static_cast<uint16_t>(src[3 * i + 2] * 65535.0f + 0.5f);
-        }
-        env->ReleaseFloatArrayElements(jRgb, src, JNI_ABORT);
-        constexpr GLenum kRGBA16_EXT = 0x805B;
-        glTexImage3D(GL_TEXTURE_3D, 0, kRGBA16_EXT, w, h, d, 0, GL_RGBA, GL_UNSIGNED_SHORT, rgba16.data());
-    } else {
-        std::vector<float> rgba(count * 4, 1.0f);
-        for (size_t i = 0; i < count; i++) {
-            rgba[4 * i + 0] = src[3 * i + 0];
-            rgba[4 * i + 1] = src[3 * i + 1];
-            rgba[4 * i + 2] = src[3 * i + 2];
-        }
-        env->ReleaseFloatArrayElements(jRgb, src, JNI_ABORT);
-        glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA16F, w, h, d, 0, GL_RGBA, GL_FLOAT, rgba.data());
-    }
+    // Half floats: every OpenGL ES 3.0 device can filter them, the 16-bit integers of GL_EXT_texture_norm16 are optional
+    // and gain at most 1/4096, a sixteenth of one step of the screen.
+    std::vector<float> rgba(count * 4, 1.0f);
+    for (size_t i = 0; i < count; i++) std::memcpy(&rgba[4 * i], src + 3 * i, 3 * sizeof(float));
+    env->ReleaseFloatArrayElements(jRgb, src, JNI_ABORT);
+    while (glGetError() != GL_NO_ERROR) {}
+    glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA16F, w, h, d, 0, GL_RGBA, GL_FLOAT, rgba.data());
+    if (GLenum err = glGetError()) __android_log_print(ANDROID_LOG_ERROR, "Negatives", "colour table %dx%dx%d: OpenGL error 0x%x", w, h, d, err);
     glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_3D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -911,8 +902,8 @@ JNIEXPORT jbyteArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nat
     return out;
 }
 
-/* one row of NF_VALUES numbers per scan; null when a scan is not one of ours */
-JNIEXPORT jdoubleArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeFilmLearn(JNIEnv *env, jclass, jobjectArray jScans, jintArray jCameras, jdoubleArray jKnown) {
+/* one row of NF_VALUES numbers per scan; null when a scan is not one of ours. jRolls (may be null): gets the roll of film each photo is on */
+JNIEXPORT jdoubleArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeFilmLearn(JNIEnv *env, jclass, jobjectArray jScans, jintArray jCameras, jdoubleArray jKnown, jintArray jRolls) {
     const jsize n = env->GetArrayLength(jScans);
     if (n <= 0 || env->GetArrayLength(jCameras) != n) return nullptr;
     std::vector<NFScan> scans(n);
@@ -932,11 +923,87 @@ JNIEXPORT jdoubleArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_n
         NFPhoto p;
         for (size_t i = 0; i + NF_VALUES <= k.size(); i += NF_VALUES) if (nf_load(k.data() + i, NF_VALUES, &p)) known.push_back(p);
     }
-    nf_film_known(scans.data(), cameras.data(), n, known.data(), static_cast<int>(known.size()), photos.data(), nullptr);
+    std::vector<int> film(n);
+    nf_film_known(scans.data(), cameras.data(), n, known.data(), static_cast<int>(known.size()), photos.data(), film.data());
+    if (jRolls && env->GetArrayLength(jRolls) == n) {
+        env->SetIntArrayRegion(jRolls, 0, n, film.data());
+    }
     std::vector<double> v(static_cast<size_t>(n) * NF_VALUES);
     for (jsize i = 0; i < n; i++) nf_save(&photos[i], v.data() + static_cast<size_t>(i) * NF_VALUES);
     jdoubleArray out = env->NewDoubleArray(n * NF_VALUES);
     if (out) env->SetDoubleArrayRegion(out, 0, n * NF_VALUES, v.data());
+    return out;
+}
+
+// ---- What the app works out by itself (orient.c) ----
+/* The weights stay in the app package and are read from there, about 22 MB. Opened once and never closed */
+JNIEXPORT jlong JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeOrientOpen(JNIEnv *env, jclass, jobject jAssets) {
+    AAssetManager *m = AAssetManager_fromJava(env, env->NewGlobalRef(jAssets)); // the reference keeps the package open
+    AAsset *a = m ? AAssetManager_open(m, "orient.bin", AASSET_MODE_BUFFER) : nullptr;
+    const void *data = a ? AAsset_getBuffer(a) : nullptr;
+    NOrient *o = data ? no_open(data, static_cast<size_t>(AAsset_getLength64(a))) : nullptr;
+    if (!o && a) AAsset_close(a);
+    return reinterpret_cast<jlong>(o);
+}
+
+/* rgba: a clear positive. Four natural logs: how likely each number of quarter turns to the right is */
+JNIEXPORT jfloatArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeOrientLook(JNIEnv *env, jclass, jlong net, jbyteArray jRgba, jint w, jint h) {
+    if (!net || w <= 0 || h <= 0 || env->GetArrayLength(jRgba) != static_cast<jlong>(w) * h * 4) return nullptr;
+    jbyte *px = env->GetByteArrayElements(jRgba, nullptr);
+    if (!px) return nullptr;
+    float l[4];
+    const int ok = no_look(reinterpret_cast<const NOrient *>(net), reinterpret_cast<const uint8_t *>(px), w, h, 4, l);
+    env->ReleaseByteArrayElements(jRgba, px, JNI_ABORT);
+    jfloatArray out = ok ? env->NewFloatArray(4) : nullptr;
+    if (out) env->SetFloatArrayRegion(out, 0, 4, l);
+    return out;
+}
+
+JNIEXPORT jbyteArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeOrientRoll(JNIEnv *env, jclass, jfloatArray jLogs, jbyteArray jHand) {
+    const jsize n = env->GetArrayLength(jHand);
+    if (n <= 0 || env->GetArrayLength(jLogs) != 4 * n) return nullptr;
+    std::vector<float> logs(4 * static_cast<size_t>(n));
+    std::vector<uint8_t> hand(n), rot(n);
+    env->GetFloatArrayRegion(jLogs, 0, 4 * n, logs.data());
+    env->GetByteArrayRegion(jHand, 0, n, reinterpret_cast<jbyte *>(hand.data()));
+    if (!no_roll(n, logs.data(), hand.data(), rot.data(), nullptr)) return nullptr;
+    jbyteArray out = env->NewByteArray(n);
+    if (out) env->SetByteArrayRegion(out, 0, n, reinterpret_cast<const jbyte *>(rot.data()));
+    return out;
+}
+
+/* turns the pixels of a negative into a clear positive, in place; gives the picture inside the film's edges */
+JNIEXPORT jfloatArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativePositive(JNIEnv *env, jclass, jbyteArray jRgba, jint w, jint h) {
+    if (w <= 0 || h <= 0 || env->GetArrayLength(jRgba) != static_cast<jlong>(w) * h * 4) return nullptr;
+    jbyte *px = env->GetByteArrayElements(jRgba, nullptr);
+    if (!px) return nullptr;
+    float box[4];
+    no_positive(reinterpret_cast<const uint8_t *>(px), w, h, 4, reinterpret_cast<uint8_t *>(px), box);
+    env->ReleaseByteArrayElements(jRgba, px, 0);
+    jfloatArray out = env->NewFloatArray(4);
+    if (out) env->SetFloatArrayRegion(out, 0, 4, box);
+    return out;
+}
+
+JNIEXPORT jint JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeTouched(JNIEnv *env, jclass, jstring jSettings, jdouble temperature, jdouble tint) {
+    const char *s = env->GetStringUTFChars(jSettings, nullptr);
+    if (!s) return 0;
+    const int r = no_touched(s, temperature, tint);
+    env->ReleaseStringUTFChars(jSettings, s);
+    return r;
+}
+
+/* the film (0, 1, 2...) each photo is on, from what was measured and what the user said */
+JNIEXPORT jintArray JNICALL Java_local_lrhost_negatives_engine_NativeBridge_nativeFilmParts(JNIEnv *env, jclass, jintArray jFilm, jbyteArray jMark) {
+    const jsize n = env->GetArrayLength(jFilm);
+    if (n <= 0 || env->GetArrayLength(jMark) != n) return nullptr;
+    std::vector<int> film(n), part(n);
+    std::vector<uint8_t> mark(n);
+    env->GetIntArrayRegion(jFilm, 0, n, film.data());
+    env->GetByteArrayRegion(jMark, 0, n, reinterpret_cast<jbyte *>(mark.data()));
+    no_films(n, film.data(), mark.data(), part.data());
+    jintArray out = env->NewIntArray(n);
+    if (out) env->SetIntArrayRegion(out, 0, n, part.data());
     return out;
 }
 

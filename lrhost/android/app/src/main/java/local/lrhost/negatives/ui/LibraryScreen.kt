@@ -27,7 +27,10 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import local.lrhost.negatives.engine.ConversionEngine
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import local.lrhost.negatives.state.AppPhase
+import local.lrhost.negatives.state.Mark
 import local.lrhost.negatives.state.NegativesAppState
 import local.lrhost.negatives.state.PhotoModel
 import local.lrhost.negatives.state.RollModel
@@ -250,14 +253,14 @@ private fun RollCard(roll: RollModel, onClick: () -> Unit, onLongClick: () -> Un
             val sub = when {
                 roll.photos.isEmpty() && roll.ghosts.isNotEmpty() -> "${roll.totalCount} photo${if (roll.totalCount == 1) "" else "s"} · on Mini PC"
                 roll.ghosts.isNotEmpty() -> "${roll.photos.size} of ${roll.totalCount} on this device"
-                else -> "${roll.totalCount} photo${if (roll.totalCount == 1) "" else "s"}" +
+                else -> "${roll.totalCount} photo${if (roll.totalCount == 1) "" else "s"}" + (if (roll.films.size > 1) " · ${roll.films.size} films" else "") +
                     when {
                         roll.doneCount == 0 -> ""
                         roll.doneCount == roll.totalCount -> " · all converted"
                         else -> " · ${roll.doneCount} converted"
                     }
             }
-            Text(sub, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+            Text(sub, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 2)
         }
     }
 }
@@ -290,15 +293,46 @@ fun PhotoThumbView(photo: PhotoModel, modifier: Modifier = Modifier.fillMaxSize(
     }
 }
 
+/** Decoded small pictures. A long roll has hundreds, so only the ones on screen and a few more are kept. */
+private val pictures = object : android.util.LruCache<ByteArray, android.graphics.Bitmap>(64 shl 20) {
+    override fun sizeOf(key: ByteArray, value: android.graphics.Bitmap) = value.allocationByteCount
+}
+
 @Composable
-fun GhostThumbView(roll: RollModel, name: String, badge: Boolean, selected: Boolean? = null, modifier: Modifier = Modifier.fillMaxSize()) {
+private fun rememberPicture(jpg: ByteArray?): android.graphics.Bitmap? {
+    var bm by remember(jpg) { mutableStateOf(jpg?.let { pictures.get(it) }) }
+    LaunchedEffect(jpg) {
+        if (jpg != null && bm == null) bm = withContext(Dispatchers.Default) {
+            runCatching { android.graphics.BitmapFactory.decodeByteArray(jpg, 0, jpg.size) }.getOrNull()
+        }?.also { pictures.put(jpg, it) }
+    }
+    return bm
+}
+
+/** Small sign on a photo you changed: a tick for converted, sliders for anything else. Nothing on a photo you did not touch. */
+@Composable
+fun MarkBadge(mark: Mark, modifier: Modifier = Modifier) {
+    if (!mark.touched) return
+    val done = mark == Mark.CONVERTED
+    Box(
+        modifier = modifier.padding(6.dp).size(18.dp).background(if (done) FilmAmber else Color.Black.copy(alpha = 0.6f), CircleShape),
+        contentAlignment = Alignment.Center
+    ) {
+        Icon(if (done) Icons.Default.Check else Icons.Default.Tune, null, tint = if (done) Color.Black else FilmAmber, modifier = Modifier.size(12.dp))
+    }
+}
+
+@Composable
+fun GhostThumbView(roll: RollModel, name: String, badge: Boolean, selected: Boolean? = null, mark: Mark = Mark.NONE, modifier: Modifier = Modifier.fillMaxSize()) {
     Box(modifier = modifier.background(FilmCard), contentAlignment = Alignment.Center) {
-        val bm = roll.previews[name]
+        val small = roll.previews[name]
+        val bm = rememberPicture(small?.jpg)
         if (bm != null) {
-            val rot = ((roll.saved[name]?.rot ?: 0) * 90).toFloat()
+            // a picture of your own edit was already turned when it was drawn
+            val rot = (((roll.saved[name]?.rot ?: 0) - (small?.rot ?: 0) + roll.turns * 0) * 90).toFloat()
             Image(
                 bitmap = bm.asImageBitmap(),
-                contentDescription = name,
+                contentDescription = null,
                 contentScale = ContentScale.Crop,
                 modifier = Modifier.fillMaxSize().rotate(rot)
             )
@@ -308,6 +342,7 @@ fun GhostThumbView(roll: RollModel, name: String, badge: Boolean, selected: Bool
         if (selected == true) {
             Box(Modifier.fillMaxSize().background(Color.Black.copy(alpha = 0.35f)))
         }
+        MarkBadge(mark, Modifier.align(Alignment.BottomStart))
         if (selected != null) {
             Icon(
                 imageVector = if (selected) Icons.Default.CheckCircle else Icons.Default.RadioButtonUnchecked,
