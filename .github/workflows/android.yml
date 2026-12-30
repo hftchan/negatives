@@ -250,7 +250,7 @@ jobs:
           net=
           for i in 1 2 3 4 5 6; do
             if adb shell 'printf "GET /sync/ping HTTP/1.0\r\n\r\n" | toybox nc -w 5 10.0.2.2 8790' | grep -q '200'; then net=1; break; fi
-            echo "no network yet ($i)"; adb shell cmd connectivity airplane-mode enable; sleep 3; adb shell cmd connectivity airplane-mode disable; adb shell svc wifi enable; adb shell svc data enable; sleep 12
+            echo "no network yet ($i)"; adb shell cmd connectivity airplane-mode enable; sleep 3; adb shell cmd connectivity airplane-mode disable; sleep 5; adb shell svc wifi enable; adb shell svc data enable; sleep 10
           done
           [ -n "$net" ] || { echo "::error::The emulator has no network, so the app was not tested"; exit 1; }
       - name: Use the app

@@ -1649,7 +1649,11 @@ class NegativesAppState(val context: Context) {
                     )
                 } catch (e: kotlinx.coroutines.CancellationException) {
                     throw e
-                } catch (_: Throwable) { true }
+                } catch (e: Throwable) {
+                    // the reason can change while the link is down: a network that was just going away still counts as one
+                    if (e is java.io.IOException && isActive && lost != null) explainLost(e, 0, base, networkUp()).let { lost = it; syncIssue = it }
+                    true
+                }
                 ensureActive() // a newer link may already be up
                 liveSyncConnected = false
                 if (supported && ++missed == 3 && lost == null) syncNow() // finds out what is wrong, and says so

@@ -1144,7 +1144,10 @@ extension Model {
             if Task.isCancelled { return }
             if line.hasPrefix("data: "), let e = try? J(parse: Data(line.dropFirst(6).utf8)), e["sender"].string != SyncClient.clientId { await self.heard(e) }
           }
-        } catch {}
+        } catch {
+          // the reason can change while the link is down
+          if error is URLError, !Task.isCancelled, self.lost != nil { self.lost = Self.explain(error, code: 0, server: base); self.syncIssue = self.lost }
+        }
         if Task.isCancelled { return }
         self.liveSyncConnected = false
         missed += 1
