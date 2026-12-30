@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdtempSync, readFileSync, writeFileSync, rmSync, statSync, utimesSync, unlinkSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync, rmSync, statSync, utimesSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import http from 'node:http';
 import { createServer } from 'node:net';
@@ -257,6 +257,9 @@ test('previews, deleted photos and the trash', { timeout: 15000 }, async t => {
   // analysis: refuses what it does not know, and says so when there is nothing to measure
   assert.equal((await fetch(at + 'analyze?id=live1&engine=rm', { method: 'POST' })).status, 400);
   assert.equal((await fetch(at + 'analyze?id=live1', { method: 'POST' })).status, 404);
+  assert.equal((await fetch(at + 'analyze?id=live1&engine=opus', { method: 'POST' })).status, 404, 'buttons of older apps still work');
+  assert.equal((await fetch(at + 'report?id=live1')).status, 404);
+  assert.equal((await fetch(at + 'report?id=../x')).status, 400);
   assert.equal((await fetch(at + 'sensorcal?id=live1')).status, 404);
   ac.abort();
   assert.equal(gotSyncEvt?.sender, 'phone-1');
@@ -372,4 +375,45 @@ test('originals take the fast route and never depend on it', { timeout: 30000 },
   await get(at(home, names[2]), later);
   await wait(250);
   assert.equal((await get(at(home, names[1]), later)).status, 200);
+});
+
+test('the roll report: made when asked for, kept, made again when the roll changes, and an error is said once', { timeout: 20000, skip: process.platform === 'win32' }, async t => {
+  const { analysis } = await import('../analyze.mjs');
+  const dir = mkdtempSync(join(tmpdir(), 'negatives-report-')), rawDir = join(dir, 'raw');
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  mkdirSync(rawDir); writeFileSync(join(rawDir, 'A.RAF'), 'x');
+  // stands in for python: which tool it is asked for, and what that one writes
+  const python = join(dir, 'python'), say = s => writeFileSync(python, s, { mode: 0o755 });
+  const works = `#!/bin/sh
+echo "$2" >> "${dir}/calls"
+case "$2" in
+  *sensor_cal.py) echo '{"version":2,"totalRaws":'$(ls "$3/raw" | wc -l)',"summary":"Dust: none.","dust":[{"x":1,"y":2,"drop":3}],"hot":[],"w":9,"h":9}' > "$3/sensorcal.json";;
+  *) echo "progress 1 2"; sleep 0.2; echo "progress 2 2"; echo '{"version":1,"rolls":[],"todo":[],"setup":[],"summary":"All sharp."}' > "$3/report.json";;
+esac
+`;
+  say(works);
+  const events = [], a = analysis({ cfg: { python }, rollPaths: () => ({ dir, rawDir }), broadcast: e => events.push(e) });
+  const settle = async () => { for (let i = 0; i < 200 && a.status('r')?.status === 'running'; i++) await new Promise(r => setTimeout(r, 25)); };
+  const first = a.look('r');
+  assert.equal(first.code, 202); assert.equal(first.body.running, true);
+  assert.equal(a.start('r', 'opus').job, a.status('r'), 'a second request joins the first');
+  await settle();
+  assert.equal(a.status('r').summary, 'All sharp.\n\nDust: none.');
+  assert.equal(events.at(-1).status, 'done');
+  const seen = a.look('r');
+  assert.equal(seen.code, 200); assert.equal(seen.body.running, false); assert.deepEqual(seen.body.dust.at, [[1, 2, 3]]);
+  assert.equal(readFileSync(join(dir, 'calls'), 'utf8').trim().split('\n').length, 2, 'looking again measures nothing');
+  // a new photo: the old report is shown while the new one is made
+  await new Promise(r => setTimeout(r, 20));
+  writeFileSync(join(rawDir, 'B.RAF'), 'x');
+  const again = a.look('r');
+  assert.equal(again.code, 200); assert.equal(again.body.running, true); assert.equal(again.body.summary, 'All sharp.');
+  await settle();
+  assert.equal(a.look('r').body.running, false);
+  // broken: said once, not tried over and over
+  say('#!/bin/sh\necho "no module named numpy" >&2\nexit 1\n');
+  writeFileSync(join(dir, 'report.json'), '{"version":1,'); writeFileSync(join(rawDir, 'C.RAF'), 'x');
+  a.look('r'); await settle();
+  const bad = a.look('r');
+  assert.equal(bad.code, 500); assert.match(bad.body.error, /numpy/); assert.equal(bad.body.running, false);
 });

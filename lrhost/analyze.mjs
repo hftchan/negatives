@@ -1,5 +1,5 @@
-// Roll analysis on the mini PC: sensor dust and faulty pixels with our own code, and on request an opinion from an AI
-// command line tool. Those tools get numbers and nothing else: no file access, an empty folder, one at a time.
+// Roll analysis on the mini PC, all with our own code and from the raw files: sensor dust and faulty pixels (tools/roll_sensor_cal.py),
+// and the report on scanning, film and each photo (tools/roll_report.py).
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -7,28 +7,22 @@ import { spawn } from 'node:child_process';
 
 const home = os.homedir(), local = n => { const p = path.join(home, '.local', 'bin', n); return fs.existsSync(p) ? p : n; };
 const toolsDir = new URL('./tools/', import.meta.url).pathname;
-export const ENGINES = ['native', 'neon', 'astra', 'opus'];
+export const ENGINES = ['native'];
+/** Buttons of apps before 4.1 that used to ask an AI. They get our own report now. */
+const OLD = ['neon', 'astra', 'opus'];
 
 export function analysis({ cfg, rollPaths, broadcast }) {
-  const jobs = new Map(); let ai = null;
+  const jobs = new Map();
   const cached = path.join(home, '.cache', 'lr-work', 'flab', 'v', 'bin', 'python');
   const python = cfg.python || (fs.existsSync(cached) ? cached : 'python3');
-  // the question goes in through stdin, except for agy, which only takes it as an argument
-  const cmds = {
-    neon: [local('agy'), '--mode', 'plan', '--sandbox', '--disable-slash-commands', '-p'],
-    astra: [local('codex'), 'exec', '--sandbox', 'read-only', '--skip-git-repo-check', '--ephemeral', '-'],
-    opus: [local('claude'), '-p', '--model', 'opus', '--tools', '', '--strict-mcp-config', '--no-session-persistence'],
-    ...cfg.aiEngines,
-  };
-  const run = (cmd, { input, ms, cwd } = {}) => new Promise((resolve, reject) => {
-    const c = spawn(cmd[0], cmd.slice(1), { cwd, env: { ...process.env, PATH: [path.join(home, '.local', 'bin'), path.dirname(process.execPath), process.env.PATH].join(':') }, stdio: [input === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'] });
+  const run = (cmd, { ms, line } = {}) => new Promise((resolve, reject) => {
+    const c = spawn(cmd[0], cmd.slice(1), { env: { ...process.env, PATH: [path.join(home, '.local', 'bin'), path.dirname(process.execPath), process.env.PATH].join(':') }, stdio: ['ignore', 'pipe', 'pipe'] });
     let out = '', err = '', late = false;
     const timer = setTimeout(() => { late = true; c.kill('SIGTERM'); setTimeout(() => c.kill('SIGKILL'), 3000).unref(); }, ms);
-    c.stdout.on('data', d => { if (out.length < 4e6) out += d; });
+    c.stdout.on('data', d => { if (out.length < 1e6) out += d; line?.(String(d)); });
     c.stderr.on('data', d => { if (err.length < 8000) err += d; });
     c.on('error', e => { clearTimeout(timer); reject(e); });
     c.on('close', code => { clearTimeout(timer); late ? reject(Error('took too long')) : code ? reject(Error((err || out).trim().slice(-400) || 'exit ' + code)) : resolve(out.trim()); });
-    if (input !== undefined) { c.stdin.on('error', () => {}); c.stdin.end(input); }
   });
   const calFile = id => path.join(rollPaths(id).dir, 'sensorcal.json');
   /** measured with this version, on the raw files that are there now */
@@ -47,69 +41,57 @@ export function analysis({ cfg, rollPaths, broadcast }) {
     }
     return JSON.parse(fs.readFileSync(calFile(id), 'utf8'));
   }
-  /** The rolls in this album as our own code told them apart (orient.mjs, film.c), and how each was scanned. '' when they are not known yet */
-  function rolls(id, c) {
-    let seen; try { seen = JSON.parse(fs.readFileSync(path.join(rollPaths(id).dir, 'orient.json'), 'utf8')).photos || {}; } catch { return ''; }
-    const groups = new Map(), short = n => n.replace(/\.[^.]+$/, '');
-    for (const f of c.frames || []) { const k = seen[f.name]?.film; if (k === undefined || !(f.base?.[1] > 0) || !(f.mid?.[1] > 0)) continue; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(f); }
-    if (!groups.size) return '';
-    const lines = [...groups.values()].map((l, i) => {
-      // clear film of nearly all scans, a third of a stop below full
-      const peak = l.filter(f => !(f.clip > .5)).map(f => Math.max(...f.base)).sort((a, b) => a - b), top = peak[Math.floor((peak.length - 1) * .9)];
-      const room = top > 0 ? -Math.log2(top) - .33 : 0, thin = l.filter(f => !(f.clip > .5) && Math.log10(f.base[1] / f.mid[1]) < .15).map(f => short(f.name));
-      return `Roll ${i + 1}: ${short(l[0].name)} to ${short(l.at(-1).name)}, ${l.length} photo${l.length > 1 ? 's' : ''}.` + (room >= .5 ? ` Scan with about ${room.toFixed(1)} stops more light.` : room < 0 ? ' Scan with a little less light.' : ' Scan exposure is right.')
-        // when it is a large part of the roll, it says more about the film or a hidden edge than about the photos
-        + (thin.length && thin.length <= l.length / 4 ? ` Thin or blank, please check: ${thin.slice(0, 4).join(', ')}${thin.length > 4 ? ` and ${thin.length - 4} more` : ''}.` : '');
-    });
-    return `${groups.size === 1 ? 'One roll.' : groups.size + ' rolls, told apart by the film edge, contrast, scan times and roll length.'}\n\n${lines.join('\n')}`;
+  const reportFile = id => path.join(rollPaths(id).dir, 'report.json');
+  const report = id => { try { const r = JSON.parse(fs.readFileSync(reportFile(id), 'utf8')); return r.version && Array.isArray(r.rolls) ? r : null; } catch { return null; } };
+  /** Is there a report on the raw files and the rolls that are there now? */
+  function current(id) {
+    try {
+      const at = fs.statSync(reportFile(id)).mtimeMs, { rawDir, dir } = rollPaths(id), film = path.join(dir, 'orient.json');
+      return !!fresh(id) && fs.statSync(rawDir).mtimeMs <= at && (!fs.existsSync(film) || fs.statSync(film).mtimeMs <= at);
+    } catch { return false; }
   }
-  function question(c) {
-    const rows = (c.frames || []).slice(0, 80).map((f, i) => [i + 1, f.clip, ...f.base, ...f.mid].join(' ')).join('\n');
-    return `You advise a photographer who scans colour negative film with a Fujifilm X-T4 and a macro lens. All you have are these measurements; there are no files to open and no tools to use. Do not guess at anything the numbers do not show.
-
-${c.summary}
-
-One line per scan, from the raw sensor, 1 = sensor full: number, percent of clipped pixels, brightest 0.5% (near the bare film base) R G B, middle R G B.
-${rows}
-
-In at most 5 short bullets, in plain English: which scans stand out and why, whether the scanning exposure should change and by how many stops, whether the film base looks like one film or several, and what to check by hand. Refer to scans by number.`;
-  }
-  function start(id, engine) {
-    const { rawDir } = rollPaths(id);
+  let line = Promise.resolve();                          // one album at a time: it reads every raw file
+  function start(id, engine = 'native') {
+    if (OLD.includes(engine)) engine = 'native';
+    const { rawDir, dir } = rollPaths(id);
     if (!fs.existsSync(rawDir)) return { ok: false, code: 404, error: 'The originals of this roll are not on the mini PC yet.' };
     const now = jobs.get(id);
     if (now?.status === 'running') return { ok: true, code: 202, job: now };
-    if (engine !== 'native' && ai) return { ok: false, code: 429, error: 'Another review is still running. Try again in a minute.' };
-    const job = { id, engine, status: 'running', startedAt: Date.now(), finishedAt: null, summary: '', error: null };
-    const file = path.join(rollPaths(id).dir, 'analysis-job.json');
-    const save = () => { try { fs.writeFileSync(file + '.tmp', JSON.stringify(job), { mode: 0o600 }); fs.renameSync(file + '.tmp', file); } catch {} broadcast({ type: 'analyze', id, engine, status: job.status, updatedAt: Date.now() }); };
+    const job = { id, engine, status: 'running', startedAt: Date.now(), finishedAt: null, done: 0, of: 0, summary: '', error: null };
+    const file = path.join(dir, 'analysis-job.json');
+    const save = () => { try { fs.writeFileSync(file + '.tmp', JSON.stringify(job), { mode: 0o600 }); fs.renameSync(file + '.tmp', file); } catch {} broadcast({ type: 'analyze', id, engine, status: job.status, done: job.done, of: job.of, updatedAt: Date.now() }); };
     jobs.set(id, job);
-    if (engine !== 'native') ai = job;
     save();
-    (async () => {
-      let empty;
+    line = line.then(async () => {
       try {
         const cal = await native(id);
-        job.summary = [rolls(id, cal), cal.summary].filter(Boolean).join('\n\n');
-        if (engine !== 'native') {
-          empty = fs.mkdtempSync(path.join(os.tmpdir(), 'negatives-review-'));
-          const cmd = cmds[engine], text = question(cal);
-          const said = path.basename(cmd[0]) === 'agy' ? await run([...cmd, text], { ms: 240e3, cwd: empty }) : await run(cmd, { input: text, ms: 240e3, cwd: empty });
-          if (!said) throw Error('No answer came back.');
-          job.summary += '\n\n' + { neon: 'Neon', astra: 'Astra', opus: 'Opus' }[engine] + ':\n' + said.slice(0, 6000);
-        }
+        let said = Date.now();
+        await run([python, '-I', path.join(toolsDir, 'roll_report.py'), dir], { ms: 1800e3, line: t => {
+          const m = /progress (\d+) (\d+)\s*$/.exec(t);
+          if (m) { job.done = Number(m[1]); job.of = Number(m[2]); if (Date.now() - said > 3000) { said = Date.now(); save(); } }
+        } });
+        const r = report(id);
+        if (!r) throw Error('The report could not be read.');
+        job.summary = r.summary + '\n\n' + cal.summary;
         job.status = 'done';
       } catch (e) {
         job.status = 'error';
-        const why = String(e?.message || e), who = { neon: 'Neon', astra: 'Astra', opus: 'Opus' }[engine];
-        job.error = who && /authenticat|log ?in|sign ?in|unauthorized|401/i.test(why) ? `${who} is not signed in on the mini PC. Run “${path.basename(cmds[engine][0])}” there once and sign in.` : why.slice(0, 500);
+        job.error = String(e?.message || e).slice(-500);
       }
-      if (empty) fs.rmSync(empty, { recursive: true, force: true });
-      if (ai === job) ai = null;
       job.finishedAt = Date.now();
       save();
-    })();
+    });
     return { ok: true, code: 202, job };
+  }
+  /** What an app shows. A report that is missing or out of date is started at once; an old one is shown meanwhile */
+  function look(id) {
+    const { rawDir } = rollPaths(id);
+    if (!fs.existsSync(rawDir)) return { code: 404, body: { error: 'The originals of this roll are not on the mini PC yet.' } };
+    const j = status(id), r = report(id), failed = j?.status === 'error' && Date.now() - (j.finishedAt || 0) < 60e3;
+    if (!current(id) && !failed) start(id);
+    const now = jobs.get(id), running = now?.status === 'running';
+    let dust = null; try { const c = JSON.parse(fs.readFileSync(calFile(id), 'utf8')); dust = { spots: c.dust.length, worst: c.dust[0]?.drop || 0, pixels: c.hot.length, w: c.w, h: c.h, at: c.dust.slice(0, 200).map(d => [d.x, d.y, d.drop]) }; } catch {}
+    return { code: r ? 200 : failed ? 500 : 202, body: { ...(r || {}), ...(dust && { dust }), running, ...(running && { done: now.done, of: now.of }), ...(failed && { error: j.error }) } };
   }
   function status(id) {
     const live = jobs.get(id); if (live) return live;
@@ -119,5 +101,5 @@ In at most 5 short bullets, in plain English: which scans stand out and why, whe
       return j;
     } catch { return null; }
   }
-  return { start, status, calibration: id => { try { const c = JSON.parse(fs.readFileSync(calFile(id), 'utf8')); return c.version === 2 ? c : null; } catch { return null; } } };
+  return { start, status, look, calibration: id => { try { const c = JSON.parse(fs.readFileSync(calFile(id), 'utf8')); return c.version === 2 ? c : null; } catch { return null; } } };
 }
