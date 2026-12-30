@@ -29,9 +29,9 @@ static void slopes(NFTools *t, int k) {
 int nf_tools(NFTools *t, const char *s) {
   memset(t, 0, sizeof *t); t->radius = 3; t->middle = .5f;
   if (!s || !*s) return 1;
-  static const char *const one[] = {"vibrance", "vignette", "middle", "clarity", "mask", "sharp", "radius", "grain"};
-  static const float low[] = {-1, -1, 0, -1, -1, 0, 1, -1}, high[] = {1, 1, 1, 1, 1, 1, 8, 1};
-  float *const to[] = {&t->vibrance, &t->vignette, &t->middle, &t->clarity, &t->mask, &t->sharp, &t->radius, &t->grain};
+  static const char *const one[] = {"vibrance", "vignette", "middle", "clarity", "mask", "sharp", "radius", "grain", "even"};
+  static const float low[] = {-1, -1, 0, -1, -1, 0, 1, -1, 0}, high[] = {1, 1, 1, 1, 1, 1, 8, 1, 1};
+  float *const to[] = {&t->vibrance, &t->vignette, &t->middle, &t->clarity, &t->mask, &t->sharp, &t->radius, &t->grain, &t->even};
   static const char *const curve[] = {"curve", "red", "green", "blue"};
   if (s[0] != '1' || (s[1] && s[1] != ';')) goto bad;                           // a later format is left alone
   t->on = 1; s++;
@@ -69,6 +69,7 @@ static float curve(const NFTools *t, int k, float x) {
   float h = X[i + 1] - X[i], u = (x - X[i]) / h, u2 = u * u, u3 = u2 * u;
   return cl((2 * u3 - 3 * u2 + 1) * Y[i] + (u3 - 2 * u2 + u) * h * M[i] + (3 * u2 - 2 * u3) * Y[i + 1] + (u3 - u2) * h * M[i + 1], 0, 1);
 }
+float nf_curve(const NFTools *t, int k, float x) { return k >= 0 && k < 4 ? curve(t, k, x) : x; }
 static int flat(const NFTools *t, int k) { for (int i = 0; i < t->n[k]; i++) if (fabsf(t->x[k][i] - t->y[k][i]) > 1e-4f) return 0; return t->n[k] < 2 || (t->x[k][0] < 1e-4f && t->x[k][t->n[k] - 1] > .9999f); }
 
 /* ---- colour ---- */
@@ -165,10 +166,10 @@ NRFinish *nf_finish(const NFPhoto *p, const uint16_t *im, int w, int h, const fl
   const NFTools *t = &p->tools; if (!t->on || w < 1 || h < 1) return 0;
   int lit = t->vignette != 0, near = t->clarity != 0 || t->mask != 0;
   for (int i = 0; i < t->lights; i++) lit |= t->light[i].exposure != 0 || t->light[i].warmth != 0 || t->light[i].tint != 0;
-  if (!lit && !near && t->sharp == 0 && t->grain == 0) return 0;
+  if (!lit && !near && t->sharp == 0 && t->grain == 0 && t->even == 0) return 0;
   NRFinish *f = calloc(1, sizeof *f); if (!f) return 0;
   nf_bake(p, 0, f->gain, 0, 0); float stop = nf_stop(p, f->grey);
-  f->sharp = t->sharp; f->grain = t->grain; f->radius = t->radius; f->clarity = t->clarity; f->mask = t->mask; f->middle = -3.3219281f * p->pivot + L2(1 / 1.25f);
+  f->sharp = t->sharp; f->grain = t->grain; f->even = t->even; f->radius = t->radius; f->clarity = t->clarity; f->mask = t->mask; f->middle = -3.3219281f * p->pivot + L2(1 / 1.25f);
   if (near && !(f->base = im ? surroundings(im, w, h, f->gain, &f->bw, &f->bh) : 0)) f->clarity = f->mask = 0;
   if (lit) {
     int S = w > h ? w : h, W = w * 256 / S, H = h * 256 / S; if (W < 2) W = 2; if (H < 2) H = 2; float *o = f->light = malloc(sizeof(float) * 3 * W * H); if (!o) { nr_finish_free(f); return 0; } f->w = W; f->h = H;

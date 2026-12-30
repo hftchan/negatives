@@ -64,10 +64,16 @@ typedef struct {
   float *light;                                             // w * h * 3: stops of light per colour (log2)
   float *base;                                              // bw * bh * 2: a and b; a * L + b is how bright the surroundings are, with edges kept. L: log2 of the light through the film
   float gain[3], grey[3];                                   // camera colour to light; how much each colour moves for one step of grey
-  float clarity, mask, middle, sharp, grain, radius;        // radius: pixels of the full-size file
+  float clarity, mask, middle, sharp, grain, even, radius;  // radius: pixels of the full-size file
 } NRFinish;
 #define NR_FLAT .12f                                        // log2 of light between neighbours: below this only grain, above the other a contour
 #define NR_CONTOUR .50f
+/* Even grain. Printed, the grain of these films is the same from 2.5 stops under to 3 stops over the right exposure, but twice as strong at 4.3 stops
+   under and five times near clear film, where the film hardly answers to light any more (measured on flat parts of 30 scans, 5565 patches). THIN is the
+   part of it that is too much: 0 where log2 of the light through the film is below DENSE, NR_THIN at clear film */
+#define NR_THIN .8f
+#define NR_THIN_DENSE -1.318f
+#define NR_THIN_CLEAR -.256f
 #define NR_CLUMP 6.f                                        // how far apart grains lie in a 26 megapixel scan of 35 mm film, in pixels
 void nr_finish_free(NRFinish *);
 void nr_finish_part(const NRFinish *, float *rgb, int w, int h, const float place[4]);  // camera colour of a small picture, without sharpness and grain. place: left, top, right, bottom

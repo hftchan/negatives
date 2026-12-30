@@ -73,7 +73,7 @@ final class FilmLabSession {
   }
 }
 @Observable final class Model { static let shared = Model(); enum Phase: Equatable { case starting, ready, address, failed(String) }
-  var phase = Phase.starting; var rolls: [Roll] = []; var path: [Route] = []; var windows: [PlugWindow] = []; var filmLabSession: FilmLabSession? { didSet { greyPick = false; dustTool = nil } }; /* the next tap on the photo names something grey */ var greyPick = false; var toast: String?; var plugBusy = false; var progress = ""; var managing = false; var convertSet: [Photo] = []; var exporting: ExportJob?; var showSettings = false; var choosing: [Photo]?; var current: Photo? {
+  var phase = Phase.starting; var rolls: [Roll] = []; var path: [Route] = []; var windows: [PlugWindow] = []; var filmLabSession: FilmLabSession? { didSet { greyPick = false; dustTool = nil; lightAt = nil; past = [:]; next = [:] } }; /* the next tap on the photo names something grey */ var greyPick = false; var toast: String?; var plugBusy = false; var progress = ""; var managing = false; var convertSet: [Photo] = []; var exporting: ExportJob?; var showSettings = false; var choosing: [Photo]?; var current: Photo? {
     didSet { if current == nil, oldValue != nil { GPU.shared?.trim() } }
   }; var online = false; var pluginReady = false
   var engineMode: ConversionEngine = {
@@ -283,7 +283,25 @@ final class FilmLabSession {
   /// the user tapped something that should be grey
   func pickGrey(_ p: Photo, _ x: Double, _ y: Double) { guard let id = p.eid, var recipe = p.filmLab, var q = recipe.print.flatMap(FilmPrint.init(text:)) else { return }
     let session = filmLabSession, version = p.version; Task { @MainActor in do { let sample = try await engine.filmColour(id, x, y); guard filmLabSession === session, p.version == version else { return }; q.grey(at: sample); recipe.print = q.text; updateFilmLab(p, recipe: recipe); UIImpactFeedbackGenerator(style: .medium).impactOccurred() } catch { say(error.localizedDescription) } } }
-  func updateFilmLab(_ p: Photo, recipe: FilmLab.Recipe) {
+  // MARK: undo, while Film Lab is open
+  /// which dodge or burn has its dots on the photo
+  var lightAt: Int?
+  private(set) var past: [String: [FilmLab.Recipe]] = [:]
+  private(set) var next: [String: [FilmLab.Recipe]] = [:]
+  @ObservationIgnored private var lastChange: (id: String, at: TimeInterval) = ("", 0)
+  /// one step per movement of a slider: changes that follow each other quickly are one
+  private func remember(_ p: Photo, before: FilmLab.Recipe?, after: FilmLab.Recipe) {
+    guard filmLabSession != nil, let before, before != after, before.print != nil || after.print == nil else { return }
+    let now = ProcessInfo.processInfo.systemUptime, same = lastChange.id == p.id && now - lastChange.at < 0.6; lastChange = (p.id, now)
+    if same, past[p.id]?.isEmpty == false { return }
+    past[p.id, default: []].append(before); if past[p.id]!.count > 60 { past[p.id]!.removeFirst() }
+    if next[p.id] != nil { next[p.id] = nil }
+  }
+  func undoFilmLab(_ p: Photo) { guard let r = past[p.id]?.popLast(), let now = p.filmLab else { return }; next[p.id, default: []].append(now); show(p, r) }
+  func redoFilmLab(_ p: Photo) { guard let r = next[p.id]?.popLast(), let now = p.filmLab else { return }; past[p.id, default: []].append(now); show(p, r) }
+  private func show(_ p: Photo, _ r: FilmLab.Recipe) { let n = r.print.flatMap(FilmPrint.init(text:))?.tools.lights.count ?? 0; if let i = lightAt, i >= n { lightAt = nil }; lastChange = ("", 0); updateFilmLab(p, recipe: r, step: false); UISelectionFeedbackGenerator().selectionChanged() }
+  func updateFilmLab(_ p: Photo, recipe: FilmLab.Recipe, step: Bool = true) {
+    if step { remember(p, before: p.filmLab, after: recipe) }
     p.filmLab = recipe
     let dev = FilmLab.developSettings(for: recipe)
     guard !dev.keys.isEmpty else { return }

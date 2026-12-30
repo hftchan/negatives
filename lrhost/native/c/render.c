@@ -221,7 +221,10 @@ static float around(const float *L, int w, int x, int y, float r, float *contour
 /* r: how far sharpness looks, k: how far grain looks, both in pixels of this picture */
 static float fine(const NRFinish *f, const float *L, int w, int x, int y, float r, float k) {
   float g, d = 0; if (f->sharp != 0) { float h = around(L, w, x, y, r, &g); d += 2.2f * f->sharp * g * h; }
-  if (f->grain != 0) { float h = around(L, w, x, y, k, &g); d += (f->grain > 0 ? 1.2f : .95f) * f->grain * (1 - g) * h; }
+  if (f->grain != 0 || f->even != 0) {
+    float h = around(L, w, x, y, k, &g), a = (f->grain > 0 ? 1.2f : .95f) * f->grain;
+    if (f->even != 0) { float t = (L[(size_t)y * w + x] - h - NR_THIN_DENSE) / (NR_THIN_CLEAR - NR_THIN_DENSE); t = t < 0 ? 0 : t > 1 ? 1 : t; a -= f->even * NR_THIN * t * t * (3 - 2 * t); }
+    d += fmaxf(a, -.95f) * (1 - g) * h; }
   return d; }
 
 /* ---- full size: strips of rows, with reusable per-worker scratch memory (zero per-strip malloc) ---- */
@@ -240,7 +243,7 @@ static void strip(void *x, int i, int wk) { Dev *v = x; const NRDevelop *d = v->
   float *f = wb->f, *L = wb->L, *H = wb->H, *acc = wb->acc;
   if (!f || !acc || (sh && (!L || !H))) { v->bad = 1; return; }
   const NRFinish *F = v->p->fin; float *lum = 0; const int own = d->area[2] > 0 && d->area[3] > 0; const float ax = own ? d->area[0] : 0, ay = own ? d->area[1] : 0, aw = own ? d->area[2] : d->w, ah = own ? d->area[3] : d->h; int fa = 0, pad = ROOM, lw = w + 2 * ROOM + 1; float rad = 0, clump = 0;
-  if (F && (F->sharp != 0 || F->grain != 0)) {                                 // brightness of these rows and a few around them, with a margin on all sides
+  if (F && (F->sharp != 0 || F->grain != 0 || F->even != 0)) {                                 // brightness of these rows and a few around them, with a margin on all sides
     rad = F->radius * w / d->crop[2]; if (rad > ROOM - 1.5f) rad = ROOM - 1.5f; clump = NR_CLUMP * w / d->crop[2]; if (clump > ROOM - 1.5f) clump = ROOM - 1.5f; int fz = z + ROOM + 1; fa = a - ROOM;
     if (!wb->c) wb->c = malloc(sizeof(float) * 3 * w); if (!wb->l) wb->l = malloc(sizeof(float) * lw * (maxr + 2 * ROOM + 1));
     if (!wb->c || !wb->l) { v->bad = 1; return; }

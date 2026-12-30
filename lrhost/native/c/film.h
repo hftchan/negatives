@@ -25,7 +25,7 @@ typedef struct {
   int on, tone, n[4], lights;
   float x[4][NF_POINTS], y[4][NF_POINTS], slope[4][NF_POINTS];  // curves: all, red, green, blue; on the screen's own scale, 0..1
   float mix[8][3], vibrance;                                // red, orange, yellow, green, aqua, blue, purple, magenta: hue, saturation, brightness; -1..1
-  float vignette, middle, clarity, mask, sharp, radius, grain;
+  float vignette, middle, clarity, mask, sharp, radius, grain, even;
   NFLight light[NF_LIGHTS];
 } NFTools;
 int nf_tools(NFTools *t, const char *text);                 // NULL or "": none. 0: not readable, then there are none
@@ -99,6 +99,7 @@ NRFinish *nf_finish(const NFPhoto *p, const uint16_t *im, int w, int h, const fl
 /* the colour tools on one finished colour, linear sRGB. Used by nf_colour */
 void nf_print_tone(const NFPhoto *p, float o[3]);
 void nf_print_colour(const NFTools *t, int bw, float o[3]);
+float nf_curve(const NFTools *t, int which, float x);         // one curve, to draw it. 0 all, 1 red, 2 green, 3 blue
 /* density a print needs less or more: stops of the print to density over the film edge, around this photo's middle; grey: per colour, for a neutral change */
 float nf_stop(const NFPhoto *p, float grey[3]);
 #ifdef __cplusplus

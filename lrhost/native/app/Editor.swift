@@ -287,6 +287,7 @@ struct EditorView: View {
           if port.draft == nil { CropFrame(photo: p, port: port, rect: $crop, ratio: ratio, grid: grid) }
           else { GridOverlay(rect: port.place(p).at, grid: grid).allowsHitTesting(false) }
         }
+      if m.lightAt != nil && tool == .none && !bare && m.filmLabSession != nil { LightHandles(photo: p, port: port) }
       if let f = p.failed { ContentUnavailableView("Could Not Read This Photo", systemImage: "exclamationmark.triangle", description: Text(f)) } else if p.shot == nil { ProgressView() } }.clipped()
       .overlay(alignment: .bottom) { if m.plugBusy || !m.progress.isEmpty { HStack(spacing: 10) { ProgressView().controlSize(.small); Text(m.progress.isEmpty ? "Working…" : m.progress).font(.subheadline).lineLimit(1) }.padding(.horizontal, 16).padding(.vertical, 10).glass().padding(.bottom, 10) } else if bare { Text("Negative").font(.caption.weight(.semibold)).padding(.horizontal, 12).padding(.vertical, 6).glass().padding(.bottom, 10) } } }
   private func step(_ d: Int) { guard tool == .none, let p = m.current, let i = list.firstIndex(of: p), list.indices.contains(i + d) else { return }; go(list[i + d]) }

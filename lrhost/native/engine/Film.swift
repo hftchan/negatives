@@ -99,10 +99,10 @@ struct PrintTools: Equatable {
   var curves = [[Point]](repeating: PrintTools.straight, count: 4)
   /// per colour: hue, saturation, brightness
   var mix = [[Double]](repeating: [0, 0, 0], count: 8)
-  var vibrance = 0.0, vignette = 0.0, middle = 0.5, clarity = 0.0, mask = 0.0, sharp = 0.0, radius = 3.0, grain = 0.0
+  var vibrance = 0.0, vignette = 0.0, middle = 0.5, clarity = 0.0, mask = 0.0, sharp = 0.0, radius = 3.0, grain = 0.0, even = 0.0
   var lights: [Light] = []
   init() {}
-  private static let numbers: [(String, WritableKeyPath<PrintTools, Double>, Double)] = [("vibrance", \.vibrance, 0), ("vignette", \.vignette, 0), ("middle", \.middle, 0.5), ("clarity", \.clarity, 0), ("mask", \.mask, 0), ("sharp", \.sharp, 0), ("radius", \.radius, 3), ("grain", \.grain, 0)]
+  private static let numbers: [(String, WritableKeyPath<PrintTools, Double>, Double)] = [("vibrance", \.vibrance, 0), ("vignette", \.vignette, 0), ("middle", \.middle, 0.5), ("clarity", \.clarity, 0), ("mask", \.mask, 0), ("sharp", \.sharp, 0), ("radius", \.radius, 3), ("grain", \.grain, 0), ("even", \.even, 0)]
   init(text: String) {
     var t = NFTools(); guard !text.isEmpty, nf_tools(&t, text) != 0 else { return }
     for part in text.split(separator: ";").dropFirst() {
@@ -124,10 +124,14 @@ struct PrintTools: Equatable {
     for l in lights { t += ";light=\(l.kind.rawValue)," + f(l.numbers) }
     return t.isEmpty ? "" : "1" + t
   }
+  /// the curve as it is used, n heights from left to right
+  func line(_ c: Curve, _ n: Int) -> [Double] {
+    var t = NFTools(); guard nf_tools(&t, text) != 0 else { return [] }
+    return (0..<n).map { Double(nf_curve(&t, Int32(c.rawValue), Float($0) / Float(n - 1))) } }
   /// what the colour table depends on
   var colourOnly: PrintTools { var t = PrintTools(); t.tone = tone; t.curves = curves; t.mix = mix; t.vibrance = vibrance; return t }
   /// changes the light before the table: vignette, clarity, contrast mask, sharpness, grain, dodge and burn
-  var spatial: Bool { vignette != 0 || clarity != 0 || mask != 0 || sharp != 0 || grain != 0 || lights.contains { $0.exposure != 0 || $0.warmth != 0 || $0.tint != 0 } }
+  var spatial: Bool { vignette != 0 || clarity != 0 || mask != 0 || sharp != 0 || grain != 0 || even != 0 || lights.contains { $0.exposure != 0 || $0.warmth != 0 || $0.tint != 0 } }
   var colourful: Bool { colourOnly.text != (tone > 0 ? "1;tone=\(tone)" : "") }
 }
 /// the maps nf_finish makes from one photo and its tools

@@ -673,6 +673,46 @@ import SwiftUI
       let back = changed.isEmpty && p.done == wasDone && p.filmLab == nil && m.filmLabSession == nil
       return (moved && used && back, ["ms": J(Int(e)), "grey": .bool(moved), "used": .bool(used), "cancelRestores": .bool(back), "changed": .str(changed.joined(separator: " ")), "film": .str(q.film)])
     }),
+    ("Darkroom tools: on the screen as in the file, handles, undo", { [self] in
+      let p = try need(); guard let g = GPU.shared, let id = p.eid else { throw Fail("no Metal") }
+      let port = Viewport.shared, s0 = p.s, rot0 = p.rot, framing0 = p.framing
+      defer { m.cancelFilmLab(); p.s = s0; p.rot = rot0; p.framing = framing0; m.engine.prepare([id], s0); port.reset(); m.path = [.roll(p.roll)] }
+      m.path = [.roll(p.roll)]; await pause(0.8); m.edit(p); await until(30) { g.size(p.id) > 0 }
+      m.startFilmLab([p], active: p); await until(60) { !m.plugBusy && p.filmLab?.print != nil }
+      guard let r0 = p.filmLab, var q = r0.print.flatMap(FilmPrint.init(text:)) else { throw Fail("no film print; " + m.lastError) }
+      let pic = try await m.engine.small(id)
+      /// the small picture through the same C code that writes files, sharpness and grain included
+      func file(_ plan: Plan) -> [UInt8] {
+        var d = NRDevelop(); d.px = UnsafePointer(pic.p); d.w = Int32(pic.w); d.h = Int32(pic.h); d.scale = (1, 1, 1); d.crop = (0, 0, d.w, d.h); d.W = d.w; d.H = d.h
+        let k = Space.sRGB.matrix.map(Float.init); d.curve = Space.sRGB.curve; d.M = (k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7], k[8]); d.bits = 8; d.stride = 4
+        var o = [UInt8](repeating: 0, count: pic.w * pic.h * 4); _ = plan.with { w in o.withUnsafeMutableBytes { nr_develop(&d, w, $0.baseAddress!, nil) } }; return o
+      }
+      let tests: [(String, String)] = [("curve", "1;curve=0,0,0.25,0.18,0.75,0.84,1,1;red=0,0.02,1,1"), ("mixer", "1;mix=0.4,0.3,0,0,0.5,-0.2,0,0,0,-0.4,0.5,0.2,0,0,0,0.3,0.6,-0.4,0,0,0,0,0,0;vibrance=0.5"), ("lights", "1;vignette=-0.6;light=1,0.4,0.5,0.2,0.3,0.6,1,0.3,0;light=2,0.5,0,0.5,0.6,0.5,-0.8,0,0"), ("mask", "1;clarity=0.7;mask=0.6"), ("detail", "1;sharp=0.8;radius=3;grain=-0.5"), ("even", "1;even=1")]
+      var out = Obj(), good = true
+      for (name, text) in tests {
+        q.tools = PrintTools(text: text); var s = p.s; q.write(to: &s)
+        guard let h = p.shot else { throw Fail("no photo") }
+        let plan = Plan(h.profile, h.neutral, s, nil); plan.finish = plan.light(pic.p, pic.w, pic.h, [0, 0, 1, 1]); plan.finish?.across = Double(pic.w)
+        let d = diff(g.read(pic, plan, pic.w, pic.h), file(plan)), ok = d.0 < 1.0 && q.tools.text == PrintTools(text: q.tools.text).text
+        good = good && ok; out[name] = .num((Double(d.0) * 100).rounded() / 100)
+      }
+      // the tabs, a light with its dots on a turned photo, and one step back for each change
+      let first = p.filmLab?.print
+      for tab in ["Tone", "Color", "Curve", "Detail", "Local"] { NotificationCenter.default.post(name: .tool, object: tab); await shot("12-" + tab.lowercased()) }
+      let model = m
+      @MainActor func set(_ text: String) { guard var r = p.filmLab, var x = r.print.flatMap(FilmPrint.init(text:)) else { return }; x.tools = PrintTools(text: text); r.print = x.text; model.updateFilmLab(p, recipe: r) }
+      set(tests[2].1); m.lightAt = 0; await shot("12-light"); await pause(0.7)
+      set(tests[0].1); NotificationCenter.default.post(name: .tool, object: "Curve"); await shot("12-curve-set"); await pause(0.7)
+      let steps = m.past[p.id]?.count ?? 0
+      m.undoFilmLab(p); let one = p.filmLab?.print.flatMap(FilmPrint.init(text:))?.tools.lights.count == 2
+      m.undoFilmLab(p); let zero = p.filmLab?.print == first
+      m.redoFilmLab(p); let again = p.filmLab?.print.flatMap(FilmPrint.init(text:))?.tools.lights.count == 2
+      var worst = 0.0
+      for r in 0...3 { p.rot = r; p.framing = Framing(angle: 4, stretch: 6); let a = port.place(p), b = port.toPhoto(p, port.toView(p, 0.3, 0.6, a)); let ex: Double = abs(b.x - 0.3), ey: Double = abs(b.y - 0.6); worst = max(worst, max(ex, ey)) }
+      GPU.shared?.clipping = true; NotificationCenter.default.post(name: .redraw, object: nil); await shot("12-clipping"); GPU.shared?.clipping = false
+      out["steps"] = J(steps); out["undo"] = .bool(one && zero && again); out["handles"] = .num((worst * 1e6).rounded() / 1e6)
+      return (good && one && zero && again && worst < 1e-6, out)
+    }),
     ("Dust and hairs tapped away, in the preview and the file", { [self] in
       let p = try need(); guard let g = GPU.shared, let id = p.eid, let h = p.shot else { throw Fail("no Metal") }
       let port = Viewport.shared, s0 = p.s, framing0 = p.framing, rot0 = p.rot
@@ -729,7 +769,7 @@ import SwiftUI
       var q = one, best = [Int](), t = ms(), sure = [Double](); for _ in 0..<4 { guard let l = Upright.shared.look(q), let i = l.indices.max(by: { l[$0] < l[$1] }) else { throw Fail("no answer") }; best.append(i); sure.append(Double(exp(l[i]))); q = turned(q) }; t = (ms() - t) / 4
       let turns = (0..<4).allSatisfy { best[$0] == (best[0] + 4 - $0) % 4 }
       // two rolls that differ only a little in the colour of the film edge, with one bad edge
-      var scans = [NFScan](repeating: NFScan(), count: 48); for i in 0..<48 { let r = Float(pow(10, 0.05 + (i < 26 ? 0 : 0.012) + (i % 3 == 0 ? 0.001 : 0) + (i == 9 ? 0.05 : 0))); scans[i].edge.has.0 = 1; scans[i].edge.side.0 = (r, 1, 0.33) }
+      var scans = [NFScan](repeating: NFScan(), count: 48); for i in 0..<48 { let film: Double = i < 26 ? 0.05 : 0.062, wobble: Double = i % 3 == 0 ? 0.001 : 0, bad: Double = i == 9 ? 0.05 : 0; let r = Float(pow(10.0, film + wobble + bad)); scans[i].edge.has.0 = 1; scans[i].edge.side.0 = (r, 1, 0.33) }
       var roll = [Int32](repeating: 0, count: 48); let rolls = nf_rolls(scans, nil, 48, &roll), cut = roll.firstIndex(of: 1) ?? -1
       var s = FULL; let plain = no_touched(J.obj(s).lua, 0, 0); s["Exposure2012"] = .num(0.5); let bright = no_touched(J.obj(s).lua, 0, 0)
       return (turns && rolls == 2 && cut == 26 && plain == 0 && bright & 1 == 1, ["turns": .str("\(best)"), "sure": .str(sure.map { String(format: "%.2f", $0) }.joined(separator: " ")), "msEach": .num(t), "rolls": .num(Double(rolls)), "secondStarts": .num(Double(cut)), "marks": .str("\(plain) \(bright)")]) }),
