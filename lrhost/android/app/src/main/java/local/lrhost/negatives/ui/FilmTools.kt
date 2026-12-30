@@ -8,7 +8,6 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
-import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
@@ -319,35 +318,49 @@ internal fun LightsView(photo: PhotoModel, state: NegativesAppState, tools: Prin
 internal fun BoxScope.LightHandles(photo: PhotoModel, state: NegativesAppState, request: DevelopRenderer.DrawRequest) {
     val i = state.lightAt ?: return
     val l = FilmPrint.parse(photo.filmLab?.print)?.tools?.lights?.getOrNull(i) ?: return
-    var size by remember { mutableStateOf(IntSize.Zero) }
+    var view by remember { mutableStateOf(IntSize.Zero) }
     val req by rememberUpdatedState(request)
     val pw = photo.shot?.w ?: return; val ph = photo.shot?.h ?: return
-    fun at(x: Double, y: Double): Offset? = DevelopRenderer.viewPoint(req, pw, ph, size.width, size.height, x, y)?.let { Offset(it.first, it.second) }
+    fun at(x: Double, y: Double): Offset? = DevelopRenderer.viewPoint(req, pw, ph, view.width, view.height, x, y)?.let { Offset(it.first, it.second) }
     val half = with(LocalDensity.current) { 24.dp.roundToPx() }
 
     @Composable
     fun dot(x: Double, y: Double, name: String, small: Boolean, f: (PrintTools.Light, Pair<Double, Double>) -> PrintTools.Light) {
         val p = at(x, y) ?: return
         val here by rememberUpdatedState(p)
+        // What takes the touch stays where the finger came down while the dot moves: a target that moves along would measure the finger against itself
+        var hold by remember { mutableStateOf<Offset?>(null) }
+        val t = hold ?: p
         Box(
-            Modifier.offset { IntOffset(p.x.roundToInt() - half, p.y.roundToInt() - half) }.size(48.dp).semantics { contentDescription = name }
+            Modifier.offset { IntOffset(t.x.roundToInt() - half, t.y.roundToInt() - half) }.size(48.dp).semantics { contentDescription = name }
                 .pointerInput(photo.id, i, name) {
-                    var finger = Offset.Zero
-                    detectDragGestures(onDragStart = { finger = here }) { e, by ->
-                        e.consume(); finger += by
-                        val q = DevelopRenderer.photoPlace(req, pw, ph, size.width, size.height, finger.x, finger.y) ?: return@detectDragGestures
-                        val r = photo.filmLab ?: return@detectDragGestures
-                        val print = FilmPrint.parse(r.print) ?: return@detectDragGestures
-                        val old = print.tools.lights.getOrNull(i) ?: return@detectDragGestures
-                        state.updateFilmLab(photo, r.copy(print = print.with(print.tools.with(i, f(old, q))).text))
+                    awaitEachGesture {
+                        val down = awaitFirstDown(); down.consume()
+                        val from = here; var last = down.position
+                        hold = from
+                        try {
+                            while (true) {
+                                val c = awaitPointerEvent().changes.firstOrNull { it.id == down.id } ?: break
+                                c.consume()
+                                if (c.position != last) {
+                                    last = c.position
+                                    val q = DevelopRenderer.photoPlace(req, pw, ph, view.width, view.height, from.x + last.x - down.position.x, from.y + last.y - down.position.y)
+                                    val r = photo.filmLab; val print = FilmPrint.parse(r?.print); val old = print?.tools?.lights?.getOrNull(i)
+                                    if (q != null && r != null && print != null && old != null) state.updateFilmLab(photo, r.copy(print = print.with(print.tools.with(i, f(old, q))).text))
+                                }
+                                if (!c.pressed) break
+                            }
+                        } finally { hold = null }
                     }
-                },
-            contentAlignment = Alignment.Center
-        ) { Box(Modifier.size(if (small) 16.dp else 22.dp).background(Color.Black.copy(alpha = 0.55f), CircleShape).padding(1.dp).background(if (small) Color.White else FilmAmber, CircleShape)) }
+                }
+        )
+        Box(Modifier.offset { IntOffset(p.x.roundToInt() - half, p.y.roundToInt() - half) }.size(48.dp), contentAlignment = Alignment.Center) {
+            Box(Modifier.size(if (small) 16.dp else 22.dp).background(Color.Black.copy(alpha = 0.55f), CircleShape).padding(1.dp).background(if (small) Color.White else FilmAmber, CircleShape))
+        }
     }
 
-    Box(Modifier.matchParentSize().clipToBounds().onSizeChanged { size = it }) {
-        if (size.width == 0 || size.height == 0) return@Box
+    Box(Modifier.matchParentSize().clipToBounds().onSizeChanged { view = it }) {
+        if (view.width == 0 || view.height == 0) return@Box
         Canvas(Modifier.matchParentSize()) {
             val p = Path()
             if (l.kind == PrintTools.Kind.GRADIENT) { val a = at(l.x, l.y); val b = at(l.x2, l.y2); if (a != null && b != null) { p.moveTo(a.x, a.y); p.lineTo(b.x, b.y) } }
