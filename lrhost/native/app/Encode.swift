@@ -88,6 +88,8 @@ extension Model {
     let marks = DustMarks.text(st.settings)
     let zoom = (quality != 1 || st.info.period == 2) ? GPU.shared?.fullSensor(photoID, quality, marks: marks) : nil
     let plan = Plan(st.prof, st.neutral, st.settings, st.look, fine: true)
+    // Light and detail tools look at every pixel's surroundings; the processor does that, see develop()
+    guard plan.photo == nil else { return nil }
     let b = box(st.settings), c = st.info.crop.map(Double.init)
     let x0 = Int(c[0] + b[0] * c[2]), y0 = Int(c[1] + b[1] * c[3])
     let cw = max(1, min(st.info.w - x0, Int((b[2] - b[0]) * c[2])))

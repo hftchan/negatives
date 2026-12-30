@@ -146,9 +146,15 @@ func calibration(_ s: Obj) -> M3? { var m: M3 = [1, 0, 0, 0, 1, 0, 0, 0, 1], any
   return any ? m : nil }
 /// Everything the renderers need for one photo's settings
 final class Plan { let n: [Double], M: M3, e: Double, main: Table?, rgb: [Table], sat: Double, prof: Profile, plain: Bool, look: Look?, amount: Double, to: M3, from: M3
+  /// set when light or detail tools are used: they need the picture itself, see light()
+  let photo: NFPhoto?
+  var finish: Finish?
+  /// im: the whole picture, any size. b: the crop, for the vignette
+  func light(_ im: UnsafePointer<UInt16>, _ w: Int, _ h: Int, _ b: [Double]) -> Finish? { guard var p = photo else { return nil }; let c = b.map(Float.init); return nf_finish(&p, im, Int32(w), Int32(h), c).map(Finish.init) }
   init(_ p: Profile, _ neutral: [Double], _ s: Obj, _ look: Look?, fine: Bool = false) { prof = p
-    if let f = FilmPrint(settings: s), case let steps = fine ? 97 : (f.look == .accurate && !f.bw ? 49 : 33), let b = f.bake(steps) { // Film Lab 2: camera colour -> density -> one colour table. The camera profile is not used
-      let g = b.gain, one: M3 = [1, 0, 0, 0, 1, 0, 0, 0, 1]; plain = true; n = [1e6, 1e6, 1e6]; M = [g[0], 0, 0, 0, g[1], 0, 0, 0, g[2]]; e = 1; main = nil; rgb = [FilmPrint.curve, FilmPrint.curve, FilmPrint.curve]; sat = 1; self.look = Look(table: b.lut, n: steps); amount = 1; to = one; from = one; return }
+    if let f = FilmPrint(settings: s), case let steps = fine ? 97 : ((f.look == .accurate && !f.bw) || f.tools.colourful ? 49 : 33), let b = f.bake(steps) { // Film Lab 2: camera colour -> density -> one colour table. The camera profile is not used
+      let g = b.gain, one: M3 = [1, 0, 0, 0, 1, 0, 0, 0, 1]; plain = true; n = [1e6, 1e6, 1e6]; M = [g[0], 0, 0, 0, g[1], 0, 0, 0, g[2]]; e = 1; main = nil; rgb = [FilmPrint.curve, FilmPrint.curve, FilmPrint.curve]; sat = 1; self.look = Look(table: b.lut, n: steps); amount = 1; to = one; from = one; photo = f.tools.spatial ? f.photo : nil; return }
+    photo = nil
     plain = false; self.look = look; amount = s["Look"]?["Amount"].number ?? 1; let xy = whiteXY(p, neutral, s), C = p.cm(xy); var n = mv(C, xyz(xy)); let mx = n.max()!; n = n.map { $0 / mx }; let m = mul(Space.toPP, mul(adapt(xyz(xy)), inv3(C))), w = mv(m, n); self.n = n; let bal: M3 = (0..<9).map { m[$0] / w[$0 / 3] }; if let k = calibration(s) { let P = mul(Space.toPP, inv3(Space.xyz[.sRGB]!)); M = mul(mul(P, mul(k, inv3(P))), bal) } else { M = bal }
     let tc = flat(s["ToneCurvePV2012"] ?? .null)
     let M = (s["MaskGroupBasedCorrections"]?.array ?? []).filter(wholeImage)
@@ -163,8 +169,14 @@ final class Plan { let n: [Double], M: M3, e: Double, main: Table?, rgb: [Table]
   var hsv: Cube? { plain ? nil : prof.hsv }
   func with<T>(_ f: (UnsafePointer<NRPlan>) -> T) -> T { var c = NRPlan(); func put(_ a: [Double], _ k: WritableKeyPath<NRPlan, (Float, Float, Float, Float, Float, Float, Float, Float, Float)>) { let v = a.map(Float.init); c[keyPath: k] = (v[0], v[1], v[2], v[3], v[4], v[5], v[6], v[7], v[8]) }
     c.n = (Float(n[0]), Float(n[1]), Float(n[2])); put(M, \.M); c.e = Float(e); c.curve = curve.map { UnsafePointer($0.p) }; c.main = main.map { UnsafePointer($0.p) }; c.rgb = (UnsafePointer(rgb[0].p), UnsafePointer(rgb[1].p), UnsafePointer(rgb[2].p)); if let h = hsv { c.H = prof.H; c.S = prof.S; c.V = prof.V; c.srgb = prof.srgb ? 1 : 0; c.hsv = UnsafePointer(h.p) }
-    if let l = look { c.N = Int32(l.n); c.gamma = Int32(l.gamma); c.gamut = Int32(l.gamut); c.amount = Float(amount); put(to, \.to); put(from, \.from); c.lut = UnsafePointer(l.lut.p) }; c.sat = Float(sat); return withExtendedLifetime(self) { withUnsafePointer(to: &c, f) } } }
+    if let l = look { c.N = Int32(l.n); c.gamma = Int32(l.gamma); c.gamut = Int32(l.gamut); c.amount = Float(amount); put(to, \.to); put(from, \.from); c.lut = UnsafePointer(l.lut.p) }; c.sat = Float(sat); c.fin = finish.map { UnsafePointer($0.p) }; return withExtendedLifetime(self) { withUnsafePointer(to: &c, f) } } }
 /// a picture in camera colour, half-float RGBA
+/// how often each brightness occurs: 256 each for red, green, blue and brightness. low, high: how much of the picture is pure black or white in each colour, 0..1
+struct Histogram: Equatable { var bins = [Float](repeating: 0, count: 1024), low = [0.0, 0, 0], high = [0.0, 0, 0]
+  static func of(_ im: Pic, _ plan: Plan, _ b: [Double], space: Space) -> Histogram? {
+    var n = [UInt32](repeating: 0, count: 1024), c = [UInt32](repeating: 0, count: 6); let m = space.matrix.map(Float.init), crop = b.map(Float.init)
+    let all = plan.with { nr_histogram($0, im.p, Int32(im.w), Int32(im.h), crop, m, space.curve, &n, &c) }; guard all > 0 else { return nil }
+    var h = Histogram(); h.bins = n.map { Float($0) / Float(all) }; h.low = c[0..<3].map { Double($0) / Double(all) }; h.high = c[3..<6].map { Double($0) / Double(all) }; return h } }
 final class Pic { let p: UnsafeMutablePointer<UInt16>, w: Int, h: Int; init(take p: UnsafeMutablePointer<UInt16>, _ w: Int, _ h: Int) { self.p = p; self.w = w; self.h = h }; var bytes: Int { w * h * 8 }; func writeCache(to url: URL) throws {
     // The picture owns this allocation. Borrow it only for this synchronous write.
     try withExtendedLifetime(self) {
@@ -181,7 +193,9 @@ func box(_ s: Obj) -> [Double] {
 }
 /// crop, average down to fit `size`, develop, convert. stride 3 or 4 bytes per pixel
 func render(_ im: Pic, _ plan: Plan, _ b: [Double], size: (Int, Int)?, space: Space, stride: Int = 3) -> Pixels { let x0 = min(im.w - 1, Int(b[0] * Double(im.w))), y0 = min(im.h - 1, Int(b[1] * Double(im.h))), cw = max(1, Int(b[2] * Double(im.w)) - x0), ch = max(1, Int(b[3] * Double(im.h)) - y0), f = size.map { min(1, Double($0.0) / Double(cw), Double($0.1) / Double(ch)) } ?? 1, W = max(1, Int((Double(cw) * f + 0.5).rounded(.down))), H = max(1, Int((Double(ch) * f + 0.5).rounded(.down)))
-  let t = UnsafeMutablePointer<Float>.allocate(capacity: W * H * 3); defer { t.deallocate() }; nr_cut(im.p, Int32(im.w), Int32(im.h), Int32(x0), Int32(y0), Int32(cw), Int32(ch), Int32(W), Int32(H), t); plan.with { nr_render($0, t, t, W * H) }
+  let t = UnsafeMutablePointer<Float>.allocate(capacity: W * H * 3); defer { t.deallocate() }; nr_cut(im.p, Int32(im.w), Int32(im.h), Int32(x0), Int32(y0), Int32(cw), Int32(ch), Int32(W), Int32(H), t)
+  if let f = plan.finish ?? plan.light(im.p, im.w, im.h, b) { let at = [Float(x0) / Float(im.w), Float(y0) / Float(im.h), Float(x0 + cw) / Float(im.w), Float(y0 + ch) / Float(im.h)]; nr_finish_part(f.p, t, Int32(W), Int32(H), at) }
+  plan.with { nr_render($0, t, t, W * H) }
   var o = Data(count: W * H * stride); let m = space.matrix.map(Float.init); o.withUnsafeMutableBytes { nr_space(t, W * H, space == .proPhoto ? nil : m, space.curve, 8, Int32(stride), $0.baseAddress!) }; return Pixels(w: W, h: H, a: o) }
 /// Fold the plug-in's whole-picture mask into the main channel curves, so every Lightroom version shows it
 func mergeCurves(_ s: Obj) -> Obj { let M = s["MaskGroupBasedCorrections"]?.array ?? []; if M.isEmpty || !M.allSatisfy(wholeImage) || M.contains(where: { !$0["MainCurve"].isNull }) { return s }; var r = s; r["MaskGroupBasedCorrections"] = .arr([]); let ch = channels(s)

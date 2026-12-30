@@ -1,6 +1,6 @@
 // film_cli: develops the small pictures of a whole roll with Film Lab 2, all automatic. For the mini PC and the tests. One command a line on stdin, one answer a line:
 //   scan <raw>\t<scan file>\t<picture file>   measures a raw file and keeps a small picture in camera colour. "ok w h", or "error"
-//   film <n>  then n lines "<camera> <scan file>", in the order they were taken   learns the film(s). n lines "film left top right bottom <values>", then nothing; "error" lines for scans that say nothing
+//   film <n>  then n lines "<camera> <scan file>" or "<camera>@<seconds> <scan file>" (when it was scanned), in the order they were taken   learns the film(s). n lines "film left top right bottom <values>", then nothing; "error" lines for scans that say nothing
 //   draw <picture file>\t<out.ppm>\t<values>   the picture as it comes out. "ok w h"
 #include "native.h"
 #include "film.h"
@@ -21,10 +21,10 @@ static int scan(char *raw, const char *to, const char *pic) {
 }
 static int film(int n) {
   if (n < 1 || n > 5000) return 0;
-  NFScan *s = calloc((size_t)n, sizeof *s); int *cam = calloc((size_t)n * 2, sizeof(int)); NFPhoto *p = calloc((size_t)n, sizeof *p); char l[4096]; int ok = s && cam && p;
-  for (int i = 0; i < n; i++) { int at = 0; if (!fgets(l, sizeof l, stdin)) { ok = 0; break; } l[strcspn(l, "\r\n")] = 0; if (!ok) continue; if (sscanf(l, "%d %n", cam + i, &at) < 1 || !at) continue; FILE *f = fopen(l + at, "rb"); if (f) { if (fread(s + i, sizeof *s, 1, f) != 1) memset(s + i, 0, sizeof *s); fclose(f); } }
-  if (ok) { nf_film(s, cam, n, p, cam + n); for (int i = 0; i < n; i++) { double v[NF_VALUES]; nf_save(p + i, v); printf("%d %.4f %.4f %.4f %.4f", cam[n + i], s[i].edge.rect[0], s[i].edge.rect[1], s[i].edge.rect[2], s[i].edge.rect[3]); for (int k = 0; k < NF_VALUES; k++) printf(" %.6g", v[k]); printf("\n"); } }
-  free(s); free(cam); free(p); return ok;
+  NFScan *s = calloc((size_t)n, sizeof *s); int *cam = calloc((size_t)n * 2, sizeof(int)); double *when = calloc((size_t)n, sizeof *when); NFPhoto *p = calloc((size_t)n, sizeof *p); char l[4096]; int ok = s && cam && p && when;
+  for (int i = 0; i < n; i++) { int at = 0; if (!fgets(l, sizeof l, stdin)) { ok = 0; break; } l[strcspn(l, "\r\n")] = 0; if (!ok) continue; if (sscanf(l, "%d@%lf %n", cam + i, when + i, &at) < 2 || !at) { at = 0; when[i] = 0; if (sscanf(l, "%d %n", cam + i, &at) < 1 || !at) continue; } FILE *f = fopen(l + at, "rb"); if (f) { if (fread(s + i, sizeof *s, 1, f) != 1) memset(s + i, 0, sizeof *s); fclose(f); } }
+  if (ok) { nf_film_timed(s, cam, when, n, NULL, 0, p, cam + n); for (int i = 0; i < n; i++) { double v[NF_VALUES]; nf_save(p + i, v); printf("%d %.4f %.4f %.4f %.4f", cam[n + i], s[i].edge.rect[0], s[i].edge.rect[1], s[i].edge.rect[2], s[i].edge.rect[3]); for (int k = 0; k < NF_VALUES; k++) printf(" %.6g", v[k]); printf("\n"); } }
+  free(s); free(cam); free(p); free(when); return ok;
 }
 static int draw(const char *pic, const char *to, char *text) {
   double v[NF_VALUES]; int k = 0, size[2]; for (char *q = strtok(text, " "); q && k < NF_VALUES; q = strtok(NULL, " ")) v[k++] = atof(q);

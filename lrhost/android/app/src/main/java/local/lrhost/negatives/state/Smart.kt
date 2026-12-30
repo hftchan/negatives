@@ -189,19 +189,19 @@ fun NegativesAppState.study(r: RollModel) {
             val open = all.filter { !it.own && it.crop.contentEquals(WHOLE) }
             val bare = withContext(Dispatchers.IO) { open.filter { eng.filmEdge(it.src.cache) == null } }.toHashSet()
             val plain = all.any { r.seen[it.name]?.print == null }
-            val scans = ArrayList<ByteArray>(); val cameras = ArrayList<Int>(); val from = ArrayList<PhotoModel>()
+            val scans = ArrayList<ByteArray>(); val cameras = ArrayList<Int>(); val times = ArrayList<Double>(); val from = ArrayList<PhotoModel>()
             for (p in if (plain) all else all.filter { it in bare }) {
                 if (r.gone) return@launch
                 val id = p.eid ?: continue
                 try {
-                    val s = eng.scanFilm(id)
-                    scans.add(s.first); cameras.add(s.second); from.add(p)
+                    val s = eng.scanFilm(id); val t = eng.scanTime(id)
+                    scans.add(s.first); cameras.add(s.second); times.add(t); from.add(p)
                     if (p in bare && !p.own && r.seen[p.name]?.print != null) redrawThumb(p)
                 } catch (e: CancellationException) { throw e } catch (_: Throwable) { /* this one stays a plain positive */ }
             }
             if (plain && scans.isNotEmpty()) {
                 val library = if (scans.size <= 6) rolls.flatMap { q -> q.saved.values.mapNotNull { it.filmLab?.print } + q.seen.values.mapNotNull { it.print } } else emptyList()
-                val (prints, found) = withContext(Dispatchers.Default) { FilmPrint.learnRolls(scans, cameras, FilmPrint.films(library)) }
+                val (prints, found) = withContext(Dispatchers.Default) { FilmPrint.learnRolls(scans, cameras, FilmPrint.films(library), times) }
                 if (r.gone) return@launch
                 // where the mini PC already numbered some of these photos, the others join the same film
                 val number = HashMap<Int, Int>()

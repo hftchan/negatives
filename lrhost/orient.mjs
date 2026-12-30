@@ -75,7 +75,8 @@ export function orientation({ cfg, stateDir, rollsDir, rollPaths, broadcast }) {
   async function develop(id, names, news) {
     const { rawDir, thumbsDir } = rollPaths(id), r = read(id), all = names.filter(n => r.photos[n]?.scan);
     if (!all.length) return;
-    const reply = await film.ask(`film ${all.length}\n${all.map(n => `${r.photos[n].camera || 0} ${scanFile(id, n)}`).join('\n')}`, all.length);
+    for (const n of all) if (r.photos[n].time === undefined) r.photos[n].time = await scannedAt(path.join(rawDir, n));
+    const reply = await film.ask(`film ${all.length}\n${all.map(n => `${r.photos[n].camera || 0}${r.photos[n].time ? '@' + r.photos[n].time : ''} ${scanFile(id, n)}`).join('\n')}`, all.length);
     const lines = Array.isArray(reply) ? reply : [reply];
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'negatives-film-')), pic = path.join(tmp, 'a.pic'), out = path.join(tmp, 'a.ppm');
     try {
@@ -190,6 +191,16 @@ function differs(a, b) {
   return false;
 }
 
+/** When a photo was scanned, in seconds by the camera's clock. The pause while the next roll is loaded helps to tell rolls apart. 0: not known */
+async function scannedAt(file) {
+  let f;
+  try {
+    f = await fs.promises.open(file);
+    const { buffer, bytesRead } = await f.read(Buffer.alloc(131072), 0, 131072, 0), s = buffer.toString('latin1', 0, bytesRead), at = s.indexOf('Exif\0\0');
+    const d = at < 0 ? null : /(\d{4}):(\d\d):(\d\d) (\d\d):(\d\d):(\d\d)\0/.exec(s.slice(at));
+    return d ? Date.UTC(+d[1], d[2] - 1, +d[3], +d[4], +d[5], +d[6]) / 1000 : 0;
+  } catch { return 0; } finally { await f?.close(); }
+}
 /** what of the picture to show: inside the box that was found by looking and inside the film edge that was measured */
 function trim(box, edge) {
   const b = box || [0, 0, 1, 1], c = [Math.max(b[0], edge[0]), Math.max(b[1], edge[1]), Math.min(b[2], edge[2]), Math.min(b[3], edge[3])];

@@ -388,6 +388,7 @@ void nf_colour(const NFPhoto *p, const float d[3], float o[3]) {
   if (p->legacy == 1) {
     v1_nf_colour(p, d, o);
     for (int c = 0; c < 3; c++) if (!isfinite(o[c])) o[c] = 0.f;
+    if (p->tools.on) nf_print_colour(&p->tools, p->bw, o);
     return;
   }
   const NDModel *M = model(p); float X[3];
@@ -410,7 +411,8 @@ void nf_colour(const NFPhoto *p, const float d[3], float o[3]) {
 
   const int modern = !p->legacy || p->legacy == 3;
   // 3. Older recipes keep their original tone response.
-  float hi_sl = cl(p->highlights, -1.f, 1.f), sh_sl = cl(p->shadows, -1.f, 1.f);
+  const int print = !p->legacy && p->tools.tone >= 2;                           // 4.0: Shadows, Whites and Blacks act on the finished print
+  float hi_sl = cl(p->highlights, -1.f, 1.f), sh_sl = print ? 0.f : cl(p->shadows, -1.f, 1.f);
   if (hi_sl != 0.f && ev > 0.f) {
     if (!p->legacy) {
       // Bring dense negative detail into range before the paper shoulder.
@@ -432,7 +434,7 @@ void nf_colour(const NFPhoto *p, const float d[3], float o[3]) {
   }
 
   // 4. Deep-shadow anchor for negative Blacks (C-infinity logistic for smooth unbend() 33^3 LUTs) & highlight-ceiling boost for Whites
-  float bk_sl = cl(p->blacks, -1.f, 1.f), wh_sl = cl(p->whites, -1.f, 1.f);
+  float bk_sl = print ? 0.f : cl(p->blacks, -1.f, 1.f), wh_sl = print ? 0.f : cl(p->whites, -1.f, 1.f);
   if (bk_sl < 0.f) {
     float w_bk = !modern ? 1.f / (1.f + expf((ev + 1.5f) / .85f)) : 1.f / (1.f + expf((ev + 2.8f) / .55f));      // only what is nearly black; it used to pull the middle down as well
     ev += 1.10f * bk_sl * w_bk;
@@ -568,6 +570,18 @@ void nf_colour(const NFPhoto *p, const float d[3], float o[3]) {
     float v = bk > 0 ? bk + o[c] * (1.f - bk) : (o[c] + bk * (1.f - o[c]));
     o[c] = isfinite(v) ? cl(v, 0.f, 1.f) : 0.f;
   }
+  if (print) nf_print_tone(p, o);
+  if (p->tools.on) nf_print_colour(&p->tools, p->bw, o);
+}
+float nf_stop(const NFPhoto *p, float grey[3]) {
+  const NDModel *M = model(p); float mid = cl(p->pivot, .05f, 2.2f), r = cl(p->range, .1f, 10.f), e = d_to_ev(M, p->bw, mid);
+  for (int c = 0; c < 3; c++) {
+    grey[c] = 1; if (p->bw || c == 1) continue;
+    const float *a = p->axis + (c ? 3 : 0), light = p->light[c ? 1 : 0] * p->lightAmount; float lo = 0, hi = 3;
+    for (int i = 0; i < 24; i++) { float m = .5f * (lo + hi); if (bend(a, m, light) < mid) lo = m; else hi = m; }
+    float k = (bend(a, lo + .02f, light) - bend(a, fmaxf(lo - .02f, 0), light)) / (lo + .02f - fmaxf(lo - .02f, 0)); grey[c] = 1 / cl(k, .4f, 2.5f);
+  }
+  return cl(.5f * (ev_to_d(M, p->bw, e + 1 / r) - ev_to_d(M, p->bw, e - 1 / r)), .02f, .8f);
 }
 
 /* ---- ready-made styles (Audit.swift checks Cinema shadowWarmth=-0.5 compat) ---- */
@@ -597,9 +611,15 @@ static const Style STYLE[2][NF_STYLES] = {{
   {"Rich", 0, .20f, 0, -.22f, -.20f},
   {"Flat", 0, -.90f},
   {"NLP-like", 0, -.06f, 0, .30f, -.06f, 0, 0, 0, 0, 0, 0, .38f}}};
+/* Shadows, Whites and Blacks of the same styles for the tools of 4.0, fitted so that the print stays the same. Only Punchy, Rich, Hard and Film differ: their darks used to be cut off */
+static const float STYLE4[2][NF_STYLES][3] = {
+  {{0}, {0, 0, .19f}, {.05f, 0, -.65f}, {-.48f, -.50f, .98f}, {-.28f, -.16f, .40f}, {.08f, 0, .01f}, {.11f, .05f, .43f}, {.05f, 0, -.35f}, {-.04f, 0, -.75f}, {0}, {.30f, .14f, .01f}},
+  {{0}, {0, 0, .31f}, {.05f, 0, -.80f}, {-.39f, -.48f, .95f}, {-.21f, -.16f, .37f}, {.08f, 0, -.50f}, {.03f, 0, .02f}, {-.18f, 0, .46f}, {-.04f, 0, -.75f}, {0}, {.18f, .15f, .15f}}};
 const char *nf_style_name(int bw, int i) { return i < 0 || i >= NF_STYLES ? NULL : STYLE[!!bw][i].name; }
 void nf_style(NFPhoto *p, int i) { if (i < 0 || i >= NF_STYLES) return; const Style *s = &STYLE[!!p->bw][i]; float light = p->lightAmount, detail = p->detail; NFPhoto q = *p; q.contrast = q.highlights = q.shadows = q.blacks = q.warmth = q.tint = 0; memset(&q.shadowWarmth, 0, offsetof(NFPhoto, dust) - offsetof(NFPhoto, shadowWarmth)); q.lightAmount = light; q.detail = detail;
-  q.look = s->look; q.contrast = s->contrast; q.highlights = s->highlights; q.shadows = s->shadows; q.blacks = s->blacks; q.warmth = s->warmth; q.tint = s->tint; q.shadowWarmth = s->shadowWarmth; q.highlightWarmth = s->highlightWarmth; q.saturation = s->saturation; q.lookLess = s->lookLess; q.whites = s->whites; q.shadowTint = s->shadowTint; q.highlightTint = s->highlightTint; *p = q; }
+  q.look = s->look; q.contrast = s->contrast; q.highlights = s->highlights; q.shadows = s->shadows; q.blacks = s->blacks; q.warmth = s->warmth; q.tint = s->tint; q.shadowWarmth = s->shadowWarmth; q.highlightWarmth = s->highlightWarmth; q.saturation = s->saturation; q.lookLess = s->lookLess; q.whites = s->whites; q.shadowTint = s->shadowTint; q.highlightTint = s->highlightTint;
+  if (!q.legacy) { const float *t = STYLE4[!!p->bw][i]; q.shadows = t[0]; q.whites = t[1]; q.blacks = t[2]; q.tools.tone = 2; if (!q.tools.on) { q.tools.on = 1; q.tools.radius = 3; q.tools.middle = .5f; } }
+  *p = q; }
 void nf_renew(NFPhoto *p) {
   if (!p->legacy) return;
   if (p->legacy == 3) { p->legacy = 0; return; }
@@ -608,7 +628,7 @@ void nf_renew(NFPhoto *p) {
 }
 int nf_match(NFPhoto *p, const NFPhoto *from) {
   NFPhoto q = *from; if (p->legacy && !q.legacy) nf_renew(p); else if (q.legacy && !p->legacy) nf_renew(&q);
-  q.dust = p->dust; q.fringe = p->fringe; q.chroma = p->chroma; q.grain = p->grain;
+  q.tools = p->tools; q.dust = p->dust; q.fringe = p->fringe; q.chroma = p->chroma; q.grain = p->grain;
   int same = p->legacy == q.legacy && p->model == q.model && !memcmp(p->axis, q.axis, sizeof p->axis); memcpy(q.rim, p->rim, sizeof q.rim); memcpy(q.axis, p->axis, sizeof q.axis); q.model = p->model;
   if (!same) { q.legacy = p->legacy; q.light[0] = p->light[0]; q.light[1] = p->light[1]; q.pivot = p->pivot; q.range = p->range; } *p = q; return same; }
 int nf_load(const double *v, int n, NFPhoto *p) {
@@ -733,7 +753,8 @@ static void one_film(const NFScan *s, int cam, int n, const NFPhoto *known, int 
   free(e); free(g); free(l);
 }
 int nf_film(const NFScan *s, const int *cam, int n, NFPhoto *out, int *film) { return nf_film_known(s, cam, n, NULL, 0, out, film); }
-int nf_film_known(const NFScan *s, const int *cam, int n, const NFPhoto *known, int nk, NFPhoto *out, int *film) {
+int nf_film_known(const NFScan *s, const int *cam, int n, const NFPhoto *known, int nk, NFPhoto *out, int *film) { return nf_film_timed(s, cam, NULL, n, known, nk, out, film); }
+int nf_film_timed(const NFScan *s, const int *cam, const double *when, int n, const NFPhoto *known, int nk, NFPhoto *out, int *film) {
   float *t = calloc((size_t)n * 2 + 2, sizeof(float)); char *ok = calloc((size_t)n + 1, 1); if (!t || !ok) { free(t); free(ok); return 0; } int films = 0;
   memset(out, 0, sizeof *out * n); for (int i = 0; i < n; i++) { ok[i] = (char)mask(&s[i].edge, t + 2 * i); out[i].range = 1; }
   NFPhoto family; int *cut = malloc(sizeof(int) * (n + 1)); float *v = malloc(sizeof(float) * (n + 1)); if (!cut || !v) { free(t); free(ok); free(cut); free(v); return 0; }
@@ -751,7 +772,7 @@ int nf_film_known(const NFScan *s, const int *cam, int n, const NFPhoto *known, 
     int *part = malloc(sizeof(int)*(end-a));
     if (part) {
       for (int i=0;i<m;i++) for (int j=cut[i];j<cut[i+1];j++) part[j-a]=i;
-      nf_rolls(s+a,part,end-a,part);
+      nf_rolls_timed(s+a,part,when ? when+a : NULL,end-a,part);
     }
     for (int i=0;i<m;i++) for (int start=cut[i], whole=1; start<cut[i+1];) {
       int stop=start+1, first=start==cut[i];
@@ -778,79 +799,58 @@ enum { ROLL_LEAST = 10, ROLL_MOST = 250 };
 #define ROLL_STEP .008f
 #define ROLL_NOISE .003f
 static int by_float(const void *a, const void *b) { float x = *(const float *)a, y = *(const float *)b; return (x > y) - (x < y); }
-static float middle(const float *t, int a, int b, float *v) { int n = b - a; for (int i = 0; i < n; i++) v[i] = t[2 * (a + i)]; qsort(v, (size_t)n, sizeof *v, by_float); return n & 1 ? v[n / 2] : .5f * (v[n / 2 - 1] + v[n / 2]); }
-/* t: red and blue of the film edge for m photos. cut gets the first photo of each roll and m after the last; gives the number of rolls */
-// Red and blue response relative to green over the useful part of the
-// characteristic curve. Reject underexposed/flat frames. A change of scene
-// alone cannot force a split: a persistent base shift is required as well.
-static int response(const NFScan *s, const int *at, int a, int b, float out[2]) {
-  float span[2][16]; int n=0;
-  for (int i=a;i<b && n<16;i++) {
-    float v[3][NF_GRID], d[3]; int count=0;
-    const NFScan *p=s+at[i];
-    for (int j=0;j<NF_GRID;j++) {
-      const float *g=p->grid+3*j;
-      float y=g[1]+log10f(fmaxf(p->edge.rim[1],1e-8f));
-      if (!(y>.05f && y<1.5f && isfinite(g[0]) && isfinite(g[2]))) continue;
-      for (int c=0;c<3;c++) v[c][count]=g[c];
-      count++;
-    }
-    if (count<100) continue;
-    for (int c=0;c<3;c++) {
-      qsort(v[c],count,sizeof(float),by_float);
-      d[c]=v[c][count*85/100]-v[c][count*15/100];
-    }
-    if (d[1]<.12f) continue;
-    for (int c=0;c<2;c++) span[c][n]=d[2*c]/d[1];
-    n++;
-  }
-  if (n<8) return 0;
-  for (int c=0;c<2;c++) out[c]=pct(span[c],n,.5f);
-  return 1;
-}
-static int roll_cuts(const NFScan *s, const int *atFrame, const float *t, int m, int *cut) {
+/* Where one roll ends and the next begins, from everything that is known at once (dynamic programming over all possible sets of cuts):
+   - the colour of the clear film edge, red and blue against green, which differs from film to film and from batch to batch;
+   - how contrasty red and blue are against green in the picture, which differs from emulsion to emulsion;
+   - the pause before each scan: loading the next roll takes longer than moving to the next photo;
+   - how many photos fit on a roll.
+   Each photo costs what it differs from the middle of its roll, never more than a fixed amount, so a few odd photos cannot make a roll. Each cut costs something too,
+   and less where a long pause speaks for it */
+#ifndef RC_COST
+#define RC_COST 50.f
+#define RC_PAUSE 30.f
+#define RC_LONG 70.f
+#define RC_SLOPE .55f
+#endif
+enum { ROLL_FULL = 41 };                                        // 36 and a few more; some cameras and hand loading give 40
+static float roll_long(int k) { return k <= ROLL_FULL ? 0 : RC_LONG * (fminf((k - ROLL_FULL) / 8.f, 1) + fmaxf(k - 2 * ROLL_FULL, 0) / 38.f); }
+static int slopes(const NFScan *p, float out[2]) {               // red and blue contrast against green of one photo
+  static _Thread_local float v[3][NF_GRID]; float d[3]; int n = 0;
+  for (int j = 0; j < NF_GRID; j++) { const float *g = p->grid + 3 * j; float y = g[1] + log10f(fmaxf(p->edge.rim[1], 1e-8f)); if (!(y > .05f && y < 1.5f && isfinite(g[0]) && isfinite(g[2]))) continue; for (int c = 0; c < 3; c++) v[c][n] = g[c]; n++; }
+  if (n < 100) return 0;
+  for (int c = 0; c < 3; c++) { qsort(v[c], n, sizeof(float), by_float); d[c] = v[c][n * 85 / 100] - v[c][n * 15 / 100]; }
+  if (d[1] < .12f) return 0;
+  out[0] = d[0] / d[1]; out[1] = d[2] / d[1]; return 1; }
+/* t: red and blue of the film edge for m photos. pause: seconds before each, or NULL. cut gets the first photo of each roll and m after the last; gives the number of rolls */
+static int roll_cuts(const NFScan *s, const int *at, const float *t, const float *pause, int m, int *cut) {
   cut[0] = 0; cut[1] = m; if (m < 2 * ROLL_LEAST) return 1;
-  float *best = malloc(sizeof(float) * (m + 1)), *v = malloc(sizeof(float) * 2 * (m + 1)); int *from = malloc(sizeof(int) * (m + 1)), k = 1; if (!best || !v || !from) { free(best); free(v); free(from); return 1; }
-  float noise[2]; for (int c = 0; c < 2; c++) { for (int i = 0; i + 1 < m; i++) v[i] = fabsf(t[2 * i + 2 + c] - t[2 * i + c]); noise[c] = fmaxf(ROLL_NOISE, 1.05f * pct(v, m - 1, .5f)); }
-  for (int b = 0; b <= m; b++) { best[b] = b ? 1e30f : -ROLL_COST; from[b] = 0; }
-  for (int a = 0; a + ROLL_LEAST <= m; a++) { if (best[a] > 1e29f) continue; int n = 0; float *s[2] = {v, v + m + 1};
-    for (int b = a; b < m && n < ROLL_MOST; b++) { for (int c = 0; c < 2; c++) { float x = t[2 * b + c]; int i = n; while (i > 0 && s[c][i - 1] > x) { s[c][i] = s[c][i - 1]; i--; } s[c][i] = x; } n++;
-      if (n < ROLL_LEAST) continue; float q[2], sum = best[a] + ROLL_COST; for (int c = 0; c < 2; c++) q[c] = n & 1 ? s[c][n / 2] : .5f * (s[c][n / 2 - 1] + s[c][n / 2]);
-      for (int i = a; i <= b && sum < best[b + 1]; i++) { float x = (t[2 * i] - q[0]) / noise[0], y = (t[2 * i + 1] - q[1]) / noise[1]; sum += fminf(x * x, 9) + fminf(y * y, 9); }
+  float *x = malloc(sizeof(float) * 4 * m), *best = malloc(sizeof(float) * (m + 1)), *v = malloc(sizeof(float) * 5 * (m + 1)), *cost = malloc(sizeof(float) * (m + 1)); int *from = malloc(sizeof(int) * (m + 1)), k = 1;
+  if (!x || !best || !v || !cost || !from) { free(x); free(best); free(v); free(cost); free(from); return 1; }
+  float noise[4], use[4] = {1, 1, RC_SLOPE, RC_SLOPE};
+  for (int i = 0; i < m; i++) { x[4 * i] = t[2 * i]; x[4 * i + 1] = t[2 * i + 1]; if (!slopes(s + at[i], x + 4 * i + 2)) x[4 * i + 2] = x[4 * i + 3] = NAN; }
+  for (int c = 0; c < 4; c++) { int n = 0; for (int i = 0; i + 1 < m; i++) { float d = fabsf(x[4 * i + 4 + c] - x[4 * i + c]); if (d == d) v[n++] = d; } noise[c] = fmaxf(c < 2 ? ROLL_NOISE : .03f, 1.05f * pct(v, n, .5f)); }
+  float usual = 0; if (pause) { int n = 0; for (int i = 1; i < m; i++) if (pause[i] > 0) v[n++] = pause[i]; if (n > 7) usual = fmaxf(pct(v, n, .5f), 4); }
+  for (int i = 0; i <= m; i++) cost[i] = RC_COST - (usual > 0 && i > 0 && i < m && pause[i] > 0 ? RC_PAUSE * cl((log2f(pause[i] / usual) - 1.f) / 2.2f, 0, 1) : 0);
+  for (int b = 0; b <= m; b++) { best[b] = b ? 1e30f : -cost[0]; from[b] = 0; }
+  for (int a = 0; a + ROLL_LEAST <= m; a++) { if (best[a] > 1e29f) continue; int n[4] = {0}; float *o[4] = {v, v + m + 1, v + 2 * (m + 1), v + 3 * (m + 1)};
+    for (int b = a; b < m && b - a < ROLL_MOST; b++) { for (int c = 0; c < 4; c++) { float z = x[4 * b + c]; if (z != z) continue; int i = n[c]; while (i > 0 && o[c][i - 1] > z) { o[c][i] = o[c][i - 1]; i--; } o[c][i] = z; n[c]++; }
+      int len = b - a + 1; if (len < ROLL_LEAST) continue; float q[4], sum = best[a] + cost[a] + roll_long(at[b] - at[a] + 1); for (int c = 0; c < 4; c++) q[c] = !n[c] ? 0 : n[c] & 1 ? o[c][n[c] / 2] : .5f * (o[c][n[c] / 2 - 1] + o[c][n[c] / 2]);
+      for (int i = a; i <= b && sum < best[b + 1]; i++) for (int c = 0; c < 4; c++) { float z = (x[4 * i + c] - q[c]) / noise[c]; if (z == z) sum += use[c] * fminf(z * z, 9); }
       if (sum < best[b + 1]) { best[b + 1] = sum; from[b + 1] = a; } } }
   k = 0; for (int b = m; b > 0; b = from[b]) k++;
   { int i = k; cut[k] = m; for (int b = m; b > 0; b = from[b]) cut[--i] = from[b]; }
-  // Consider every candidate independently. After a merge the adjacent
-  // medians and curve evidence can change, so reassess the remaining cuts.
-  while (k > 1) {
-    float low = ROLL_STEP;
-    int at = 0;
-    for (int i = 1; i < k; i++) {
-      int a = cut[i-1], x = cut[i], b = cut[i+1];
-      float d = 0;
-      for (int c = 0; c < 2; c++)
-        d = fmaxf(d, fabsf(middle(t+c, a, x, v) - middle(t+c, x, b, v)));
-      if (d >= low) continue;
-      float left[2], right[2];
-      if (d >= .005f && response(s, atFrame, x-16 > a ? x-16 : a, x, left) &&
-          response(s, atFrame, x, x+16 < b ? x+16 : b, right) &&
-          hypotf(left[0]-right[0], left[1]-right[1]) > .09f) continue;
-      low = d;
-      at = i;
-    }
-    if (!at) break;
-    memmove(cut + at, cut + at + 1, sizeof(int) * (size_t)(k - at));
-    k--;
-  }
-  free(best); free(v); free(from); return k;
+  free(x); free(best); free(v); free(cost); free(from); return k;
 }
-int nf_rolls(const NFScan *s, const int *film, int n, int *roll) {
+int nf_rolls(const NFScan *s, const int *film, int n, int *roll) { return nf_rolls_timed(s, film, NULL, n, roll); }
+int nf_rolls_timed(const NFScan *s, const int *film, const double *when, int n, int *roll) {
   if (n < 1) return 0;
   float *t = malloc(sizeof(float) * 2 * (n + 1)); int *at = malloc(sizeof(int) * (n + 1)), *cut = malloc(sizeof(int) * (n + 2)), rolls = 0; if (!t || !at || !cut) { free(t); free(at); free(cut); for (int i = 0; i < n; i++) roll[i] = film ? film[i] : 0; return film ? film[n - 1] + 1 : 1; }
   for (int a = 0; a < n;) { int end = a + 1, m = 0; while (end < n && (!film || film[end] == film[a])) end++;
     for (int i = a; i < end; i++) if (mask(&s[i].edge, t + 2 * m) && isfinite(t[2 * m]) && isfinite(t[2 * m + 1])) at[m++] = i;
-    int k = m ? roll_cuts(s, at, t, m, cut) : 1, c = 0; for (int i = a; i < end; i++) { while (c + 1 < k && i >= at[cut[c + 1]]) c++; roll[i] = rolls + c; }
-    rolls += k; a = end; }
+    // the longest pause since the photo before, also over photos without a film edge
+    float *pause = when && m ? calloc((size_t)m, sizeof(float)) : NULL; if (pause) for (int i = 1; i < m; i++) for (int j = at[i - 1] + 1; j <= at[i]; j++) if (when[j] > 0 && when[j - 1] > 0) pause[i] = fmaxf(pause[i], (float)(when[j] - when[j - 1]));
+    int k = m ? roll_cuts(s, at, t, pause, m, cut) : 1, c = 0; for (int i = a; i < end; i++) { while (c + 1 < k && i >= at[cut[c + 1]]) c++; roll[i] = rolls + c; }
+    free(pause); rolls += k; a = end; }
   free(t); free(at); free(cut); return rolls;
 }
 static float encd(float x) { return x <= .0031308f ? 12.92f * x : 1.055f * powf(x, 1 / 2.4f) - .055f; }

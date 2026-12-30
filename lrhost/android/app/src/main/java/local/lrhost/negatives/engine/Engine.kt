@@ -840,6 +840,9 @@ class NativeEngine(
         return Pair(s, st.info.filmCamera)
     }
 
+    /** When the photo was scanned, in seconds by the camera's clock; 0 when the file does not say. */
+    suspend fun scanTime(id: Int): Double = photoState(id).info.time.toDouble().coerceAtLeast(0.0)
+
     /** The average camera colour at a tapped spot (0..1 of the uncropped picture). */
     suspend fun filmColour(id: Int, x: Double, y: Double): DoubleArray {
         val m = small(id)

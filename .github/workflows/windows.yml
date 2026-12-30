@@ -47,6 +47,7 @@ jobs:
           C=lrhost/native/c
           CFLAGS="-O3 -mavx2 -mfma -DNDEBUG -I$C -I/ucrt64/include -I/ucrt64/include/libraw -DHAVE_TIFF -DLIBRAW_NODLL -Wno-unused-function -Wno-deprecated-declarations"
           clang $CFLAGS -std=gnu11 -ffp-contract=fast -c "$C/film.c" -o dist/film.o
+          clang $CFLAGS -std=gnu11 -ffp-contract=fast -c "$C/tools.c" -o dist/tools.o
           clang $CFLAGS -std=c99 -Wall -Wextra -Werror -c "$C/optics.c" -o dist/optics.o
           clang $CFLAGS -std=gnu11 -ffp-contract=fast -c "$C/xfilm.c" -o dist/xfilm.o
           clang $CFLAGS -std=gnu11 -ffp-contract=fast -c "$C/render.c" -o dist/render.o

@@ -158,13 +158,13 @@ class FilmPrint private constructor(private val v: DoubleArray) {
             .groupBy { it.v.slice(4..9) }.values.filter { it.size >= 8 }.map { it.first() }
 
         /** Learn the film from these scans, in the order they were taken, and make a print of each. known: films learned before, for when there are only a few photos now. */
-        fun learn(scans: List<ByteArray>, cameras: List<Int>, known: List<FilmPrint> = emptyList()): List<FilmPrint> = learnRolls(scans, cameras, known).first
+        fun learn(scans: List<ByteArray>, cameras: List<Int>, known: List<FilmPrint> = emptyList(), times: List<Double> = emptyList()): List<FilmPrint> = learnRolls(scans, cameras, known, times).first
 
-        /** The same, and which roll of film each photo is on: 0, 1, 2… */
-        fun learnRolls(scans: List<ByteArray>, cameras: List<Int>, known: List<FilmPrint> = emptyList()): Pair<List<FilmPrint>, IntArray> {
+        /** The same, and which roll of film each photo is on: 0, 1, 2… times: when each was scanned, in seconds, 0 for not known: a pause while the next roll is loaded helps to tell rolls apart. */
+        fun learnRolls(scans: List<ByteArray>, cameras: List<Int>, known: List<FilmPrint> = emptyList(), times: List<Double> = emptyList()): Pair<List<FilmPrint>, IntArray> {
             val old = if (known.isEmpty()) null else DoubleArray(known.size * VALUES) { known[it / VALUES].v[it % VALUES] }
             val rolls = IntArray(scans.size)
-            val a = NativeBridge.nativeFilmLearn(scans.toTypedArray(), cameras.toIntArray(), old, rolls) ?: error("The film could not be measured")
+            val a = NativeBridge.nativeFilmLearn(scans.toTypedArray(), cameras.toIntArray(), old, rolls, times.takeIf { it.size == scans.size }?.toDoubleArray()) ?: error("The film could not be measured")
             return Pair(scans.indices.map { FilmPrint(a.copyOfRange(it * VALUES, (it + 1) * VALUES)) }, rolls)
         }
 

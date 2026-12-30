@@ -194,9 +194,39 @@ static inline void space(const float *a, const float *M, int curve, float *o) { 
 static inline void store(const float *v, int bits, int stride, void *out, size_t i) { if (bits == 8) { uint8_t *o = (uint8_t *)out + i * stride; for (int c = 0; c < 3; c++) o[c] = (uint8_t)(cl(v[c]) * 255.f + .5f); if (stride == 4) o[3] = 255; } else { uint16_t *o = (uint16_t *)out + i * stride; for (int c = 0; c < 3; c++) o[c] = (uint16_t)(cl(v[c]) * 65535.f + .5f); if (stride == 4) o[3] = 65535; } }
 void nr_space(const float *in, size_t n, const float M[9], int curve, int bits, int stride, void *out) { pthread_once(&once, init); float v[3]; for (size_t i = 0; i < n; i++) { space(in + 3 * i, M, curve, v); store(v, bits, stride, out, i); } }
 
+/* ---- the light and detail tools (NRFinish, tools.c). The same sums are in the screen's shaders: GPU.swift and DevelopRenderer.kt ---- */
+static inline float lg(const NRFinish *f, const float *c) { float v = .3f * f->gain[0] * c[0] + .6f * f->gain[1] * c[1] + .1f * f->gain[2] * c[2]; return log2f(v > 1e-4f ? v : 1e-4f); }
+static inline void look(const float *t, int w, int h, int n, float u, float v, float *o) {   // between the four nearest places of a map
+  float x = u * w - .5f, y = v * h - .5f; x = x < 0 ? 0 : x > w - 1 ? w - 1 : x; y = y < 0 ? 0 : y > h - 1 ? h - 1 : y; int i = (int)x, j = (int)y, a = i + 1 < w, b = j + 1 < h; x -= i; y -= j;
+  const float *p = t + ((size_t)j * w + i) * n, *q = p + (b ? (size_t)w * n : 0); for (int c = 0; c < n; c++) o[c] = (p[c] * (1 - x) + p[c + (a ? n : 0)] * x) * (1 - y) + (q[c] * (1 - x) + q[c + (a ? n : 0)] * x) * y; }
+/* hf: what sharpness and grain add. L: lg of this pixel, already known */
+static inline void shine(const NRFinish *f, float u, float v, float L, float hf, float *c) {
+  float d = hf, l[3] = {0, 0, 0};
+  if (f->base) { float ab[2]; look(f->base, f->bw, f->bh, 2, u, v, ab); float B = ab[0] * L + ab[1], e = L - B; d += (f->clarity > 0 ? .8f : .65f) * f->clarity * e / (1 + fabsf(e) * .8f) - .5f * f->mask * (B - f->middle); }
+  if (f->light) look(f->light, f->w, f->h, 3, u, v, l);
+  for (int k = 0; k < 3; k++) c[k] *= exp2f(l[k] + d * f->grey[k]); }
+void nr_finish_part(const NRFinish *f, float *o, int w, int h, const float p[4]) { if (!f || (!f->light && !f->base)) return;
+  for (int y = 0; y < h; y++) for (int x = 0; x < w; x++, o += 3) shine(f, p[0] + (p[2] - p[0]) * (x + .5f) / w, p[1] + (p[3] - p[1]) * (y + .5f) / h, lg(f, o), 0, o); }
+/* Sharpness and grain. The fine part of the picture is what differs from the pixels around it, at two distances. Where it follows a contour it is
+   detail (sharpness); elsewhere it is the grain of the film (grain) */
+static inline float tap(const float *L, int w, float x, float y) { int i = (int)x, j = (int)y; float a = x - i, b = y - j; const float *p = L + (size_t)j * w + i; return (p[0] * (1 - a) + p[1] * a) * (1 - b) + (p[w] * (1 - a) + p[w + 1] * a) * b; }
+static float around(const float *L, int w, int x, int y, float r, float *contour) {
+  const float *at = L + (size_t)y * w + x; float c = *at, v[3][3], s = 0;
+  if (r >= 2) { int a = (int)(r + .5f), b = (int)(r * .5f + .5f);               // whole pixels are close enough here, and quicker
+    for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) { v[j + 1][i + 1] = at[(ptrdiff_t)j * a * w + i * a]; s += (i ? 1 : 2) * (j ? 1 : 2) * (v[j + 1][i + 1] + at[(ptrdiff_t)j * b * w + i * b]); } }
+  else
+  for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) { v[j + 1][i + 1] = tap(L, w, x + i * r, y + j * r); s += (i ? 1 : 2) * (j ? 1 : 2) * (v[j + 1][i + 1] + (i || j ? tap(L, w, x + i * r * .5f, y + j * r * .5f) : c)); }
+  float hf = c - s / 32, gx = (v[0][2] + v[1][2] + v[2][2] - v[0][0] - v[1][0] - v[2][0]) / 3, gy = (v[2][0] + v[2][1] + v[2][2] - v[0][0] - v[0][1] - v[0][2]) / 3, g = (sqrtf(gx * gx + gy * gy) - NR_FLAT) / (NR_CONTOUR - NR_FLAT);
+  g = g < 0 ? 0 : g > 1 ? 1 : g; *contour = g * g * (3 - 2 * g); return hf / (1 + fabsf(hf) * 1.6f); }
+/* r: how far sharpness looks, k: how far grain looks, both in pixels of this picture */
+static float fine(const NRFinish *f, const float *L, int w, int x, int y, float r, float k) {
+  float g, d = 0; if (f->sharp != 0) { float h = around(L, w, x, y, r, &g); d += 2.2f * f->sharp * g * h; }
+  if (f->grain != 0) { float h = around(L, w, x, y, k, &g); d += (f->grain > 0 ? 1.2f : .95f) * f->grain * (1 - g) * h; }
+  return d; }
+
 /* ---- full size: strips of rows, with reusable per-worker scratch memory (zero per-strip malloc) ---- */
-enum { STRIP = 48, EDGE = 3 };
-typedef struct { float *f, *L, *H, *acc; } WBuf;
+enum { STRIP = 48, EDGE = 3, ROOM = 10 };
+typedef struct { float *f, *L, *H, *acc, *c, *l; } WBuf;
 typedef struct { const NRDevelop *d; const NRPlan *p; void *out; volatile float *done; int w, h, strips; atomic_int ready, bad; float g[EDGE + 1]; WBuf wb[16]; } Dev;
 /* one row of the unturned result in camera colour. Fractional edges are weighted, so any size is exact */
 static void row(const Dev *v, int y, float *o, float *acc) { const NRDevelop *d = v->d; int cw = d->crop[2], ch = d->crop[3], w = v->w; const float *s = d->scale;
@@ -209,7 +239,15 @@ static void strip(void *x, int i, int wk) { Dev *v = x; const NRDevelop *d = v->
   if (!wb->f) { wb->f = malloc(sizeof(float) * 3 * w * maxr); wb->acc = malloc(sizeof(float) * 3 * w); if (sh) { wb->L = malloc(sizeof(float) * w * maxr); wb->H = malloc(sizeof(float) * w * maxr); } }
   float *f = wb->f, *L = wb->L, *H = wb->H, *acc = wb->acc;
   if (!f || !acc || (sh && (!L || !H))) { v->bad = 1; return; }
-  for (int y = a; y < z; y++) { float *r = f + (size_t)3 * w * (y - a); row(v, y, r, acc); for (int k = 0; k < w; k++) { float t[3]; one(v->p, r + 3 * k, t); space(t, d->M, d->curve, r + 3 * k); } }
+  const NRFinish *F = v->p->fin; float *lum = 0; const int own = d->area[2] > 0 && d->area[3] > 0; const float ax = own ? d->area[0] : 0, ay = own ? d->area[1] : 0, aw = own ? d->area[2] : d->w, ah = own ? d->area[3] : d->h; int fa = 0, pad = ROOM, lw = w + 2 * ROOM + 1; float rad = 0, clump = 0;
+  if (F && (F->sharp != 0 || F->grain != 0)) {                                 // brightness of these rows and a few around them, with a margin on all sides
+    rad = F->radius * w / d->crop[2]; if (rad > ROOM - 1.5f) rad = ROOM - 1.5f; clump = NR_CLUMP * w / d->crop[2]; if (clump > ROOM - 1.5f) clump = ROOM - 1.5f; int fz = z + ROOM + 1; fa = a - ROOM;
+    if (!wb->c) wb->c = malloc(sizeof(float) * 3 * w); if (!wb->l) wb->l = malloc(sizeof(float) * lw * (maxr + 2 * ROOM + 1));
+    if (!wb->c || !wb->l) { v->bad = 1; return; }
+    lum = wb->l; for (int y = fa; y < fz; y++) { float *l = lum + (size_t)lw * (y - fa); int q = y < 0 ? 0 : y >= h ? h - 1 : y; if (q != y && y > fa && y >= h) { memcpy(l, l - lw, sizeof(float) * lw); continue; } row(v, q, wb->c, acc); for (int k = 0; k < w; k++) l[k + pad] = lg(F, wb->c + 3 * k); for (int k = 0; k < pad; k++) l[k] = l[pad]; for (int k = w + pad; k < lw; k++) l[k] = l[w + pad - 1]; } }
+  for (int y = a; y < z; y++) { float *r = f + (size_t)3 * w * (y - a); row(v, y, r, acc);
+    if (F) for (int k = 0; k < w; k++) shine(F, (d->crop[0] - ax + (k + .5f) * d->crop[2] / w) / aw, (d->crop[1] - ay + (y + .5f) * d->crop[3] / h) / ah, lum ? lum[(size_t)lw * (y - fa) + k + pad] : lg(F, r + 3 * k), lum ? fine(F, lum, lw, k + pad, y - fa, rad, clump) : 0, r + 3 * k);
+    for (int k = 0; k < w; k++) { float t[3]; one(v->p, r + 3 * k, t); space(t, d->M, d->curve, r + 3 * k); } }
   if (sh) { const float *g = v->g; for (size_t k = 0; k < (size_t)w * rows; k++) L[k] = .25f * f[3 * k] + .6f * f[3 * k + 1] + .15f * f[3 * k + 2];
     for (int y = 0; y < rows; y++) { const float *l = L + (size_t)w * y; float *o = H + (size_t)w * y;
       for (int k = 0; k < EDGE && k < w; k++) { float s = g[0] * l[k]; for (int e = 1; e <= EDGE; e++) s += g[e] * (l[k - e < 0 ? 0 : k - e] + l[k + e >= w ? w - 1 : k + e]); o[k] = s; }
@@ -219,7 +257,19 @@ static void strip(void *x, int i, int wk) { Dev *v = x; const NRDevelop *d = v->
         float q = L[(size_t)w * m + k] - s, lim = .12f; q = d->sharpen * (q > lim ? lim : q < -lim ? -lim : q); for (int c = 0; c < 3; c++) t[c] = cl(t[c] + q); }
       size_t at; switch (d->rot & 3) { case 0: at = (size_t)y * w + k; break; case 1: at = (size_t)k * h + (h - 1 - y); break; case 2: at = (size_t)(h - 1 - y) * w + (w - 1 - k); break; default: at = (size_t)(w - 1 - k) * h + y; } store(t, d->bits, d->stride, v->out, at); } }
   if (v->done) *v->done = (float)(atomic_fetch_add(&v->ready, 1) + 1) / v->strips; }
-int nr_develop(const NRDevelop *d, const NRPlan *p, void *out, volatile float *done) { pthread_once(&once, init); int t = d->rot & 1; Dev v = {.d = d, .p = p, .out = out, .done = done, .w = t ? d->H : d->W, .h = t ? d->W : d->H}; v.strips = (v.h + STRIP - 1) / STRIP; double s = 0, sg = .85; for (int e = 0; e <= EDGE; e++) { v.g[e] = (float)exp(-e * e / (2 * sg * sg)); s += (e ? 2 : 1) * v.g[e]; } for (int e = 0; e <= EDGE; e++) v.g[e] /= (float)s; nr_parallel(v.strips, strip, &v); for (int i = 0; i < 16; i++) { free(v.wb[i].f); free(v.wb[i].L); free(v.wb[i].H); free(v.wb[i].acc); } return !v.bad; }
+int nr_develop(const NRDevelop *d, const NRPlan *p, void *out, volatile float *done) { pthread_once(&once, init); int t = d->rot & 1; Dev v = {.d = d, .p = p, .out = out, .done = done, .w = t ? d->H : d->W, .h = t ? d->W : d->H}; v.strips = (v.h + STRIP - 1) / STRIP; double s = 0, sg = .85; for (int e = 0; e <= EDGE; e++) { v.g[e] = (float)exp(-e * e / (2 * sg * sg)); s += (e ? 2 : 1) * v.g[e]; } for (int e = 0; e <= EDGE; e++) v.g[e] /= (float)s; nr_parallel(v.strips, strip, &v); for (int i = 0; i < 16; i++) { free(v.wb[i].f); free(v.wb[i].L); free(v.wb[i].H); free(v.wb[i].acc); free(v.wb[i].c); free(v.wb[i].l); } return !v.bad; }
+
+int nr_histogram(const NRPlan *p, const uint16_t *im, int w, int h, const float crop[4], const float M[9], int curve, unsigned out[1024], unsigned clip[6]) {
+  memset(out, 0, sizeof(unsigned) * 1024); memset(clip, 0, sizeof(unsigned) * 6); if (!im || w < 1 || h < 1) return 0;
+  int x0 = (int)(cl(crop[0]) * w), y0 = (int)(cl(crop[1]) * h), cw = (int)(cl(crop[2]) * w) - x0, ch = (int)(cl(crop[3]) * h) - y0; if (cw < 1 || ch < 1) return 0;
+  int S = cw > ch ? cw : ch, W = S > 420 ? cw * 420 / S : cw, H = S > 420 ? ch * 420 / S : ch; if (W < 1) W = 1; if (H < 1) H = 1; size_t n = (size_t)W * H;
+  float *t = malloc(n * 12); if (!t) return 0;
+  // single pixels, not averages: averages would hide small burnt-out places
+  pthread_once(&once, init); for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) { const uint16_t *q = im + 4 * ((size_t)(y0 + (int)((int64_t)y * ch / H)) * w + x0 + (int)((int64_t)x * cw / W)); float *o = t + 3 * ((size_t)y * W + x); for (int c = 0; c < 3; c++) o[c] = h2f(q[c]); }
+  float place[4] = {(float)x0 / w, (float)y0 / h, (float)(x0 + cw) / w, (float)(y0 + ch) / h}; if (p->fin) nr_finish_part(p->fin, t, W, H, place);
+  nr_render(p, t, t, n);
+  for (size_t i = 0; i < n; i++) { float v[3]; int b[3]; space(t + 3 * i, M, curve, v); for (int c = 0; c < 3; c++) { b[c] = (int)(cl(v[c]) * 255.f + .5f); out[256 * c + b[c]]++; if (b[c] == 0) clip[c]++; if (b[c] == 255) clip[3 + c]++; } out[768 + (int)(.2126f * b[0] + .7152f * b[1] + .0722f * b[2] + .5f)]++; }
+  free(t); return (int)n; }
 
 typedef struct { const uint16_t *px; int w, h; const float *s; const int *c; uint16_t *o; } Half;
 static void halfrow(void *x, int y, int wk) { (void)wk; Half *v = x; const uint16_t *a = v->px + 4 * ((size_t)(y + v->c[1]) * v->w + v->c[0]); uint16_t *o = v->o + 4 * (size_t)y * v->c[2]; float s0 = v->s[0], s1 = v->s[1], s2 = v->s[2]; for (int i = 0; i < v->c[2]; i++, a += 4, o += 4) { o[0] = f2h(a[0] * s0); o[1] = f2h(a[1] * s1); o[2] = f2h(a[2] * s2); o[3] = 0x3C00; } }

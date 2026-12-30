@@ -202,7 +202,7 @@ object NativeBridge {
     // Film Lab 2 (native/c/film.c, used through Film.kt)
     @JvmStatic external fun nativeFilmScan(ptr: Long, w: Int, h: Int, crop: FloatArray?): ByteArray?
     @JvmStatic external fun nativeFilmScanSize(): Int
-    @JvmStatic external fun nativeFilmLearn(scans: Array<ByteArray>, cameras: IntArray, known: DoubleArray?, rolls: IntArray?): DoubleArray?
+    @JvmStatic external fun nativeFilmLearn(scans: Array<ByteArray>, cameras: IntArray, known: DoubleArray?, rolls: IntArray?, times: DoubleArray?): DoubleArray?
     @JvmStatic external fun nativeFilmBake(values: DoubleArray, n: Int, gain: FloatArray): FloatArray?
     @JvmStatic external fun nativeFilmCurve(): FloatArray
     @JvmStatic external fun nativeFilmGrey(values: DoubleArray, density: FloatArray): DoubleArray?

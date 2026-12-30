@@ -57,7 +57,21 @@ void nr_even(const uint16_t *raw, int pitch, int w, int h, const unsigned char c
 void nr_raw_close(NRRaw *);
 /* ---- picture maths ---- */
 #define NR_T 4098                                           // length of every 1D table (4096 steps, plus two)
-typedef struct { float n[3], M[9], e; const float *curve, *main, *rgb[3]; int H, S, V, srgb; const float *hsv; int N, gamma, gamut; float amount, to[9], from[9]; const float *lut; float sat; /* 1: as is, below 0: black and white */ } NRPlan;
+/* Light and detail tools, made by nf_finish in tools.c. Everything here changes the light that falls through the negative, before the colour table, as an
+   enlarger does: dodge and burn, vignette, clarity, contrast mask, sharpness, grain. Places are parts of the whole, uncropped picture */
+typedef struct {
+  int w, h, bw, bh;                                         // sizes of the two maps
+  float *light;                                             // w * h * 3: stops of light per colour (log2)
+  float *base;                                              // bw * bh * 2: a and b; a * L + b is how bright the surroundings are, with edges kept. L: log2 of the light through the film
+  float gain[3], grey[3];                                   // camera colour to light; how much each colour moves for one step of grey
+  float clarity, mask, middle, sharp, grain, radius;        // radius: pixels of the full-size file
+} NRFinish;
+#define NR_FLAT .12f                                        // log2 of light between neighbours: below this only grain, above the other a contour
+#define NR_CONTOUR .50f
+#define NR_CLUMP 6.f                                        // how far apart grains lie in a 26 megapixel scan of 35 mm film, in pixels
+void nr_finish_free(NRFinish *);
+void nr_finish_part(const NRFinish *, float *rgb, int w, int h, const float place[4]);  // camera colour of a small picture, without sharpness and grain. place: left, top, right, bottom
+typedef struct { float n[3], M[9], e; const float *curve, *main, *rgb[3]; int H, S, V, srgb; const float *hsv; int N, gamma, gamut; float amount, to[9], from[9]; const float *lut; float sat; /* 1: as is, below 0: black and white */ const NRFinish *fin; /* or NULL */ } NRPlan;
 void nr_half(const uint16_t *in, float *out, size_t n);
 void nr_spline(const double *pts, int count, float *out);   // O(N) natural cubic spline from [x0,y0,...] in 0..255 -> NR_T floats
 void nr_cut(const uint16_t *im, int w, int h, int x0, int y0, int cw, int ch, int W, int H, float *out);
@@ -65,7 +79,9 @@ void nr_render(const NRPlan *, const float *in, float *out, size_t n);          
 void nr_space(const float *in, size_t n, const float M[9], int curve, int bits, int stride, void *out);  // curve: 0 sRGB, 1 2.2, 2 1.8; bits 8 or 16
 #define NR_ICC 3072
 int nr_icc(const float M[9], int curve, const char *name, uint8_t out[NR_ICC]);   // the colour profile that goes with nr_space; returns its length
-typedef struct { const uint16_t *px; int w, h; float scale[3]; int crop[4], rot, W, H; float sharpen; float M[9]; int curve, bits, stride; } NRDevelop;   // W, H: size of the turned result
+typedef struct { const uint16_t *px; int w, h; float scale[3]; int crop[4], rot, W, H; float sharpen; float M[9]; int curve, bits, stride; int area[4]; } NRDevelop;   // W, H: size of the turned result. area: the whole picture inside px (left, top, width, height; all 0: px itself), which NRFinish measures from
+/* How many pixels have each brightness: 256 each for red, green, blue and brightness. im: half-float RGBA camera colour, uncropped. M, curve: as in nr_space. clip: how many of the pixels counted are pure black and pure white in each of the three colours */
+int nr_histogram(const NRPlan *, const uint16_t *im, int w, int h, const float crop[4], const float M[9], int curve, unsigned out[1024], unsigned clip[6]);
 int nr_develop(const NRDevelop *, const NRPlan *, void *out, volatile float *done);
 uint16_t *nr_full_half(const uint16_t *px, int w, const float scale[3], const int crop[4]);   // part of nr_raw_full's picture as half-float RGBA; free()
 /* ---- the plug-in's Lua ---- */

@@ -16,16 +16,35 @@ static float3 L_romm(float3 x) { return select(pow(max(x, 1e-9), 1.8), max(x, 0.
 static float3 ge(float3 x, int g) { return g == 0 ? x : g == 2 ? E_romm(x) : g == 3 ? pow(x, 1 / 2.2) : E(x); }
 static float3 gd(float3 x, int g) { return g == 0 ? x : g == 2 ? L_romm(x) : g == 3 ? pow(x, 2.2) : L(x); }
 static float3 m3(constant float *m, float3 v) { return float3(m[0] * v.x + m[1] * v.y + m[2] * v.z, m[3] * v.x + m[4] * v.y + m[5] * v.z, m[6] * v.x + m[7] * v.y + m[8] * v.z); }
-fragment float4 fs(V in [[stage_in]], constant float *u [[buffer(0)]], constant float *t [[buffer(1)]], texture2d<float> raw [[texture(0)]], texture3d<float> hsv [[texture(1)]], texture3d<float> lut [[texture(2)]]) {
+// Light and detail tools, the same sums as in render.c: they change the light through the film before the colour table
+static float lg(float3 c) { return log2(max(dot(c, float3(.3, .6, .1)), 1e-4)); }
+/* what one pixel differs from the pixels around it; r: how far to look, in pixels of the full-size file; one: such a pixel in the texture. y: how much of a contour is here */
+static float2 around(texture2d<float> raw, sampler s, float2 uv, float3 gain, float c, float r, float2 one, float b0) {
+  float a = r, b = r * .5; if (r >= 2) { a = floor(r + .5); b = floor(b + .5); }
+  float v[3][3], sum = 0;
+  for (int j = -1; j <= 1; j++) for (int i = -1; i <= 1; i++) { float2 o = float2(i, j); float w = (i ? 1 : 2) * (j ? 1 : 2);
+    v[j + 1][i + 1] = lg(raw.sample(s, uv + o * a * one, bias(b0)).rgb * gain); sum += w * (v[j + 1][i + 1] + (i || j ? lg(raw.sample(s, uv + o * b * one, bias(b0)).rgb * gain) : c)); }
+  float hf = c - sum / 32, gx = (v[0][2] + v[1][2] + v[2][2] - v[0][0] - v[1][0] - v[2][0]) / 3, gy = (v[2][0] + v[2][1] + v[2][2] - v[0][0] - v[0][1] - v[0][2]) / 3;
+  return float2(hf / (1 + abs(hf) * 1.6), smoothstep(FLAT, CONTOUR, sqrt(gx * gx + gy * gy))); }
+fragment float4 fs(V in [[stage_in]], constant float *u [[buffer(0)]], constant float *t [[buffer(1)]], texture2d<float> raw [[texture(0)]], texture3d<float> hsv [[texture(1)]], texture3d<float> lut [[texture(2)]], texture2d<float> light [[texture(3)]], texture2d<float> base [[texture(4)]]) {
   constexpr sampler s(filter::linear, mip_filter::linear, address::clamp_to_edge), hs(filter::linear, s_address::clamp_to_edge, t_address::repeat, r_address::clamp_to_edge), ls(filter::linear, address::clamp_to_edge);
   float3 sampled = raw.sample(s, in.uv, bias(u[15])).rgb * float3(u[68], u[69], u[70]);
+  if (u[71] > 0) {
+    float2 q = (in.uv - float2(u[84], u[85])) / float2(u[86], u[87]), one = float2(u[82], u[83]); float3 grey = float3(u[74], u[75], u[76]), gain = float3(u[26], u[30], u[34]), film = float3(u[68], u[69], u[70]) * gain; float L = lg(sampled * gain), d = 0;
+    if (one.x > 0 && u[80] != 0) { float2 h = around(raw, s, in.uv, film, L, u[88], one, u[15]); d += 2.2 * u[80] * h.x * h.y; }
+    if (one.x > 0 && u[81] != 0) { float2 h = around(raw, s, in.uv, film, L, CLUMP, one, u[15]); d += (u[81] > 0 ? 1.2 : .95) * u[81] * h.x * (1 - h.y); }
+    if (u[73] > 0) { float2 ab = base.sample(ls, q).rg; float B = ab.x * L + ab.y, e = L - B; d += (u[77] > 0 ? .8 : .65) * u[77] * e / (1 + abs(e) * .8) - .5 * u[78] * (B - u[79]); }
+    float3 l = u[72] > 0 ? light.sample(ls, q).rgb : float3(0); sampled *= exp2(l + d * grey);
+  }
   float3 c = clamp(m3(u + 26, min(sampled, float3(u[16], u[17], u[18]))) * u[14], 0., 1.);
   if (u[25] >= 0 && u[25] != 1) { float3 y3 = float3(.28804, .711874, .000086); float y = dot(c, y3); c = max(y + clamp(u[25] * (c - y), y3 - 1., 1. - y3), 0.); }
   if (u[62] > 0) { float X = max3(c.r, c.g, c.b), d = X - min3(c.r, c.g, c.b), h = d > 0 ? (X == c.r ? (c.g - c.b) / d : X == c.g ? 2 + (c.b - c.r) / d : 4 + (c.r - c.g) / d) : 0; if (h < 0) h += 6; float S = X > 0 ? d / X : 0, v = u[63] > 0 ? E(float3(X)).r : X; float3 D = float3(u[22], u[23], u[24]);
     float3 q = hsv.sample(hs, float3((S * (D.x - 1) + .5) / D.x, h / 6 + .5 / D.y, (v * (D.z - 1) + .5) / D.z)).rgb; h = fmod(h + q.r / 60 + 6, 6); S = clamp(S * q.g, 0., 1.); v = clamp(v * q.b, 0., 1.); if (u[63] > 0) v = L(float3(v)).r; float3 k = clamp(abs(fmod(h + float3(0, 4, 2), 6) - 3) - 1, 0., 1.); c = v * mix(float3(1), k, S); }
   if (u[67] > 0) c = tone(t, 0, c); c = E(c); if (u[65] > 0) c = tone(t, 1, c); c = float3(T(t, 2, c.r), T(t, 3, c.g), T(t, 4, c.b)); if (u[25] < 0) c = E(float3(dot(L(c), float3(.28804, .711874, .000086))));
   if (u[64] > 0) { int g = int(u[66]); float N = u[21]; float3 v = m3(u + 44, L(c)), q = clamp(v, 0., 1.), i = ge(q, g), r = lut.sample(ls, (i.bgr * (N - 1) + .5) / N).rgb, y = gd(clamp(i + u[19] * (r - i), 0., 1.), g); c = E(clamp(m3(u + 53, y + u[20] * (v - q)), 0., 1.)); }
-  return float4(E(clamp(m3(u + 35, L(c)), 0., 1.)), 1); }
+  float3 end = E(clamp(m3(u + 35, L(c)), 0., 1.));
+  if (u[89] > 0) { if (max3(end.r, end.g, end.b) > .9979) end = float3(1, .16, .12); else if (max3(end.r, end.g, end.b) < .0021) end = float3(.15, .35, 1); } // what has no detail left
+  return float4(end, 1); }
 """
 final class GPU { static let shared = GPU(); let dev: MTLDevice, queue: MTLCommandQueue, format: MTLPixelFormat
   // Use the GPU family independently of the window size or device name.
@@ -41,7 +60,7 @@ final class GPU { static let shared = GPU(); let dev: MTLDevice, queue: MTLComma
   private var lastFrameT = 0.0
   private(set) var frameIntervals: [Double] = []
 
-  private init?() { guard let d = MTLCreateSystemDefaultDevice(), let q = d.makeCommandQueue() else { return nil }; dev = d; budget = DeviceBudget(conservative: ProcessInfo.processInfo.physicalMemory < 5_000_000_000 || !d.supportsFamily(.apple5)); queue = q; format = .bgr10a2Unorm; do { let l = try d.makeLibrary(source: shader, options: nil); func pipe(_ f: MTLPixelFormat) throws -> MTLRenderPipelineState { let p = MTLRenderPipelineDescriptor(); p.vertexFunction = l.makeFunction(name: "vs"); p.fragmentFunction = l.makeFunction(name: "fs"); p.colorAttachments[0].pixelFormat = f; return try d.makeRenderPipelineState(descriptor: p) }; screen = try pipe(format); memory = try pipe(.rgba8Unorm) } catch { NSLog("Negatives: \(error)"); return nil }; none = cube([0, 0, 0], 1, 1, 1) }
+  private init?() { guard let d = MTLCreateSystemDefaultDevice(), let q = d.makeCommandQueue() else { return nil }; dev = d; budget = DeviceBudget(conservative: ProcessInfo.processInfo.physicalMemory < 5_000_000_000 || !d.supportsFamily(.apple5)); queue = q; format = .bgr10a2Unorm; do { let l = try d.makeLibrary(source: shader.replacingOccurrences(of: "FLAT, CONTOUR", with: "\(NR_FLAT), \(NR_CONTOUR)").replacingOccurrences(of: "CLUMP", with: "\(NR_CLUMP)"), options: nil); func pipe(_ f: MTLPixelFormat) throws -> MTLRenderPipelineState { let p = MTLRenderPipelineDescriptor(); p.vertexFunction = l.makeFunction(name: "vs"); p.fragmentFunction = l.makeFunction(name: "fs"); p.colorAttachments[0].pixelFormat = f; return try d.makeRenderPipelineState(descriptor: p) }; screen = try pipe(format); memory = try pipe(.rgba8Unorm) } catch { NSLog("Negatives: \(error)"); return nil }; none = cube([0, 0, 0], 1, 1, 1) }
 
   private func cube(_ f: UnsafeBufferPointer<Float>, _ w: Int, _ h: Int, _ d: Int) -> MTLTexture? { let k = MTLTextureDescriptor(); k.textureType = .type3D; let whole = !f.contains { !($0 >= 0 && $0 <= 1) }; k.pixelFormat = whole ? .rgba16Unorm : .rgba16Float; /* half floats have only 2048 steps between a half and one */ k.width = w; k.height = h; k.depth = d; guard let t = dev.makeTexture(descriptor: k) else { return nil }; var a = [UInt16](repeating: whole ? 65535 : Float16(1).bitPattern, count: w * h * d * 4); for i in 0..<(w * h * d) { for c in 0..<3 { let v = f[3 * i + c]; a[4 * i + c] = whole ? UInt16(v * 65535 + 0.5) : Float16(v).bitPattern } }; t.replace(region: MTLRegionMake3D(0, 0, 0, w, h, d), mipmapLevel: 0, slice: 0, withBytes: a, bytesPerRow: w * 8, bytesPerImage: w * h * 8); return t }
   private func cube(_ a: [Float], _ w: Int, _ h: Int, _ d: Int) -> MTLTexture? { a.withUnsafeBufferPointer { cube($0, w, h, d) } }
@@ -59,6 +78,26 @@ final class GPU { static let shared = GPU(); let dev: MTLDevice, queue: MTLComma
     let hsvT = p.hsv.map { cached($0, Int(f.S), Int(f.H), Int(f.V)) } ?? none!
     let lutT = p.look.map { cached($0.lut, $0.n, $0.n, $0.n) } ?? none!
     return (hsvT, lutT) }
+
+  /// show in colour what is pure black or white
+  var clipping = false
+  private lazy var blank: MTLTexture = { let k = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: 1, height: 1, mipmapped: false); return dev.makeTexture(descriptor: k)! }()
+  private var maps: [(id: ObjectIdentifier, light: MTLTexture?, base: MTLTexture?, keep: Finish)] = []
+  private func finishTextures(_ f: Finish) -> (light: MTLTexture?, base: MTLTexture?) {
+    lock.lock(); defer { lock.unlock() }
+    let k = ObjectIdentifier(f)
+    if let hit = maps.first(where: { $0.id == k }) { return (hit.light, hit.base) }
+    func flat(_ v: UnsafeMutablePointer<Float>?, _ w: Int32, _ h: Int32, _ n: Int) -> MTLTexture? {
+      guard let v, w > 0, h > 0 else { return nil }
+      let w = Int(w), h = Int(h), k = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: w, height: h, mipmapped: false)
+      guard let t = dev.makeTexture(descriptor: k) else { return nil }
+      var a = [Float16](repeating: 0, count: w * h * 4); for i in 0..<(w * h) { for c in 0..<n { a[4 * i + c] = Float16(v[n * i + c]) } }
+      t.replace(region: MTLRegionMake2D(0, 0, w, h), mipmapLevel: 0, withBytes: a, bytesPerRow: w * 8); return t
+    }
+    let q = f.p.pointee, made = (flat(q.light, q.w, q.h, 3), flat(q.base, q.bw, q.bh, 2))
+    maps.append((k, made.0, made.1, f)); if maps.count > 4 { maps.removeFirst() }
+    return made
+  }
 
   /// Cached 5x4098 1D curve buffer keyed by Plan identity: ZERO per-frame allocation at 120 Hz!
   func curveBuffer(_ p: Plan) -> MTLBuffer? {
@@ -119,7 +158,7 @@ final class GPU { static let shared = GPU(); let dev: MTLDevice, queue: MTLComma
   /// rect: where the picture goes, in 0..1 of the target from the top left
   private func encode(_ e: MTLRenderCommandEncoder, _ tex: MTLTexture, _ scale: SIMD3<Float>, _ inset: CGRect, _ p: Plan, _ src: CGRect, _ rot: Int, _ rect: CGRect, _ sp: Space, framing: Framing = Framing(), aspect: Double = 1) {
     let eff = CGRect(x: inset.minX + src.minX * inset.width, y: inset.minY + src.minY * inset.height, width: src.width * inset.width, height: src.height * inset.height)
-    var u = [Float](repeating: 0, count: 72)
+    var u = [Float](repeating: 0, count: 90)
     func put(_ i: Int, _ a: [Double]) { for (k, v) in a.enumerated() { u[i + k] = Float(v) } }
     put(0, [2 * rect.minX - 1, 1 - 2 * rect.minY, 2 * rect.width, -2 * rect.height])
     put(4, [eff.minX, eff.minY, eff.maxX, eff.maxY])
@@ -146,8 +185,18 @@ final class GPU { static let shared = GPU(); let dev: MTLDevice, queue: MTLComma
     if let l = p.look { u[64] = 1; u[20] = l.gamut == 1 ? 1 : 0; u[21] = Float(l.n); u[66] = Float(l.gamma) }
     u[65] = p.main == nil ? 0 : 1; u[67] = p.curve == nil ? 0 : 1
     guard let b = curveBuffer(p) else { return }
+    let maps = p.finish.map(finishTextures)
+    if let f = p.finish {
+      let q = f.p.pointee
+      u[71] = 1; u[72] = q.light == nil ? 0 : 1; u[73] = q.base == nil ? 0 : 1; u[74] = q.grey.0; u[75] = q.grey.1; u[76] = q.grey.2
+      u[77] = q.clarity; u[78] = q.mask; u[79] = q.middle; u[80] = q.sharp; u[81] = q.grain; u[88] = q.radius
+      put(84, [inset.minX, inset.minY, inset.width, inset.height])
+      if f.across > 0 { u[82] = Float(inset.width / f.across); u[83] = u[82] * Float(tex.width) / Float(max(1, tex.height)) }
+    }
+    u[89] = clipping ? 1 : 0
+    e.setFragmentTexture(maps?.light ?? blank, index: 3); e.setFragmentTexture(maps?.base ?? blank, index: 4)
     e.setFragmentTexture(hsvT, index: 1); e.setFragmentTexture(lutT, index: 2)
-    e.setVertexBytes(u, length: 72 * 4, index: 0); e.setFragmentBytes(u, length: 72 * 4, index: 0)
+    e.setVertexBytes(u, length: 90 * 4, index: 0); e.setFragmentBytes(u, length: 90 * 4, index: 0)
     e.setFragmentBuffer(b, offset: 0, index: 1); e.setFragmentTexture(tex, index: 0)
     e.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4) }
 

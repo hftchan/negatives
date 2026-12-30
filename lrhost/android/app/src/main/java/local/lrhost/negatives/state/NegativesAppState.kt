@@ -893,19 +893,19 @@ class NegativesAppState(val context: Context) {
         val section = groups.keys.first()
         val want = list.mapTo(HashSet()) { it.id }
         val use = roll.photos.filter { it.eid != null && parts[it.name] == section }.sortedWith { a, b -> compareNames(a.name, b.name) }
-        val scans = ArrayList<ByteArray>(); val cameras = ArrayList<Int>(); val from = ArrayList<PhotoModel>()
+        val scans = ArrayList<ByteArray>(); val cameras = ArrayList<Int>(); val times = ArrayList<Double>(); val from = ArrayList<PhotoModel>()
         for ((k, p) in use.withIndex()) {
             if (filmLabSession !== session) return
             val id = p.eid ?: continue
             plugProgress = "Learning the film, photo ${k + 1} of ${use.size}…"
-            runCatching { engine!!.scanFilm(id) }
-                .onSuccess { scans.add(it.first); cameras.add(it.second); from.add(p) }
+            runCatching { Pair(engine!!.scanFilm(id), engine!!.scanTime(id)) }
+                .onSuccess { (s, t) -> scans.add(s.first); cameras.add(s.second); times.add(t); from.add(p) }
                 .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it; if (p.id in want) say("${p.name}: ${it.message}") }
         }
         if (scans.isEmpty()) return
         // a few photos alone say little about the film: remember the films learned before
         val library = if (scans.size <= 6) roll.films.find { it.id == section }?.names?.mapNotNull { roll.seen[it]?.print }.orEmpty() else emptyList()
-        val prints = runCatching { withContext(Dispatchers.Default) { FilmPrint.learn(scans, cameras, FilmPrint.films(library)) } }
+        val prints = runCatching { withContext(Dispatchers.Default) { FilmPrint.learn(scans, cameras, FilmPrint.films(library), times) } }
             .onFailure { say(it.message ?: "The film could not be measured") }.getOrNull() ?: return
         if (filmLabSession !== session) return
         for ((p, fresh) in from.zip(prints)) {

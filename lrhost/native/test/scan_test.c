@@ -88,30 +88,46 @@ static void rolls(void) {
   assert(groups[N/2-1]==0 && groups[N/2]==1);
   assert(memcmp(prints[0].axis,prints[N-1].axis,sizeof prints[0].axis));
 }
-// A corroborated small change must not save a different, spurious one.
+// edge: how far red of the film edge moves, as a density. slope: how contrasty red is against green
+static void roll_photo(NFScan *s, float edge, float slope) {
+  NFEdge *e=&s->edge;
+  e->has[0]=e->sides=1;
+  e->side[0][0]=.4f*powf(10,edge); e->side[0][1]=e->rim[1]=.3f; e->side[0][2]=.15f;
+  for (int j=0;j<NF_GRID;j++) {
+    float v=.7f+.7f*j/NF_GRID;
+    s->grid[3*j]=v*slope; s->grid[3*j+1]=s->grid[3*j+2]=v;
+  }
+}
 static void mixed_boundaries(void) {
   enum { N=108 };
   static NFScan s[N];
   int r[N];
-  for (int i=0;i<N;i++) {
-    NFEdge *e=&s[i].edge;
-    e->has[0]=e->sides=1;
-    e->side[0][0]=.4f*powf(10,i<36?0:i<72?.006f:.013f);
-    e->side[0][1]=e->rim[1]=.3f;
-    e->side[0][2]=.15f;
-    for (int j=0;j<NF_GRID;j++) {
-      float v=.7f+.7f*j/NF_GRID;
-      s[i].grid[3*j]=v*(i<36?.7f:1);
-      s[i].grid[3*j+1]=s[i].grid[3*j+2]=v;
-    }
+  // 108 photos do not fit on two rolls: the smaller change is a roll too
+  for (int i=0;i<N;i++) roll_photo(s+i,i<36?0:i<72?.006f:.013f,i<36?.7f:1);
+  assert(nf_rolls(s,NULL,N,r)==3);
+  assert(r[35]==0 && r[36]==1 && r[71]==1 && r[72]==2);
+  // the edge drifts a little half way through the second roll: still one roll
+  for (int i=0;i<72;i++) roll_photo(s+i,i<36?0:i<54?.006f:.010f,i<36?.7f:1);
+  assert(nf_rolls(s,NULL,72,r)==2);
+  assert(r[35]==0 && r[36]==1 && r[71]==1);
+}
+// A long pause between scans is a hint, never proof: it settles a small change of the film edge, and cuts nothing where the film stays the same.
+static void pauses(void) {
+  enum { N=72 };
+  static NFScan s[N]; static double when[N];
+  int r[N];
+  for (int k=0;k<3;k++) {
+    for (int i=0;i<N;i++) { roll_photo(s+i,k==0&&i>=30?.0033f:0,1); when[i]=1000+9*i+(i>=30?300:0); }
+    if (k==0) assert(nf_rolls(s,NULL,60,r)==nf_rolls_timed(s,NULL,NULL,60,r));
+    if (k==0) { assert(nf_rolls_timed(s,NULL,when,60,r)==2 && r[29]==0 && r[30]==1); }
+    if (k==1) assert(nf_rolls_timed(s,NULL,when,36,r)==1);
+    if (k==2) { for (int i=0;i<N;i++) when[i]=i%5?0:1e9-i; assert(nf_rolls_timed(s,NULL,when,36,r)==1); } // unknown times, and clocks that run backwards
   }
-  assert(nf_rolls(s,NULL,N,r)==2);
-  assert(r[35]==0 && r[36]==1 && r[107]==1);
 }
 // A short roll that starts with photos under street lamps, next to a longer roll of the same film. The lamps must stay in the light of those
 // photos: the film curve of the short roll has to come out like that of its neighbour, or all its daylight photos turn teal.
 static void lamps_are_not_film(void) {
-  enum { N=80, SHORT=20, LAMPS=7 };
+  enum { N=60, SHORT=20, LAMPS=7 };
   static NFScan s[N];
   static NFPhoto p[N]; int roll[N];
   for (int i=0;i<N;i++) {
@@ -191,6 +207,6 @@ static void marks(int period) {
 
 int main(void) {
   marks(6); marks(2);
-  highlights(); noise(); bayer(); rolls(); mixed_boundaries(); lamps_are_not_film();
+  highlights(); noise(); bayer(); rolls(); mixed_boundaries(); pauses(); lamps_are_not_film();
   puts("PASS Highlights, colour noise, grain, Bayer defects, roll boundaries, independent curves, street lamps, and dust and hairs pointed at");
 }

@@ -433,6 +433,13 @@ private fun DustByHand(photo: PhotoModel, state: NegativesAppState) {
                 shape = SegmentedButtonDefaults.itemShape(i, 3)) { Text(label) }
         }
     }
+    if (marks.list.isNotEmpty()) {
+        Text(if (marks.list.size == 1) "1 mark removed" else "${marks.list.size} marks removed", style = MaterialTheme.typography.bodySmall)
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            OutlinedButton(onClick = { state.setDust(photo, DustMarks(marks.list.dropLast(1))) }) { Text("Undo Last") }
+            OutlinedButton(onClick = { state.setDust(photo, DustMarks()) }) { Text("Bring All Back") }
+        }
+    }
     state.dustTool?.let { t ->
         Text(when {
             t == NegativesAppState.DustTool.DOT -> "Zoom in and tap the dust. Tap a ring to bring that spot back."
@@ -440,13 +447,6 @@ private fun DustByHand(photo: PhotoModel, state: NegativesAppState) {
             else -> "Now tap the other end."
         }, style = MaterialTheme.typography.bodySmall)
         LabSlider("Size", state.dustSize, 5.0..40.0, 14.0) { v -> state.dustSize = v }
-    }
-    if (marks.list.isNotEmpty()) {
-        Text(if (marks.list.size == 1) "1 mark removed" else "${marks.list.size} marks removed", style = MaterialTheme.typography.bodySmall)
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedButton(onClick = { state.setDust(photo, DustMarks(marks.list.dropLast(1))) }) { Text("Undo Last") }
-            OutlinedButton(onClick = { state.setDust(photo, DustMarks()) }) { Text("Bring All Back") }
-        }
     }
 }
 

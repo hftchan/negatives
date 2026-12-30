@@ -201,7 +201,9 @@ final class FilmLabSession {
   func plan(_ p: Photo) -> Plan? {
     if !p.reference, let c = p.plan, c.ver == p.version { return c.plan }
     guard let h = p.shot else { return nil }; let u = lookId(p.s); if !u.isEmpty, looksCache[u] == nil { let s = p.s; looksCache[u] = .some(nil); Task { @MainActor in let l = await engine.look(for: s); looksCache[u] = .some(l); for q in byID.values where lookId(q.s) == u { q.plan = nil; q.version &+= 1; redraw(q) }; NotificationCenter.default.post(name: .redraw, object: nil) } }
-    let l = looksCache[u] ?? nil, q = Plan(h.profile, h.neutral, p.s, l); p.plan = (p.version, l, q); return q }
+    let l = looksCache[u] ?? nil, q = Plan(h.profile, h.neutral, p.s, l)
+    if q.photo != nil, let pic = h.thumb { q.finish = q.light(pic.p, pic.w, pic.h, box(p.s)); q.finish?.across = Double(h.w) }
+    p.plan = (p.version, l, q); return q }
   /// small pictures for the grids: debounced while live editing so CPU never fights 120 Hz Metal preview
   func redraw(_ p: Photo) { p.judge(); guard !isBackground, !p.dirty, p.shot?.thumb != nil else { return }; p.dirty = true; DispatchQueue.main.asyncAfter(deadline: .now() + (!editingFilm ? 0.02 : 0.35)) { [self] in p.dirty = false; guard !isBackground, let pic = p.shot?.thumb, let q = plan(p) else { return }; let b = box(p.s), rot = p.rot, framing = p.framing, live = editingFilm, file = p.src.cache + ".jpg", ver = p.version, own = p.own, print = p.roll.seen[p.name]?.print, h = p.shot!, eng: Engine = engine, cache = p.src.cache, shouldUpload = !live && own && canSync && syncable(p.roll.id) && p.thumbUploadedVersion != ver, rollId = p.roll.id, name = p.name; drawing.add { let im = UIImage(pixels: own ? render(pic, q, b, size: nil, space: .sRGB, stride: 4) : automatic(pic, q, h.profile, h.neutral, print: print, crop: b, edge: eng.filmEdge(cache)), rot: rot)?.framed(framing); let jpeg = !live ? im?.jpegData(compressionQuality: 0.82) : nil; if let jpeg { try? jpeg.write(to: URL(fileURLWithPath: file)) }; DispatchQueue.main.async { p.thumb = im; if shouldUpload, let jpeg, !p.roll.gone { p.thumbUploadedVersion = ver; p.roll.previews[name] = jpeg; p.roll.previewRot[name] = rot; p.roll.previewTags[name] = nil; Task { try? await SyncClient.uploadThumb(rollId: rollId, name: name, jpeg: im?.level.jpegData(compressionQuality: 0.82) ?? jpeg, rot: rot) } } } } } }
   // MARK: edits
@@ -260,15 +262,15 @@ final class FilmLabSession {
     let section = groups.keys.first ?? ""
     let use = roll.photos.filter { $0.eid != nil && (parts[$0.name] ?? "") == section }
       .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-    var scans: [(NFScan, Int32)] = [], from: [Photo] = []
+    var scans: [(NFScan, Int32)] = [], times: [Double] = [], from: [Photo] = []
     for (k, p) in use.enumerated() {
       guard filmLabSession === session, let id = p.eid else { return }
       progress = "Learning the film, photo \(k + 1) of \(use.count)…"
-      do { scans.append(try await engine.scanFilm(id)); from.append(p) } catch { if want.contains(p.id) { say("\(p.name): \(error.localizedDescription)") } }
+      do { scans.append(try await engine.scanFilm(id)); times.append(await engine.scanTime(id)); from.append(p) } catch { if want.contains(p.id) { say("\(p.name): \(error.localizedDescription)") } }
     }
     guard !scans.isEmpty else { return }
-    let input = scans, library = scans.count <= 6 ? roll.films.first(where: { $0.id == section })?.names.compactMap { roll.seen[$0]?.print } ?? [] : []
-    let r = await Task.detached(priority: .userInitiated) { filmPrints(input, known: input.count <= 6 ? FilmPrint.films(library) : []) }.value
+    let input = scans, when = times, library = scans.count <= 6 ? roll.films.first(where: { $0.id == section })?.names.compactMap { roll.seen[$0]?.print } ?? [] : []
+    let r = await Task.detached(priority: .userInitiated) { filmPrints(input, times: when, known: input.count <= 6 ? FilmPrint.films(library) : []) }.value
     guard filmLabSession === session else { return }
     for (p, fresh) in zip(from, r.prints) where want.contains(p.id) {
       var q = fresh, recipe = p.filmLab ?? FilmLab.Recipe()
