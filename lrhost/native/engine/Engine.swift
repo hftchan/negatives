@@ -119,6 +119,8 @@ final class Engine { static let BIG: Int32 = 2200, SMALL: Int32 = 1100, THUMB: I
     filmScans.use { if $0.count > 600 { $0.removeAll() }; $0[key] = s }
     if !cropped { try? s.data.write(to: file); try? FileManager.default.removeItem(atPath: p.src.cache + ".film1") } // .film1: measured by the first version, which took dark sides of a picture for film edge
     return (s, p.info.filmCamera) }
+  /// when the photo was scanned, in seconds by the camera's clock; 0 when the file does not say
+  func scanTime(_ id: Int) async -> Double { max(0, (try? await snapshot(id).0.info.time).map(Double.init) ?? 0) }
   /// what the average colour is at a tapped spot (0..1 of the uncropped picture)
   func filmColour(_ id: Int, _ x: Double, _ y: Double) async throws -> [Double] {
     let m = try await small(id); var c = [0.0, 0, 0], n = 0.0, f = [Float](repeating: 0, count: 4)
@@ -251,11 +253,13 @@ final class Engine { static let BIG: Int32 = 2200, SMALL: Int32 = 1100, THUMB: I
       return try load.result.get()
     }
   }
-  func withRaw<T>(_ f: String, _ use: ((h: OpaquePointer, info: Info), J) throws -> T) throws -> T {
+  /// marks: the dust and hairs to leave out (DustMarks.text). Every caller says it, as the open file is shared
+  func withRaw<T>(_ f: String, marks: String = "", _ use: ((h: OpaquePointer, info: Info), J) throws -> T) throws -> T {
     let entry = try cachedRaw(f); entry.lock.lock(); defer { entry.lock.unlock() }
+    _ = nr_raw_marks(entry.h, marks)
     return try use((entry.h, entry.info), entry.j) }
-  func withRawSensor<T>(_ f: String, _ use: (NRSensor, Info) throws -> T) throws -> T {
-    try withRaw(f) { r, _ in var s = NRSensor(); guard nr_raw_sensor(r.h, &s) != 0 else { throw Fail("Sensor data unavailable") }; return try use(s, r.info) } }
+  func withRawSensor<T>(_ f: String, marks: String = "", _ use: (NRSensor, Info) throws -> T) throws -> T {
+    try withRaw(f, marks: marks) { r, _ in var s = NRSensor(); guard nr_raw_sensor(r.h, &s) != 0 else { throw Fail("Sensor data unavailable") }; return try use(s, r.info) } }
   private func shrink(_ h: OpaquePointer, _ i: Info, _ max: Int32) throws -> Pic { var w: Int32 = 0, k: Int32 = 0; let c = i.crop.map(Int32.init); guard let p = nr_raw_shrink(h, c, max, &w, &k) else { throw Fail("Not enough memory for this photo") }; return Pic(take: p, Int(w), Int(k)) }
   private func picShrink(_ m: Pic, _ max: Int32) throws -> Pic { var w: Int32 = 0, k: Int32 = 0; guard let p = nr_pic_shrink(m.p, Int32(m.w), Int32(m.h), max, &w, &k) else { throw Fail("Not enough memory for this photo") }; return Pic(take: p, Int(w), Int(k)) }
   private func profile(_ cam: String, camXYZ: [Double] = []) throws -> Profile {
@@ -297,7 +301,7 @@ final class Engine { static let BIG: Int32 = 2200, SMALL: Int32 = 1100, THUMB: I
   func add(_ s: Source, rot: Int?, snap: String?) async throws -> Shot { let r = try await raw.run { try self.read(s) }; return try await on { [self] in let i = r.info, n = i.neutral, tt = xy2tt(r.prof.neutral2xy(n)), p = Photo(s, i, r.prof, n, rot ?? [3: 2, 5: 3, 6: 1][i.flip] ?? 0), f = { (v: Double) in J.num((v + 0.5).rounded(.down)) }; p.small = r.small; photos.append(p)
       let id = Int(try eval("return tostring(LR.add(" + J.obj(["name": .str(p.name), "width": J(i.crop[2]), "height": J(i.crop[3]), "make": .str(r.ex["make"].string ?? i.make), "model": .str(r.ex["model"].string ?? i.model), "iso": .num(i.iso), "aperture": .num(i.aperture), "shutter": .num(i.shutter), "focal": .num(i.focal), "lens": .str(i.lens), "temperature": f(tt[0]), "tint": f(tt[1])]).lua + "))")) ?? photos.count
       if r.small != nil { _ = small(id) }; if let t = snap { _ = try eval("LR.unsnap(\(id)," + J.luaString(t) + ")") }; return Shot(id: id, info: i, profile: r.prof, neutral: n, rot: p.rot, w: i.crop[2], h: i.crop[3], thumb: r.thumb, wb: tt.map { ($0 + 0.5).rounded(.down) }) } }
-  func pixels(_ s: Source) async throws -> Pic { try await raw.run(urgent: true) { try self.withRaw(s.file) { r, _ in try self.shrink(r.h, r.info, Engine.BIG) } } }
+  func pixels(_ s: Source, marks: String = "") async throws -> Pic { try await raw.run(urgent: true) { try self.withRaw(s.file, marks: marks) { r, _ in try self.shrink(r.h, r.info, Engine.BIG) } } }
   func select(_ ids: [Int], active: Int) async { _ = try? await on { _ = try self.eval("LR.select{\(ids.map(String.init).joined(separator: ","))} LR.catalog.active=LR.catalog.photos[\(active)]") } }
   func snap(_ ids: [Int]) async -> [Int: String] { (try? await on { try Dictionary(uniqueKeysWithValues: ids.map { ($0, try self.eval("return LR.snap(\($0))")) }) }) ?? [:] }
   func restoreEdit(_ id: Int, _ snap: String, rotation: Int) async throws {
@@ -350,11 +354,12 @@ final class Engine { static let BIG: Int32 = 2200, SMALL: Int32 = 1100, THUMB: I
   struct Bitmap { let w: Int, h: Int, bits: Int, channels: Int, data: Data }
   /// every pixel, developed on CPU (used on Linux and as accuracy reference / fallback on iOS)
   func develop(_ id: Int, long: Int?, space: Space, bits: Int, channels: Int, sharpen: Double, best: Bool = true, clean: Bool = false) async throws -> (Bitmap, Info) { let (p, s, rot) = try await snapshot(id), l = await look(for: s)
-    return try await raw.run { try self.withRaw(p.src.file) { h, _ in var w: Int32 = 0, k: Int32 = 0, sc: [Float] = [0, 0, 0]; let t = ms(); guard let px = nr_raw_full(h.h, fileQuality(s, best: best, clean: clean, period: p.info.period), &w, &k, &sc) else { throw Fail("Not enough memory for this photo") }; let b = box(s), c = p.info.crop.map(Double.init), x0 = Int(c[0] + b[0] * c[2]), y0 = Int(c[1] + b[1] * c[3]), cw = max(1, min(Int(w) - x0, Int((b[2] - b[0]) * c[2]))), ch = max(1, min(Int(k) - y0, Int((b[3] - b[1]) * c[3]))), f = long.map { min(1, Double($0) / Double(max(cw, ch))) } ?? 1
+    return try await raw.run { try self.withRaw(p.src.file, marks: DustMarks.text(s)) { h, _ in var w: Int32 = 0, k: Int32 = 0, sc: [Float] = [0, 0, 0]; let t = ms(); guard let px = nr_raw_full(h.h, fileQuality(s, best: best, clean: clean, period: p.info.period), &w, &k, &sc) else { throw Fail("Not enough memory for this photo") }; let b = box(s), c = p.info.crop.map(Double.init), x0 = Int(c[0] + b[0] * c[2]), y0 = Int(c[1] + b[1] * c[3]), cw = max(1, min(Int(w) - x0, Int((b[2] - b[0]) * c[2]))), ch = max(1, min(Int(k) - y0, Int((b[3] - b[1]) * c[3]))), f = long.map { min(1, Double($0) / Double(max(cw, ch))) } ?? 1
         var W = max(1, Int((Double(cw) * f).rounded())), H = max(1, Int((Double(ch) * f).rounded())); if rot & 1 == 1 { swap(&W, &H) }; var o = Data(count: W * H * channels * bits / 8); let m = space == .proPhoto ? [1, 0, 0, 0, 1, 0, 0, 0, 1] : space.matrix.map(Float.init), t2 = ms(); var d = NRDevelop(); d.px = px; d.w = w; d.h = k; d.scale = (sc[0], sc[1], sc[2]); d.crop = (Int32(x0), Int32(y0), Int32(cw), Int32(ch)); d.rot = Int32(rot); d.W = Int32(W); d.H = Int32(H); d.sharpen = Float(sharpen); d.M = (m[0], m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8]); d.curve = space.curve; d.bits = Int32(bits); d.stride = Int32(channels)
-        let ok = Plan(p.prof, p.neutral, s, l, fine: true).with { q in o.withUnsafeMutableBytes { nr_develop(&d, q, $0.baseAddress!, nil) } }; if ok == 0 { throw Fail("Not enough memory for this photo") }; self.note("develop \(W)x\(H): colour \(Int(t2 - t)), picture \(Int(ms() - t2)) ms"); return (Bitmap(w: W, h: H, bits: bits, channels: channels, data: o), p.info) } } }
+        let plan = Plan(p.prof, p.neutral, s, l, fine: true); if plan.photo != nil { var sw: Int32 = 0, sh: Int32 = 0; let c = p.info.crop.map(Int32.init); guard let m = nr_raw_shrink(h.h, c, 1100, &sw, &sh) else { throw Fail("Not enough memory for this photo") }; plan.finish = plan.light(m, Int(sw), Int(sh), b); free(m); d.area = (c[0], c[1], c[2], c[3]) }
+        let ok = plan.with { q in o.withUnsafeMutableBytes { nr_develop(&d, q, $0.baseAddress!, nil) } }; if ok == 0 { throw Fail("Not enough memory for this photo") }; self.note("develop \(W)x\(H): colour \(Int(t2 - t)), picture \(Int(ms() - t2)) ms"); return (Bitmap(w: W, h: H, bits: bits, channels: channels, data: o), p.info) } } }
   /// the uncropped picture at full size in camera colour, for looking closely
-  func full(_ s: Source, quality: Int32 = 0) async throws -> (Pic, Info) { try await raw.run(urgent: true) { try self.withRaw(s.file) { h, _ in var w: Int32 = 0, k: Int32 = 0, sc: [Float] = [0, 0, 0]; guard let px = nr_raw_full(h.h, quality, &w, &k, &sc) else { throw Fail("Not enough memory for this photo") }; let c = h.info.crop.map(Int32.init); guard let o = nr_full_half(px, w, &sc, c) else { throw Fail("Not enough memory for this photo") }; return (Pic(take: o, Int(c[2]), Int(c[3])), h.info) } } }
+  func full(_ s: Source, quality: Int32 = 0, marks: String = "") async throws -> (Pic, Info) { try await raw.run(urgent: true) { try self.withRaw(s.file, marks: marks) { h, _ in var w: Int32 = 0, k: Int32 = 0, sc: [Float] = [0, 0, 0]; guard let px = nr_raw_full(h.h, quality, &w, &k, &sc) else { throw Fail("Not enough memory for this photo") }; let c = h.info.crop.map(Int32.init); guard let o = nr_full_half(px, w, &sc, c) else { throw Fail("Not enough memory for this photo") }; return (Pic(take: o, Int(c[2]), Int(c[3])), h.info) } } }
   // MARK: internet and saving
   private func relay(_ q: String, _ done: @escaping (J) -> Void) { net.add { [self] in func go() -> J { let r = Reply.post("/relay", Data(q.utf8)); return (try? J(parse: r.data)) ?? .obj(["error": "The mini PC is not reachable"]) }; let r = go(); guard let h = r["ask"].string else { return done(r) }; let id = asks.use { a -> Int in let n = (a.keys.max() ?? 0) + 1; a[n] = { ok in self.net.add { if !ok { return done(.obj(["error": r["error"]])) }; _ = Reply.post("/allow?host=" + enc(h), Data()); done(go()) } }; return n }; emit(.allow(id, h)) } }
   func allowed(_ id: Int, _ ok: Bool) { asks.use { $0.removeValue(forKey: id) }?(ok) }

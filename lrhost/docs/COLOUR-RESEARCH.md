@@ -247,6 +247,33 @@ So a true print looks quieter beside the plug-in's. That is taste, and the Film 
 
 **The scanning lens** bends the long film edges by about 1 pixel in 6,246, less than film curl does. No distortion correction.
 
+## Version 4.0: grain, rolls and light tools
+
+**How much grain reaches the print.** A known pattern was added to the sensor data of real scans, once up and once down, and the two results were subtracted. Green, on four scans for unrelated colours and two for equal colours, joined by the likeness measured between the layers (0.56):
+
+| Pattern size in pixels | 13.3 | 8.0 | 5.7 | 4.4 | 3.6 | 3.1 |
+|---|---|---|---|---|---|---|
+| Normal | 0.99 | 0.97 | 0.90 | 0.74 | 0.50 | 0.25 |
+| **True Grain** | 1.10 | 1.22 | 1.28 | 1.18 | 0.90 | 0.50 |
+| Markesteijn, 3 passes | 0.98 | 0.96 | 0.92 | 0.87 | 0.80 | 0.71 |
+| What would undo the lens blur and keep out sensor noise | 1.18 | 1.36 | 1.56 | 1.72 | 1.78 | 1.89 |
+
+Around 5 pixels the share of the output that is the true pattern was 87 % (normal) against 70 % (Markesteijn) where the colours agree, and 53 % against 61 % where they do not. In 42 even patches the grain held about 3.5 times the energy of sensor noise. The noise is calculated from a typical 3 to 3.4 electrons per step, and the lens blur from f/13; neither was measured on this camera. Adobe's conversion was not tested.
+
+**True Grain** (`real=1` in the tools text) turns `NR_TEXTURE` off, so grain is sharpened like everything else. It is off unless chosen.
+
+**Even Grain.** Printed grain is steady from about 2.5 stops under to 3 over, doubles at 4.3 under and is five times stronger near clear film (5,565 patches). The slider smooths only the part above the steady level.
+
+**Telling rolls apart.** Colour of the film edge, contrast, the pause between two scans, and the length of a roll. On 100 albums put together at random from real scans (6,485 photos, 195 changes of roll):
+
+| | Changes found | At the exact photo | False | Albums entirely right |
+|---|---|---|---|---|
+| 3.9.1 | 139 | 109 | 13 | 55 |
+| 4.0, colour only | 153 | 120 | 18 | 64 |
+| 4.0, with the time of each scan | **179** | **146** | **11** | **84** |
+
+**Screen and file.** On the iPhone simulator every new tool differs by 0.02 of 255 or less on average between screen and file. The Android shader differs by 0.03 to 0.06.
+
 ## Limits on what we may claim or ship
 
 - Frontier and Noritsu processing is not public. A look may be "inspired by" them, never "the same as".

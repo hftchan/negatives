@@ -54,7 +54,7 @@ struct EditorView: View {
     .onChange(of: m.current) { if tool != .none { leave() }; bare = false; if let p = m.current { port.clamp(p) } }
     .onChange(of: m.panel?.id) { collapsed = false }
     .onChange(of: m.filmLabSession != nil) { _, open in if open { collapsed = false } }
-    .sensoryFeedback(.selection, trigger: m.current)
+    .onChange(of: m.current) { UISelectionFeedbackGenerator().selectionChanged() }
     .alert("Save Version", isPresented: $naming) {
       TextField("Version name", text: $name)
       Button("Cancel", role: .cancel) {}
@@ -283,10 +283,11 @@ struct EditorView: View {
     reference = ref
   }
   private func place(_ p: Photo) -> String { "\((list.firstIndex(of: p) ?? 0) + 1) of \(list.count)" + (p.shot.map { $0.info.iso > 0 ? " · ISO \(Int($0.info.iso))" : "" } ?? "") }
-  private func picture(_ p: Photo) -> some View { ZStack { if port.sharp == 0, let t = p.thumb { Image(uiImage: t).resizable().aspectRatio(contentMode: .fit).opacity(p.shot == nil ? 1 : 0) }; Preview(photo: p, view: port, bare: bare, tapped: tool == .border ? { m.pickBorder(p, $0.x, $0.y, all: allWB); tool = .none } : m.greyPick ? { m.greyPick = false; m.pickGrey(p, $0.x, $0.y) } : nil, swiped: { step($0) }, hold: { bare = $0 }); if tool == .crop {
+  private func picture(_ p: Photo) -> some View { ZStack { if port.sharp == 0, let t = p.thumb { Image(uiImage: t).resizable().aspectRatio(contentMode: .fit).opacity(p.shot == nil ? 1 : 0) }; Preview(photo: p, view: port, bare: bare, tapped: tool == .border ? { m.pickBorder(p, $0.x, $0.y, all: allWB); tool = .none } : m.greyPick ? { m.greyPick = false; m.pickGrey(p, $0.x, $0.y) } : m.dustTool != nil ? { m.tapDust(p, $0, perPoint: port.perPoint(p)) } : nil, swiped: { step($0) }, hold: { bare = $0 }, dusting: m.dustTool != nil, hairFrom: m.hairFrom); if tool == .crop {
           if port.draft == nil { CropFrame(photo: p, port: port, rect: $crop, ratio: ratio, grid: grid) }
           else { GridOverlay(rect: port.place(p).at, grid: grid).allowsHitTesting(false) }
         }
+      if m.lightAt != nil && tool == .none && !bare && m.filmLabSession != nil { LightHandles(photo: p, port: port) }
       if let f = p.failed { ContentUnavailableView("Could Not Read This Photo", systemImage: "exclamationmark.triangle", description: Text(f)) } else if p.shot == nil { ProgressView() } }.clipped()
       .overlay(alignment: .bottom) { if m.plugBusy || !m.progress.isEmpty { HStack(spacing: 10) { ProgressView().controlSize(.small); Text(m.progress.isEmpty ? "Working…" : m.progress).font(.subheadline).lineLimit(1) }.padding(.horizontal, 16).padding(.vertical, 10).glass().padding(.bottom, 10) } else if bare { Text("Negative").font(.caption.weight(.semibold)).padding(.horizontal, 12).padding(.vertical, 6).glass().padding(.bottom, 10) } } }
   private func step(_ d: Int) { guard tool == .none, let p = m.current, let i = list.firstIndex(of: p), list.indices.contains(i + d) else { return }; go(list[i + d]) }

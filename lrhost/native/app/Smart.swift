@@ -100,10 +100,10 @@ extension Model {
     Task { @MainActor in defer { r.studying = false; if !r.gone { sortFilms(r); writeLocalMetadata(r) }; if r.studyAgain { r.studyAgain = false; study(r) } /* photos that came while it was busy */ }
       let files = open.map(\.src.cache), missing = Set(await Task.detached(priority: .utility) { files.filter { eng.filmEdge($0) == nil } }.value), bare = open.filter { missing.contains($0.src.cache) }
       if !plain { for p in bare { guard !r.gone, !isBackground, let id = p.eid else { break }; if (try? await engine.scanFilm(id)) != nil, !p.own { redraw(p) } } }
-      if plain { var scans: [(NFScan, Int32)] = [], from: [Photo] = []
-        for p in all { guard !r.gone, !isBackground, let id = p.eid else { break }; if let s = try? await engine.scanFilm(id) { scans.append(s); from.append(p); if missing.contains(p.src.cache), !p.own, r.seen[p.name]?.print != nil { redraw(p) } } }
-        let input = scans, library = input.count <= 6 ? rolls.flatMap { r in r.saved.values.compactMap { $0.filmLab?.print } + r.seen.values.compactMap(\.print) } : []
-        if !input.isEmpty { let f = await Task.detached(priority: .utility) { filmPrints(input, known: FilmPrint.films(library)) }.value; guard !r.gone else { return }
+      if plain { var scans: [(NFScan, Int32)] = [], times: [Double] = [], from: [Photo] = []
+        for p in all { guard !r.gone, !isBackground, let id = p.eid else { break }; if let s = try? await engine.scanFilm(id) { scans.append(s); times.append(await engine.scanTime(id)); from.append(p); if missing.contains(p.src.cache), !p.own, r.seen[p.name]?.print != nil { redraw(p) } } }
+        let input = scans, when = times, library = input.count <= 6 ? rolls.flatMap { r in r.saved.values.compactMap { $0.filmLab?.print } + r.seen.values.compactMap(\.print) } : []
+        if !input.isEmpty { let f = await Task.detached(priority: .utility) { filmPrints(input, times: when, known: FilmPrint.films(library)) }.value; guard !r.gone else { return }
           // where the mini PC already numbered some of these photos, the others join the same film
           var number: [Int: Int] = [:]; for (p, k) in zip(from, f.rolls) { if number[k] == nil, let n = r.seen[p.name]?.film { number[k] = n } }
           var next = (r.seen.values.compactMap(\.film).max() ?? -1) + 1; for k in Set(f.rolls).sorted() where number[k] == nil { number[k] = next; next += 1 }

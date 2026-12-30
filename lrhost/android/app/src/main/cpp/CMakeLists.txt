@@ -21,6 +21,7 @@ add_library(negatives_jni SHARED
     negatives_jni.cpp
     "${NATIVE_C_DIR}/render.c"
     "${NATIVE_C_DIR}/film.c"
+    "${NATIVE_C_DIR}/tools.c"
     "${NATIVE_C_DIR}/orient.c"
     "${NATIVE_C_DIR}/xtrans.c"
     "${NATIVE_C_DIR}/xfilm.c"

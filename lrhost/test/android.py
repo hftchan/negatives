@@ -93,9 +93,12 @@ def _():
     adb('shell', 'am', 'start', '-n', f'{APP}/.MainActivity', check=True)
     wait(lambda: find('Emulator'), 'the roll', 120)
 
-@step('Opening the roll fetches the photos')
+@step('Opening the roll loads previews and Download All fetches the originals')
 def _():
     tap('Emulator')
+    wait(lambda: find('Download All.*') and find('Choose Photos') and find('Edit previews'), 'download controls', 60)
+    wait(lambda: find('E1, not downloaded, not edited'), 'thumbnail before RAW', 60)
+    tap('Download All.*')
     wait(lambda: sum(bool(re.match(r'E\d, (not )?edited', x)) for x in labels()) == 4, 'four photos', 240)
 
 @step('It finds out which way is up, the film and an automatic print, and calls none of it an edit')
@@ -181,6 +184,61 @@ def _():
     assert '"print"' in v['filmLab'], v['filmLab'][:200]
     adb('shell', 'input', 'keyevent', 'BACK'); time.sleep(1)
     wait(lambda: find('E1, converted'), 'the mark')
+
+@step('Dust is tapped away in the Repair tab and can come back')
+def _():
+    tap('E1, converted'); tap('Edit', 60); tap('Repair', 60); tap('Dust', 60)
+    w, h = map(int, re.findall(r'(\d+)x(\d+)', adb('shell', 'wm', 'size'))[-1])
+    def spot(x, y): adb('shell', 'input', 'tap', str(int(w * x)), str(int(h * y))); time.sleep(1)
+    spot(.45, .3); wait(lambda: find('1 mark removed'), 'the first mark', 30); shot('dust')
+    spot(.6, .34); wait(lambda: find('2 marks removed'), 'the second mark', 30)
+    spot(.6, .34); wait(lambda: find('1 mark removed'), 'a tap on the ring brings it back', 30)
+    tap('Hair'); spot(.35, .27); wait(lambda: find('Now tap the other end.'), 'the first end', 30)
+    spot(.55, .33); wait(lambda: find('2 marks removed'), 'the hair', 30); time.sleep(2); drawn('dust and hair')
+    tap('Undo Last'); wait(lambda: find('1 mark removed'), 'undo', 30)
+    tap('Apply|Done')
+    v = wait(lambda: (lambda v: 'NegativesDust' in (v.get('snap') or '') and v)(cloud()['photos']['E1.RAF']), 'the mark on the mini PC', 60)
+    m = re.search(r'NegativesDust"?\]?\s*=\s*"([^"]*)"', v['snap'])
+    assert m and len(m[1].split()) == 6, v['snap'][:300]
+    adb('shell', 'input', 'keyevent', 'BACK'); time.sleep(1)
+    wait(lambda: find('E1, converted'), 'the grid')
+    return m[1]
+
+@step('Curve, detail, dodge and burn, and undo')
+def _():
+    def tab(name):
+        # the row of tabs scrolls: bring the later ones on
+        for _ in range(4):
+            if find(name): break
+            at = find('Light') or find('Curve') or find('Detail')
+            if at: adb('shell', 'input', 'swipe', str(at[0] + 250), str(at[1]), str(max(5, at[0] - 350)), str(at[1]), '300')
+            time.sleep(1)
+        tap(name)
+    def tapdown(name):
+        # further down in the panel
+        for _ in range(5):
+            if find(name): break
+            adb('shell', 'input', 'swipe', str(w // 2), str(h * 86 // 100), str(w // 2), str(h * 72 // 100), '400'); time.sleep(1)
+        tap(name)
+    w, h = map(int, re.findall(r'(\d+)x(\d+)', adb('shell', 'wm', 'size'))[-1])
+    tap('E1, converted'); tap('Edit', 60); wait(lambda: find('Histogram. [0-9].*'), 'the histogram', 60)
+    before = find('Histogram. [0-9].*'); assert before
+    tab('Curve'); tap('Start From'); tap('Faded blacks'); wait(lambda: find('All curve, 4 points'), 'the curve', 30); drawn('curve')
+    tap('Undo'); wait(lambda: find('All curve, 2 points'), 'undo', 30)
+    tap('Redo'); wait(lambda: find('All curve, 4 points'), 'redo', 30)
+    tab('Detail'); tapdown('True Grain'); drawn('detail')
+    tab('Dodge/Burn'); tap('Circle'); at = wait(lambda: find('Middle'), 'the dots on the photo', 30); wait(lambda: find('Exposure'), 'its sliders', 30); drawn('burn')
+    adb('shell', 'input', 'swipe', str(at[0]), str(at[1]), str(at[0] + 90), str(at[1] + 40), '600'); time.sleep(1)
+    to = wait(lambda: find('Middle'), 'the dot after the drag', 30)
+    assert abs(to[0] - at[0] - 90) < 40 and abs(to[1] - at[1] - 40) < 40, f'dragged from {at} to {to}'
+    tap('Apply|Done')
+    v = wait(lambda: (lambda v: 'NegativesPrint' in (v.get('snap') or '') and v)(cloud()['photos']['E1.RAF']), 'the tools on the mini PC', 60)
+    m = re.search(r'NegativesPrint"?\]?\s*=\s*"([^"]*)"', v['snap'])
+    assert m and 'curve=0.0000,0.0700' in m[1] and ';light=1,' in m[1] and ';real=1' in m[1], v['snap'][:400]
+    assert m[1] in v['filmLab'].replace('\\/', '/'), 'the recipe and the settings must say the same'
+    adb('shell', 'input', 'keyevent', 'BACK'); time.sleep(1)
+    wait(lambda: find('E1, converted'), 'the grid')
+    return m[1]
 
 @step('Everything is still there after a restart')
 def _():

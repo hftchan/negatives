@@ -299,7 +299,7 @@ private val pictures = object : android.util.LruCache<ByteArray, android.graphic
 }
 
 @Composable
-private fun rememberPicture(jpg: ByteArray?): android.graphics.Bitmap? {
+internal fun rememberPicture(jpg: ByteArray?): android.graphics.Bitmap? {
     var bm by remember(jpg) { mutableStateOf(jpg?.let { pictures.get(it) }) }
     LaunchedEffect(jpg) {
         if (jpg != null && bm == null) bm = withContext(Dispatchers.Default) {
@@ -396,7 +396,7 @@ fun DownloadBanner(state: NegativesAppState, excludingRollId: String?) {
                     maxLines = 1, overflow = TextOverflow.Ellipsis
                 )
                 LinearProgressIndicator(
-                    progress = { done.toFloat() / total.toFloat() },
+                    progress = { r.progress },
                     color = FilmAmber,
                     modifier = Modifier.fillMaxWidth().height(4.dp).clip(CircleShape)
                 )
@@ -406,7 +406,7 @@ fun DownloadBanner(state: NegativesAppState, excludingRollId: String?) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
             }
-            OutlinedButton(onClick = { state.pauseAllBackgroundWork() }, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)) {
+            OutlinedButton(onClick = { active.forEach(state::pauseDownloads) }, contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp)) {
                 Text("Pause")
             }
         }

@@ -37,6 +37,9 @@ fun RollScreen(
     onPickFiles: (RollModel) -> Unit
 ) {
     var selecting by remember { mutableStateOf(false) }
+    var drafting by remember(roll.id) { mutableStateOf(false) }
+    var draft by remember(roll.id) { mutableStateOf<String?>(null) }
+    draft?.let { name -> DraftEditor(roll, name, state) { draft = null } }
     val picked = remember { mutableStateListOf<PhotoModel>() }
     val pickedGhosts = remember { mutableStateListOf<String>() }
     var showMore by remember { mutableStateOf(false) }
@@ -69,6 +72,7 @@ fun RollScreen(
     Scaffold(
         containerColor = Color.Black,
         topBar = {
+          Column {
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = Color.Black),
                 title = {
@@ -125,6 +129,10 @@ fun RollScreen(
                     }
                 }
             )
+            if (!selecting && (roll.ghosts.isNotEmpty() || isDownloadingThis)) {
+                AlbumDownloads(roll, state, drafting, { drafting = !drafting }, { selecting = true })
+            }
+          }
         },
         bottomBar = {
             Column(modifier = Modifier.fillMaxWidth().background(FilmSurface).navigationBarsPadding()) {
@@ -235,6 +243,8 @@ fun RollScreen(
                                 .clickable(enabled = roll.cloud[n] == true) {
                                     if (selecting) {
                                         if (isOn) pickedGhosts.remove(n) else pickedGhosts.add(n)
+                                    } else if (drafting) {
+                                        draft = n
                                     } else {
                                         roll.openNext = n
                                         state.fetchOriginals(roll, first = n)
@@ -263,46 +273,6 @@ fun RollScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    if (isDownloadingThis) {
-                        val total = max(1, if (roll.downloadBatchTotal > 0) roll.downloadBatchTotal else roll.totalCount)
-                        val done = if (roll.downloadBatchTotal > 0) roll.downloadBatchDone.coerceAtMost(total) else roll.photos.size
-                        Text("Downloading originals · $done of $total", style = MaterialTheme.typography.bodyMedium)
-                        LinearProgressIndicator(
-                            progress = { done.toFloat() / total.toFloat() },
-                            color = FilmAmber,
-                            modifier = Modifier.fillMaxWidth(0.8f)
-                        )
-                        Text(
-                            "Runs in Android foreground service — safe to leave this screen or lock your phone.",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            textAlign = TextAlign.Center
-                        )
-                        OutlinedButton(onClick = { state.pauseDownloads(roll) }) { Text("Pause") }
-                    } else if (roll.ghosts.isNotEmpty()) {
-                        val n = state.missingCloudNames(roll).size
-                        if (n > 0) {
-                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                                OutlinedButton(onClick = { selecting = true }, enabled = state.canSync) {
-                                    Icon(Icons.Default.CheckCircle, null, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("Choose Photos")
-                                }
-                                OutlinedButton(onClick = { state.fetchOriginals(roll) }, enabled = state.canSync) {
-                                    Icon(Icons.Default.CloudDownload, null, modifier = Modifier.size(18.dp))
-                                    Spacer(Modifier.width(6.dp))
-                                    Text("All $n · ${formatBytes(state.missingBytes(roll))}")
-                                }
-                            }
-                            Text(
-                                if (state.canSync) "Automatic previews. Tap a photo to download and open it, or Choose Photos to pick some."
-                                else "Turn off Offline Mode to download originals.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                textAlign = TextAlign.Center
-                            )
-                        }
-                    }
                     if (roll.photos.isNotEmpty()) {
                         val untouched = roll.films.sumOf { f -> f.names.count { !mark(it).touched } }
                         Text(

@@ -7,6 +7,7 @@ struct FilmLabPanel: View {
   @Environment(Model.self) private var m
   @State private var tab = Tab.film
   @State private var analyzing = false
+  @State private var usedDraft: String?
   @AppStorage("editor.sliderPresets") private var stored = Data()
   @State private var naming = false
   @State private var styleName = ""
@@ -15,9 +16,14 @@ struct FilmLabPanel: View {
     case film = "Film"
     case tone = "Tone"
     case color = "Color"
+    case curve = "Curve"
+    case detail = "Detail"
+    case local = "Local"
     case split = "Split"
     case repair = "Repair"
     var id: String { rawValue }
+    var title: String { switch self { case .tone: "Light"; case .color: "Colour"; case .local: "Dodge/Burn"; default: rawValue } }
+    var symbol: String { switch self { case .film: "film"; case .tone: "sun.max"; case .color: "paintpalette"; case .curve: "point.topleft.down.to.point.bottomright.curvepath"; case .detail: "triangle"; case .local: "circle.lefthalf.filled"; case .split: "circle.grid.2x1"; case .repair: "bandage" } }
   }
 
   private var recipe: FilmLab.Recipe { photo.filmLab ?? FilmLab.Recipe() }
@@ -28,6 +34,11 @@ struct FilmLabPanel: View {
   private func bind(_ s: FilmPrint.Slider, scale: Double = 100) -> Binding<Double> { Binding(get: { ((print?[s] ?? 0) * scale).rounded() }, set: { v in change { $0[s] = v / scale } }) }
   private func slider(_ title: String, _ s: FilmPrint.Slider, _ range: ClosedRange<Double> = -100...100, scale: Double = 100, unit: String = "", left: String? = nil, right: String? = nil) -> some View { LabSlider(title: title, value: bind(s, scale: scale), range: range, defaultValue: s.normal * scale, unit: unit, left: left, right: right) }
 
+  private var tabs: [Tab] { print == nil ? (isBW ? [.film, .tone] : [.film, .tone, .color, .split]) : isBW ? [.film, .tone, .curve, .detail, .local, .repair] : [.film, .tone, .color, .curve, .detail, .local, .repair] }
+  private var tools: Binding<PrintTools>? { print == nil ? nil : Binding(get: { print?.tools ?? PrintTools() }, set: { t in change { $0.tools = t } }) }
+  private func tool(_ title: String, _ k: WritableKeyPath<PrintTools, Double>, _ range: ClosedRange<Double> = -100...100, normal: Double = 0, scale: Double = 100, unit: String = "", left: String? = nil, right: String? = nil) -> some View {
+    LabSlider(title: title, value: Binding(get: { ((print?.tools[keyPath: k] ?? normal) * scale).rounded() }, set: { v in change { $0.tools[keyPath: k] = v / scale } }), range: range, defaultValue: normal * scale, unit: unit, left: left, right: right)
+  }
   private func update(_ mutate: (inout FilmLab.Recipe) -> Void) {
     var r = recipe
     mutate(&r)
@@ -40,25 +51,18 @@ struct FilmLabPanel: View {
 
   var body: some View {
     VStack(spacing: 0) {
-      Picker("", selection: $tab) {
-        ForEach(Tab.allCases) { t in
-          if !(print == nil && t == .repair) && !(isBW && (t == .color || t == .split)) && !(print != nil && t == .split) {
-            Text(t.rawValue).tag(t)
-          }
-        }
-      }
-      .pickerStyle(.segmented)
-      .padding(.horizontal, 14)
-      .padding(.bottom, 8)
+      LabTabs(tab: $tab, tabs: tabs)
+      .padding(.bottom, 4)
       .onChange(of: isBW) { _, bw in
         if bw && (tab == .color || tab == .split) { tab = .tone }
       }
-      .onChange(of: print != nil) { _, new in if new && tab == .split { tab = isBW ? .tone : .color }; if !new && tab == .repair { tab = .film } }
+      .onChange(of: print != nil) { _, new in if new && tab == .split { tab = isBW ? .tone : .color }; if !new && !tabs.contains(tab) { tab = .film } }
       .onChange(of: photo.version) { _, _ in report = "" }
       .onChange(of: photo.id) { _, _ in report = "" }
-      .onDisappear { m.greyPick = false }
-      .onReceive(NotificationCenter.default.publisher(for: .tool)) { if let t = ($0.object as? String).flatMap(Tab.init(rawValue:)) { tab = t } }
+      .onDisappear { m.greyPick = false; m.dustTool = nil; m.lightAt = nil }
+      .onReceive(NotificationCenter.default.publisher(for: .tool)) { if let t = ($0.object as? String).flatMap(Tab.init(rawValue:)), tabs.contains(t) { tab = t } }
 
+      if print != nil, tab != .curve, tab != .repair { HistogramView(photo: photo, bw: isBW).padding(.horizontal, 14).padding(.bottom, 6) }
       Divider().opacity(0.5)
 
       ScrollView {
@@ -67,6 +71,9 @@ struct FilmLabPanel: View {
           case .film: if print != nil { filmTab2 } else { filmTab }
           case .tone: if print != nil { toneTab2 } else { toneTab }
           case .color: if print != nil { colorTab2 } else { colorTab }
+          case .curve: if let t = tools { CurveEditor(tools: t, bw: isBW, photo: photo) }
+          case .detail: detailTab
+          case .local: if let t = tools { LightsView(tools: t, photo: photo, bw: isBW) }
           case .split: splitTab
           case .repair: repairTab
           }
@@ -76,7 +83,8 @@ struct FilmLabPanel: View {
       }
 
       .id(tab)
-      .onChange(of: tab) { _, _ in m.greyPick = false }
+      .onChange(of: tab) { _, _ in m.greyPick = false; m.dustTool = nil; m.lightAt = nil }
+      .onChange(of: photo) { _, _ in m.hairFrom = nil }
       Divider().opacity(0.5)
 
       HStack(spacing: 10) {
@@ -88,6 +96,8 @@ struct FilmLabPanel: View {
             .font(.subheadline)
         }
         Spacer(minLength: 0)
+        Button("Undo", systemImage: "arrow.uturn.backward") { m.undoFilmLab(photo) }.labelStyle(.iconOnly).disabled(m.past[photo.id]?.isEmpty != false).keyboardShortcut("z", modifiers: .command).accessibilityIdentifier("undo")
+        Button("Redo", systemImage: "arrow.uturn.forward") { m.redoFilmLab(photo) }.labelStyle(.iconOnly).disabled(m.next[photo.id]?.isEmpty != false).keyboardShortcut("z", modifiers: [.command, .shift]).accessibilityIdentifier("redo")
         Button { m.commitFilmLab() } label: {
           Text("Apply").fontWeight(.semibold)
         }
@@ -144,6 +154,13 @@ struct FilmLabPanel: View {
   @ViewBuilder private var filmTab2: some View {
     if let q = print {
       method
+      if let draft = ThumbnailDraft.read(photo.id) {
+        Button(usedDraft == photo.id ? "Draft applied" : "Use preview draft") {
+          change { draft.apply(&$0) }
+          usedDraft = photo.id
+          m.filmLabSession?.usedDrafts.insert(photo.id)
+        }.buttonStyle(.bordered).disabled(usedDraft == photo.id)
+      }
       if q.old {
         VStack(alignment: .leading, spacing: 6) {
           Button { m.renewFilmLab() } label: { Label("Use New Colours", systemImage: "sparkles").frame(maxWidth: .infinity) }.buttonStyle(.borderedProminent).foregroundStyle(.black)
@@ -179,17 +196,47 @@ struct FilmLabPanel: View {
     Divider().opacity(0.4)
     slider("Highlights", .highlights, left: "Recover", right: "Brighten")
     if print?.old == true { Button("Update tone controls for this photo") { change { $0.renew() } }.buttonStyle(.bordered) }
+    if print?.oldTone == true {
+      Button { change { $0.tools.tone = 2 } } label: { Label("Use New Shadows, Whites and Blacks", systemImage: "sparkles").frame(maxWidth: .infinity) }.buttonStyle(.bordered)
+      Text("This edit keeps the sliders of 3.9, which could crush blacks and shift their colour. The new ones keep every step. Check the photo afterwards.").font(.caption).foregroundStyle(.secondary)
+    }
     slider("Shadows", .shadows)
     slider("Whites", .whites, left: "Faded", right: "Bright")
     slider("Blacks", .blacks, left: "Deep", right: "Faded")
-    Divider().opacity(0.4)
-    LabSlider(title: "Scan Detail", value: Binding(get: { (print?.detail ?? FilmPrint.usualDetail).rounded() }, set: { v in change { $0.detail = v } }), range: 0...100, defaultValue: FilmPrint.usualDetail, unit: "%", left: "As scanned", right: "Sharpest film")
-    Text("Takes out the blur of the scanning lens. Zoom in to see it. Fujifilm X-Trans cameras only.").font(.caption).foregroundStyle(.secondary)
     if isBW { Divider().opacity(0.4)
       slider("Toning", .warmth, left: "Cold", right: "Sepia")
       slider("Toning Tint", .tint, left: "Green", right: "Magenta")
       slider("Shadow Toning", .shadowWarmth, left: "Cold", right: "Sepia")
       slider("Highlight Toning", .highlightWarmth, left: "Cold", right: "Sepia") }
+  }
+  @ViewBuilder private var detailTab: some View {
+    if let q = print {
+      Text("Sharpness").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+      tool("Sharpen", \.sharp, 0...100)
+      tool("Radius", \.radius, 1...8, normal: 3, scale: 1, unit: " px", left: "Fine", right: "Wide")
+      if photo.shot?.info.period == 6 {
+        LabSlider(title: "Scan Detail", value: Binding(get: { q.detail.rounded() }, set: { v in change { $0.detail = v } }), range: 0...100, defaultValue: FilmPrint.usualDetail, unit: "%", left: "As scanned", right: "Sharpest film")
+      }
+      Text("Sharpen follows contours and leaves the grain between them alone. Scan Detail takes out the blur of the scanning lens. Zoom in to judge both.").font(.caption).foregroundStyle(.secondary)
+      Divider().opacity(0.4)
+      Text("Grain").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+      if photo.shot?.info.period == 6 {
+        Toggle("True Grain", isOn: Binding(get: { q.tools.real > 0 }, set: { v in change { $0.tools.real = v ? 1 : 0 } })).font(.subheadline).accessibilityIdentifier("true-grain")
+        Text("The film holds finer grain than the scan shows: the scanning lens blurs it. True Grain sharpens the grain together with the picture, closer to what is on the film. Off, grain stays as soft as it was scanned.").font(.caption).foregroundStyle(.secondary)
+      }
+      tool("Even Grain", \.even, 0...100, unit: "%", left: "As scanned", right: "Even")
+      tool("Grain", \.grain, left: "Smoother", right: "Stronger")
+      Text("Thin, underexposed parts of a negative print up to five times grainier than the rest. Even Grain brings them back to what the film shows at a normal exposure. It adds nothing that is not in the scan.").font(.caption).foregroundStyle(.secondary)
+      Divider().opacity(0.4)
+      Text("Presence").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+      tool("Clarity", \.clarity, left: "Softer", right: "Clearer")
+      tool("Contrast Mask", \.mask, left: "Deeper", right: "Open shadows")
+      Text("The contrast mask is the darkroom way to fit a bright sky and dark ground on one print: large areas move closer together, small detail keeps its contrast.").font(.caption).foregroundStyle(.secondary)
+      Divider().opacity(0.4)
+      tool("Vignette", \.vignette, left: "Darker", right: "Brighter")
+      if q.tools.vignette != 0 { tool("Vignette Middle", \.middle, 0...100, normal: 0.5, unit: "%", left: "Small", right: "Large") }
+      Button("Reset Detail") { change { let n = PrintTools(); $0.tools.sharp = 0; $0.tools.radius = n.radius; $0.tools.grain = 0; $0.tools.even = 0; $0.tools.real = 0; $0.tools.clarity = 0; $0.tools.mask = 0; $0.tools.vignette = 0; $0.tools.middle = n.middle; $0.detail = FilmPrint.usualDetail } }.buttonStyle(.bordered).font(.subheadline)
+    }
   }
   @State private var report = ""
   @State private var checking = false
@@ -210,7 +257,7 @@ struct FilmLabPanel: View {
       defer { checking = false }
       do {
         let r = try await engine.raw.run {
-          try engine.withRaw(file) { h, _ -> NRScanReport in
+          try engine.withRaw(file, marks: DustMarks.text(settings)) { h, _ -> NRScanReport in
             var w: Int32 = 0, height: Int32 = 0, scale = [Float](repeating: 0, count: 3), out = NRScanReport()
             guard nr_raw_full(h.h, quality, &w, &height, &scale) != nil, nr_raw_report(h.h, &out) != 0 else { throw Fail("Could not check this scan") }
             return out
@@ -221,12 +268,35 @@ struct FilmLabPanel: View {
       } catch { report = error.localizedDescription }
     }
   }
+  @ViewBuilder private var dustTool: some View {
+    let marks = DustMarks(photo.s)
+    VStack(alignment: .leading, spacing: 8) {
+      Text("Remove by hand").font(.subheadline)
+      Picker("Remove by hand", selection: Binding(get: { m.dustTool }, set: { m.dustTool = $0 })) {
+        Text("Off").tag(Model.DustTool?.none); Text("Dust").tag(Model.DustTool?.some(.dot)); Text("Hair").tag(Model.DustTool?.some(.hair))
+      }.pickerStyle(.segmented).accessibilityIdentifier("dust-tool")
+      if let tool = m.dustTool {
+        Text(tool == .dot ? "Zoom in and tap the dust. Tap a ring to bring that spot back." : m.hairFrom == nil ? "Zoom in and tap one end of the hair. For a curved hair, do it in pieces." : "Now tap the other end.").font(.caption).foregroundStyle(.secondary)
+        LabSlider(title: "Size", value: Binding(get: { m.dustSize }, set: { m.dustSize = $0 }), range: 5...40, defaultValue: 14, unit: "")
+      }
+      if !marks.list.isEmpty {
+        HStack {
+          Text(marks.list.count == 1 ? "1 mark removed" : "\(marks.list.count) marks removed").font(.caption).foregroundStyle(.secondary)
+          Spacer()
+          Button("Undo Last") { var x = marks; x.list.removeLast(); m.setDust(photo, x) }
+          Button("Bring All Back", role: .destructive) { m.setDust(photo, DustMarks()) }
+        }.font(.subheadline).buttonStyle(.bordered)
+      }
+    }
+  }
   @ViewBuilder private var repairTab: some View {
     if let info = photo.shot?.info, let q = print {
       Label(info.model + (info.period == 6 ? " · X-Trans" : " · Bayer"), systemImage: "camera").font(.subheadline.bold())
+      dustTool
+      Divider().opacity(0.4)
       repairPicker("Dust and hairs", .dust)
       repairPicker("Lens colour fringes", .fringe)
-      Text("Auto follows Clean up film scans for X-Trans. On and Off override it. Zoom in to check repairs on the full scan. Dust removal protects detailed areas.").font(.caption).foregroundStyle(.secondary)
+      Text("Auto follows Clean up film scans for X-Trans. On and Off override it. Zoom in to check repairs on the full scan. Automatic dust removal leaves detailed areas such as faces alone. Use Dust or Hair above for those.").font(.caption).foregroundStyle(.secondary)
       slider("Colour noise", .chroma, 0...100, unit: "%")
       slider("Smooth grain", .grain, 0...100, unit: "%")
       Text("Use Colour noise for coloured speckles. Leave Smooth grain at zero to keep the film texture.").font(.caption).foregroundStyle(.secondary)
@@ -251,6 +321,9 @@ struct FilmLabPanel: View {
     slider("Highlight Tint", .highlightTint, left: "Green", right: "Magenta")
     Divider().opacity(0.4)
     slider("Saturation", .saturation)
+    tool("Vibrance", \.vibrance, left: "Muted", right: "Quiet colours first")
+    if let t = tools { MixerView(tools: t) }
+    Divider().opacity(0.4)
     slider("Skies", .skies, left: "Cyan", right: "Deep blue")
     slider("Stone and Skin", .stone, left: "Pink", right: "Golden")
     slider("Greens", .leaves, left: "Muted", right: "Rich")
@@ -390,7 +463,7 @@ struct FilmLabPanel: View {
   }
 }
 
-private struct LabSlider: View {
+struct LabSlider: View {
   let title: String
   @Binding var value: Double
   let range: ClosedRange<Double>

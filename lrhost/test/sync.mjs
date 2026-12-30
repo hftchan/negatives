@@ -5,6 +5,7 @@ import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync, rmSync, statSync, utimesSync, unlinkSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import http from 'node:http';
 import { connect, createServer } from 'node:net';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -331,3 +332,79 @@ echo "${line}"
     assert.equal(p.auto4, values.slice(0, 31).join(' '));
     assert.equal(p.filmLab, 'my edit');
   });
+
+test('originals take the fast route and never depend on it', { timeout: 30000 }, async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'negatives-fast-'));
+  const cfg = { state: join(dir, 'state'), host: '127.0.0.1', port: await port(), publicPort: await port() };
+  // stands in for cloudflared: its status page, and the tunnel that leads back to the public port
+  let mode = 'works', through = 0;
+  const seen = [];
+  const tunnel = http.createServer((q, s) => {
+    if (q.url === '/quicktunnel') return s.end(JSON.stringify({ hostname: mode === 'none' ? '' : 'http://127.0.0.1:' + tunnel.address().port }));
+    seen.push(q.url);
+    if (mode === 'dead') { s.statusCode = 530; return s.end('tunnel error'); }
+    through++;
+    http.get({ port: cfg.publicPort, host: '127.0.0.1', path: q.url, headers: { ...q.headers, 'cf-ray': 'x' } }, r => {
+      s.writeHead(r.statusCode, r.headers);
+      if (mode === 'cut' && !q.url.includes('name=ping')) { s.write('part'); return setTimeout(() => s.destroy(), 50); }
+      r.pipe(s);
+    });
+  }).listen(0, '127.0.0.1');
+  await once(tunnel, 'listening');
+  cfg.fast = { status: 'http://127.0.0.1:' + tunnel.address().port, every: 150, patience: 100, rest: 1500 };
+  writeFileSync(join(dir, 'config.json'), JSON.stringify(cfg));
+  const proc = spawn(process.execPath, [fileURLToPath(new URL('../serve.mjs', import.meta.url)), join(dir, 'config.json')]);
+  t.after(async () => {
+    tunnel.closeAllConnections(); tunnel.close();
+    if (proc.exitCode == null && proc.kill()) await once(proc, 'exit');
+    rmSync(dir, { recursive: true, force: true });
+  });
+  proc.stderr.pipe(process.stderr);
+  await listening(proc, 'fast route on');
+  proc.stdout.resume();
+  const token = readFileSync(join(dir, 'token'), 'utf8').trim(), pub = 'http://127.0.0.1:' + cfg.publicPort, home = pub + '/' + token;
+  const names = ['A 影 #1.RAF', 'B.RAF', 'C.RAF', 'D.RAF', 'E.RAF', 'F.RAF', 'G.RAF'], raw = Buffer.from('raw bytes of one photo');
+  const at = (base, name) => base + '/sync/raw?' + new URLSearchParams({ roll: 'r1', name });
+  for (const n of names) assert.equal((await fetch(at(home, n), { method: 'POST', body: raw })).status, 200);
+  const get = async (url, o) => { const r = await fetch(url, o); return { status: r.status, to: r.headers.get('location'), body: Buffer.from(await r.arrayBuffer()) }; };
+  const wait = ms => new Promise(r => setTimeout(r, ms));
+
+  // a device that knows nothing about this still gets its photo, through the tunnel
+  through = 0;
+  assert.deepEqual((await get(at(home, names[0]))).body, raw);
+  assert.equal(through >= 1, true);
+  assert.equal(seen.some(u => u.includes(token)), false, 'the secret must never go through the tunnel');
+  // asking twice means it did not arrive, so then it comes from here; another device is not held back by that
+  assert.equal((await get(at(home, names[0]), { redirect: 'manual' })).status, 200);
+  assert.equal((await get(at(home, names[0]), { redirect: 'manual', headers: { 'user-agent': 'tablet' } })).status, 307);
+
+  // the link opens that photo and nothing else
+  const link = (await get(at(home, names[1]), { redirect: 'manual' })).to, tail = link.slice(link.indexOf('/fast/'));
+  assert.equal((await get(pub + tail)).status, 200);
+  for (const bad of [tail.replace('B.RAF', 'C.RAF'), tail.replace('r1', 'r2'), tail.replace(/until=\d/, 'until=9'), tail.replace(/fast\/./, 'fast/'), '/fast/', '/fast/x?name=ping', '/fast/%zz'])
+    assert.equal((await get(pub + bad)).status, 404, bad);
+  assert.equal((await fetch(pub + tail, { method: 'POST', body: 'x' })).status, 404);
+  // at home, on the private address, nothing is sent away
+  assert.equal((await get(at('http://127.0.0.1:' + cfg.port, names[2]), { redirect: 'manual' })).status, 200);
+
+  // the tunnel cuts a photo off: asking again gives the whole photo from here
+  mode = 'cut';
+  await assert.rejects(get(at(home, names[3])));
+  assert.deepEqual(await get(at(home, names[3]), { redirect: 'manual' }), { status: 200, to: null, body: raw });
+  // it dies without a word: the first try fails, the second does not, and soon nobody is sent there at all
+  mode = 'dead';
+  const first = await get(at(home, names[4]));
+  if (first.status !== 200) assert.equal((await get(at(home, names[4]))).status, 200);
+  await wait(400);
+  assert.equal((await get(at(home, names[5]), { redirect: 'manual' })).status, 200);
+  // it comes back
+  mode = 'works';
+  await wait(400);
+  const later = { redirect: 'manual', headers: { 'user-agent': 'later' } };
+  assert.equal((await get(at(home, names[5]), later)).status, 307);
+  // a network that blocks the tunnel: three photos nobody came for, then all of them come from here
+  await get(at(home, names[6]), later);
+  await get(at(home, names[2]), later);
+  await wait(250);
+  assert.equal((await get(at(home, names[1]), later)).status, 200);
+});

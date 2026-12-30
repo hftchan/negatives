@@ -12,6 +12,7 @@ import { randomUUID, randomBytes, createHash, timingSafeEqual } from 'node:crypt
 import { pack } from './pack.mjs';
 import { positivePreview, autoThumb, userThumb } from './preview.mjs';
 import { orientation, ownLook } from './orient.mjs';
+import { fastRoute } from './fast.mjs';
 
 const cfgPath = process.argv[2] || 'config.json';
 const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
@@ -87,6 +88,8 @@ if (cfg.publicPort) {
   publicToken = fs.readFileSync(tokenFile, 'utf8').trim();
   if (publicToken.length < 20) throw Error('Public token in ' + tokenFile + ' is too short');
 }
+// Originals may take a quicker road than the permanent address (see fast.mjs)
+const fast = cfg.publicPort && cfg.fast ? fastRoute(cfg.fast, publicToken) : null;
 
 const body = (q, max) => new Promise((ok, no) => {
   const b = [];
@@ -378,6 +381,15 @@ async function handle(q, s, isPublic) {
   };
   try {
     let rawUrl = q.url || '/';
+    if (isPublic && fast?.mine(rawUrl)) {
+      const f = fast.open(rawUrl);
+      if (!f || (q.method !== 'GET' && q.method !== 'HEAD')) return send(404, 'not found');
+      if (f.ping) return send(200, 'ok');
+      const file = ROLL_RE.test(f.roll) && validName(f.name) ? path.join(rollPaths(f.roll).rawDir, f.name) : '';
+      if (!file || !fs.existsSync(file)) return send(404, 'no raw');
+      if (q.method === 'GET') fast.follow(f, s);
+      return streamFile(q, s, file, 'application/octet-stream', undefined, 'private, no-store');
+    }
     if (isPublic) {
       const stripped = checkToken(rawUrl);
       if (stripped === null) return send(404, 'not found');
@@ -601,6 +613,11 @@ async function handle(q, s, isPublic) {
         return send(200, JSON.stringify({ ok: true, size: bytes }), TY.json);
       }
       if (!fs.existsSync(dest)) return send(404, 'no raw');
+      const quicker = isPublic && q.method === 'GET' && !q.headers['cf-ray'] && fast?.offer(id, name, [q.headers['x-forwarded-for'], q.headers['user-agent']].join(' '));
+      if (quicker) {
+        s.writeHead(307, { location: quicker, 'content-length': 0, 'cache-control': 'no-store' });
+        return s.end();
+      }
       return streamFile(q, s, dest, 'application/octet-stream');
     }
 
@@ -731,6 +748,9 @@ function streamFile(q, s, filePath, contentType, disposition, cache = 'no-cache'
   const st = fs.statSync(filePath);
   const size = st.size;
   q.socket?.setNoDelay?.(true);
+  // The relay keeps a download open after the device has gone away. Three minutes without a byte moving ends it.
+  s.setTimeout(180000, () => s.destroy());
+  s.on('finish', () => q.socket?.setTimeout?.(0));
   const base = { 'content-type': contentType, 'accept-ranges': 'bytes', 'cache-control': cache };
   if (disposition) base['content-disposition'] = disposition;
   const range = q.headers.range;

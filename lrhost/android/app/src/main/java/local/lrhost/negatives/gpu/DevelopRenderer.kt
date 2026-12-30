@@ -12,6 +12,7 @@ import android.os.Process
 import local.lrhost.negatives.engine.ColorSpaceMode
 import local.lrhost.negatives.engine.CurveTable
 import local.lrhost.negatives.engine.DevelopPlan
+import local.lrhost.negatives.engine.Finish
 import local.lrhost.negatives.engine.Framing
 import local.lrhost.negatives.engine.HardwareProfile
 import local.lrhost.negatives.engine.NativeBridge
@@ -46,8 +47,8 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
         val bareNegative: Boolean = false
     )
 
-    private class TexEntry(val id: String, val texId: Int, val w: Int, val h: Int, val level: Int, val bytes: Long)
-    private class PendingUpload(val id: String, val pic: Pic, val level: Int)
+    private class TexEntry(val id: String, val texId: Int, val w: Int, val h: Int, val level: Int, val bytes: Long, val marks: String)
+    private class PendingUpload(val id: String, val pic: Pic, val level: Int, val marks: String)
 
     @Volatile var currentDraw: DrawRequest? = null
     @Volatile var compareDraw: DrawRequest? = null
@@ -72,10 +73,19 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
     private var fpsCount = 0
     private var fpsWindowStartNs = 0L
     private val curveFloatBuf: ByteBuffer = ByteBuffer.allocateDirect(5 * CurveTable.LEN * 4).order(ByteOrder.nativeOrder())
-    private val uniforms = FloatArray(72)
+    private val uniforms = FloatArray(UNIFORMS)
+    private var lightLoc = -1
+    private var baseLoc = -1
+    /** The maps of the light and detail tools on the graphics chip, the newest last. */
+    private val finishTex = ArrayList<Pair<Finish, IntArray>>()
+    private var blankTex = 0
 
-    fun queueUpload(photoId: String, pic: Pic, level: Int) {
-        pendingUploads.add(PendingUpload(photoId, pic, level))
+    /** Show in colour what is pure black or white. */
+    @Volatile var clipping = false
+
+    /** marks: the dust and hairs that were left out of this picture */
+    fun queueUpload(photoId: String, pic: Pic, level: Int, marks: String = "") {
+        pendingUploads.add(PendingUpload(photoId, pic, level, marks))
     }
 
     /** Which photo the one full-size texture shows, and how its colour was made. */
@@ -89,6 +99,9 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
         texCache.any { it.id == photoId && it.level >= minLevel }
     }
 
+    /** The dust and hairs that were left out of the picture this photo is drawn from. */
+    fun marksOf(photoId: String): String = synchronized(texLock) { texCache.firstOrNull { it.id == photoId }?.marks ?: "" }
+
     fun dropPhoto(photoId: String) {
         pendingDrops.add(photoId)
     }
@@ -101,12 +114,18 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
         hw.gpuRenderer = GLES32.glGetString(GLES32.GL_RENDERER) ?: "OpenGL ES"
         hw.attachRenderThread(Process.myTid(), hw.displayRefreshHz)
 
-        program = linkProgram(VERT_SHADER, FRAG_SHADER)
+        // the same numbers as in render.c
+        val k = NativeBridge.nativeFinishConstants()
+        var frag = FRAG_SHADER
+        listOf("FLAT", "CONTOUR", "CLUMP", "THIN", "DENSE", "CLEAR").forEachIndexed { i, name -> frag = frag.replace("@$name", String.format(java.util.Locale.ROOT, "%.6f", k[i])) }
+        program = linkProgram(VERT_SHADER, frag)
         uLoc = GLES32.glGetUniformLocation(program, "u")
         rawLoc = GLES32.glGetUniformLocation(program, "uRaw")
         hsvLoc = GLES32.glGetUniformLocation(program, "uHsv")
         lutLoc = GLES32.glGetUniformLocation(program, "uLut")
         curveLoc = GLES32.glGetUniformLocation(program, "uCurves")
+        lightLoc = GLES32.glGetUniformLocation(program, "uLight")
+        baseLoc = GLES32.glGetUniformLocation(program, "uBase")
 
         // a plain texture: storage buffers need OpenGL ES 3.1, and everything else here works with 3.0
         val bufs = IntArray(1)
@@ -121,6 +140,11 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
         GLES32.glGenTextures(1, tex, 0)
         dummyTex3d = tex[0]
         NativeBridge.nativeGlUpload3DLutTex(dummyTex3d, floatArrayOf(0f, 0f, 0f), 1, 1, 1, false)
+        val blank = IntArray(2)
+        GLES32.glGenTextures(2, blank, 0)
+        NativeBridge.nativeGlUploadFinish(0L, blank[0], blank[1])
+        blankTex = blank[0]
+        finishTex.clear()
         lastPlanIdentity = null
         synchronized(texLock) { texCache.clear(); lutCache.clear() }
         fullMade = null
@@ -231,7 +255,20 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
         uniforms[67] = if (plan.curve != null) 1f else 0f
         uniforms[71] = if (req.bareNegative) 1f else 0f
 
-        GLES32.glUniform1fv(uLoc, 72, uniforms, 0)
+        val finish = if (req.bareNegative) null else plan.finish
+        val maps = finish?.let(::finishTextures)
+        if (finish != null) {
+            val f = finish.info
+            uniforms[71] = 2f
+            uniforms[72] = f[0]; uniforms[73] = f[1]
+            for (i in 0..2) uniforms[74 + i] = f[2 + i]
+            uniforms[77] = f[5]; uniforms[78] = f[6]; uniforms[79] = f[7]; uniforms[80] = f[8]; uniforms[81] = f[9]; uniforms[90] = f[10]; uniforms[88] = f[11]
+            uniforms[86] = 1f; uniforms[87] = 1f
+            if (finish.across > 0) { uniforms[82] = 1f / finish.across; uniforms[83] = uniforms[82] * entry.w / max(1, entry.h) }
+        }
+        uniforms[89] = if (clipping && !req.bareNegative) 1f else 0f
+
+        GLES32.glUniform1fv(uLoc, UNIFORMS, uniforms, 0)
 
         GLES32.glActiveTexture(GLES32.GL_TEXTURE0)
         GLES32.glBindTexture(GLES32.GL_TEXTURE_2D, entry.texId)
@@ -249,7 +286,26 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
         GLES32.glBindTexture(GLES32.GL_TEXTURE_2D, curveTex)
         GLES32.glUniform1i(curveLoc, 3)
 
+        GLES32.glActiveTexture(GLES32.GL_TEXTURE4)
+        GLES32.glBindTexture(GLES32.GL_TEXTURE_2D, maps?.get(0) ?: blankTex)
+        GLES32.glUniform1i(lightLoc, 4)
+
+        GLES32.glActiveTexture(GLES32.GL_TEXTURE5)
+        GLES32.glBindTexture(GLES32.GL_TEXTURE_2D, maps?.get(1) ?: blankTex)
+        GLES32.glUniform1i(baseLoc, 5)
+
         GLES32.glDrawArrays(GLES32.GL_TRIANGLE_STRIP, 0, 4)
+    }
+
+    private fun finishTextures(f: Finish): IntArray {
+        finishTex.firstOrNull { it.first === f }?.let { return it.second }
+        // the oldest pair of textures is used again: a slider makes a new map for every step
+        val ids = if (finishTex.size >= 4) finishTex.removeAt(0).second else IntArray(2).also { GLES32.glGenTextures(2, it, 0) }
+        GLES32.glActiveTexture(GLES32.GL_TEXTURE4)
+        NativeBridge.nativeGlUploadFinish(f.ptr, ids[0], ids[1])
+        java.lang.ref.Reference.reachabilityFence(f)
+        finishTex.add(Pair(f, ids))
+        return ids
     }
 
     private fun uploadCurves(plan: DevelopPlan) {
@@ -300,7 +356,7 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
         while (uploaded < 2) {
             val item = pendingUploads.poll() ?: break
             uploaded++
-            val alreadyHigher = synchronized(texLock) { texCache.any { it.id == item.id && (it.level > item.level || (it.level == item.level && item.level != 3)) } }
+            val alreadyHigher = synchronized(texLock) { texCache.any { it.id == item.id && (it.level > item.level || (it.level == item.level && item.level != 3 && it.marks == item.marks)) } }
             if (alreadyHigher) { item.pic.close(); continue }
             val ids = IntArray(1)
             GLES32.glGenTextures(1, ids, 0)
@@ -317,7 +373,7 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
                         it.remove()
                     }
                 }
-                texCache.add(TexEntry(item.id, ids[0], w, h, item.level, bytes))
+                texCache.add(TexEntry(item.id, ids[0], w, h, item.level, bytes, item.marks))
                 var total = texCache.sumOf { if (it.level == 3) 0L else it.bytes }
                 val maxEntries = if (hw.tier == HardwareProfile.Tier.PIXEL_PRO_HIGH_RAM) 28 else 12
                 while (texCache.size > 1 && (texCache.size > maxEntries || total > hw.previewCacheBytes)) {
@@ -358,6 +414,8 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
     companion object {
         /** half of CurveTable.LEN: every device can have a texture this wide */
         private const val CURVE_ROW = 2049
+        /** Length of u in both shaders. */
+        private const val UNIFORMS = 91
         private val TURNS = arrayOf(
             floatArrayOf(1f, 0f, 0f, 1f, 0f, 0f),
             floatArrayOf(0f, 1f, -1f, 0f, 0f, 1f),
@@ -425,9 +483,44 @@ class DevelopRenderer(private val hw: HardwareProfile) : GLSurfaceView.Renderer 
             )
         }
 
+        /** The same without its limits: also beside the photo, for the dots of a dodge or burn. */
+        fun photoPlace(req: DrawRequest, picW: Int, picH: Int, vpW: Int, vpH: Int, x: Float, y: Float): Pair<Double, Double>? {
+            if (picW <= 0 || picH <= 0 || vpW <= 0 || vpH <= 0) return null
+            val u = FloatArray(14)
+            place(req, picW, picH, vpW, vpH, u)
+            val qx = (2f * x / vpW - 1f - u[0]) / u[2]
+            val qy = (1f - 2f * y / vpH - u[1]) / u[3]
+            val a = u[8] * qx + u[9] * qy + u[12]
+            val b = u[10] * qx + u[11] * qy + u[13]
+            return Pair((u[4] + (u[6] - u[4]) * a).toDouble(), (u[5] + (u[7] - u[5]) * b).toDouble())
+        }
+
+        /** Where a place of the uncropped photo (0..1) is on the screen: the other way round from [photoPoint]. */
+        fun viewPoint(req: DrawRequest, picW: Int, picH: Int, vpW: Int, vpH: Int, x: Double, y: Double): Pair<Float, Float>? {
+            if (picW <= 0 || picH <= 0 || vpW <= 0 || vpH <= 0) return null
+            val u = FloatArray(14)
+            place(req, picW, picH, vpW, vpH, u)
+            val a = (x.toFloat() - u[4]) / (u[6] - u[4]) - u[12]
+            val b = (y.toFloat() - u[5]) / (u[7] - u[5]) - u[13]
+            val det = u[8] * u[11] - u[9] * u[10]
+            if (det == 0f) return null
+            val qx = (u[11] * a - u[9] * b) / det
+            val qy = (u[8] * b - u[10] * a) / det
+            return Pair((u[0] + u[2] * qx + 1f) * 0.5f * vpW, (1f - u[1] - u[3] * qy) * 0.5f * vpH)
+        }
+
+        /** How much of the picture's width (as it lies on the sensor) one pixel of the screen covers. */
+        fun perPixel(req: DrawRequest, picW: Int, picH: Int, vpW: Int, vpH: Int): Double {
+            if (picW <= 0 || picH <= 0 || vpW <= 0 || vpH <= 0) return 0.0
+            val u = FloatArray(14)
+            place(req, picW, picH, vpW, vpH, u)
+            val across = if ((req.rot and 1) == 1) -u[3] * 0.5 * vpH else u[2] * 0.5 * vpW
+            return if (across > 0) (u[6] - u[4]) / across else 0.0
+        }
+
         private const val VERT_SHADER = """#version 300 es
 precision highp float;
-uniform float u[72];
+uniform float u[91];
 out vec2 vUv;
 void main() {
     vec2 q = vec2(float(gl_VertexID & 1), float(gl_VertexID >> 1));
@@ -443,10 +536,12 @@ precision highp sampler2D;
 precision highp sampler3D;
 in vec2 vUv;
 out vec4 fragColor;
-uniform float u[72];
+uniform float u[91];
 uniform sampler2D uRaw;
 uniform sampler3D uHsv;
 uniform sampler3D uLut;
+uniform sampler2D uLight; // dodge, burn and vignette: stops of light per colour
+uniform sampler2D uBase; // how bright the surroundings are
 uniform highp sampler2D uCurves; // the curves one after the other, two rows of 2049 each
 float t(int n) { return texelFetch(uCurves, ivec2(n % 2049, n / 2049), 0).r; }
 
@@ -505,8 +600,54 @@ vec3 m3(int o, vec3 v) {
     );
 }
 
+// Light and detail tools, the same sums as in render.c: they change the light through the film before the colour table
+float lg(vec3 c) { return log2(max(dot(c, vec3(0.3, 0.6, 0.1)), 1e-4)); }
+/* what one pixel differs from the pixels around it; r: how far to look, in pixels of the full-size file; one: such a pixel in the texture. y: how much of a contour is here */
+vec2 around(vec2 uv, vec3 gain, float c, float r, vec2 one) {
+    float a = r;
+    float b = r * 0.5;
+    if (r >= 2.0) { a = floor(r + 0.5); b = floor(b + 0.5); }
+    float v[9];
+    float sum = 0.0;
+    for (int j = 0; j < 3; j++) for (int i = 0; i < 3; i++) {
+        vec2 o = vec2(float(i - 1), float(j - 1));
+        float w = (i == 1 ? 2.0 : 1.0) * (j == 1 ? 2.0 : 1.0);
+        float far = lg(texture(uRaw, uv + o * a * one, u[15]).rgb * gain);
+        float near = i == 1 && j == 1 ? c : lg(texture(uRaw, uv + o * b * one, u[15]).rgb * gain);
+        v[3 * j + i] = far;
+        sum += w * (far + near);
+    }
+    float hf = c - sum / 32.0;
+    float gx = (v[2] + v[5] + v[8] - v[0] - v[3] - v[6]) / 3.0;
+    float gy = (v[6] + v[7] + v[8] - v[0] - v[1] - v[2]) / 3.0;
+    return vec2(hf / (1.0 + abs(hf) * 1.6), smoothstep(@FLAT, @CONTOUR, sqrt(gx * gx + gy * gy)));
+}
+
 void main() {
     vec3 sampled = texture(uRaw, vUv, u[15]).rgb * vec3(u[68], u[69], u[70]);
+    if (u[71] > 1.5) {
+        vec2 q = (vUv - vec2(u[84], u[85])) / vec2(u[86], u[87]);
+        vec2 one = vec2(u[82], u[83]);
+        vec3 grey = vec3(u[74], u[75], u[76]);
+        vec3 gain = vec3(u[26], u[30], u[34]);
+        vec3 film = vec3(u[68], u[69], u[70]) * gain;
+        float l0 = lg(sampled * gain);
+        float d = 0.0;
+        if (one.x > 0.0 && u[80] != 0.0) { vec2 h = around(vUv, film, l0, u[88], one); d += 2.2 * u[80] * h.x * h.y; }
+        if (one.x > 0.0 && (u[81] != 0.0 || u[90] != 0.0)) {
+            vec2 h = around(vUv, film, l0, @CLUMP, one);
+            float a = (u[81] > 0.0 ? 1.2 : 0.95) * u[81] - u[90] * @THIN * smoothstep(@DENSE, @CLEAR, l0 - h.x);
+            d += max(a, -0.95) * h.x * (1.0 - h.y);
+        }
+        if (u[73] > 0.5) {
+            vec2 ab = texture(uBase, q).rg;
+            float near = ab.x * l0 + ab.y;
+            float e = l0 - near;
+            d += (u[77] > 0.0 ? 0.8 : 0.65) * u[77] * e / (1.0 + abs(e) * 0.8) - 0.5 * u[78] * (near - u[79]);
+        }
+        vec3 l = u[72] > 0.5 ? texture(uLight, q).rgb : vec3(0.0);
+        sampled *= exp2(l + d * grey);
+    }
     vec3 c = clamp(m3(26, min(sampled, vec3(u[16], u[17], u[18]))) * u[14], 0.0, 1.0);
     if (u[25] >= 0.0 && u[25] != 1.0) { // before any curve, as in render.c
         vec3 y3 = vec3(0.28804, 0.711874, 0.000086);
@@ -531,7 +672,7 @@ void main() {
     }
     if (u[67] > 0.5) c = tone(0, c);
     c = E(c);
-    if (u[71] < 0.5) {
+    if (u[71] != 1.0) {
         if (u[65] > 0.5) c = tone(1, c);
         c = vec3(T(2, c.r), T(3, c.g), T(4, c.b));
         if (u[25] < 0.0) c = E(vec3(dot(L(c), vec3(0.28804, 0.711874, 0.000086)))); // black and white
@@ -546,7 +687,12 @@ void main() {
             c = E(clamp(m3(53, y + u[20] * (v - q)), 0.0, 1.0));
         }
     }
-    fragColor = vec4(E(clamp(m3(35, L(c)), 0.0, 1.0)), 1.0);
+    vec3 end = E(clamp(m3(35, L(c)), 0.0, 1.0));
+    if (u[89] > 0.5) { // what has no detail left
+        if (max(end.r, max(end.g, end.b)) > 0.9979) end = vec3(1.0, 0.16, 0.12);
+        else if (max(end.r, max(end.g, end.b)) < 0.0021) end = vec3(0.15, 0.35, 1.0);
+    }
+    fragColor = vec4(end, 1.0);
 }
 """
     }

@@ -27,6 +27,8 @@ typedef struct {
 NRRaw *nr_raw_open(const char *path, char *json, int cap);  // json: what the file is, or {"error":...} with NULL returned
 void nr_cal_dir(const char *dir);                           // where the measured dust and faulty pixels of the rolls are (<dir>/<roll>.cal); every photo opened after this is corrected
 int nr_raw_calibrate(NRRaw *, const char *text, int *spots, int *pixels);  // the same with a given text (nr_cal_apply in optics.h)
+#define NR_MARKS 200                                        // how many dust marks and hairs one photo may have
+int nr_raw_marks(NRRaw *, const char *text);                // from now on this photo is without the dust and hairs in this text (NULL or "": as scanned); returns how many were repaired. The format is in optics.c, 7
 int nr_raw_sensor(NRRaw *, NRSensor *out);                  // zero-copy sensor view for GPU pipelines; 1 = ok
 uint16_t *nr_raw_shrink(NRRaw *, const int crop[4], int maxlong, int *w, int *h);   // half-float RGBA, averaged; free()
 uint16_t *nr_pic_shrink(const uint16_t *in, int w, int h, int maxlong, int *ow, int *oh); // half-float RGBA -> smaller half-float RGBA; free()
@@ -55,7 +57,27 @@ void nr_even(const uint16_t *raw, int pitch, int w, int h, const unsigned char c
 void nr_raw_close(NRRaw *);
 /* ---- picture maths ---- */
 #define NR_T 4098                                           // length of every 1D table (4096 steps, plus two)
-typedef struct { float n[3], M[9], e; const float *curve, *main, *rgb[3]; int H, S, V, srgb; const float *hsv; int N, gamma, gamut; float amount, to[9], from[9]; const float *lut; float sat; /* 1: as is, below 0: black and white */ } NRPlan;
+/* Light and detail tools, made by nf_finish in tools.c. Everything here changes the light that falls through the negative, before the colour table, as an
+   enlarger does: dodge and burn, vignette, clarity, contrast mask, sharpness, grain. Places are parts of the whole, uncropped picture */
+typedef struct {
+  int w, h, bw, bh;                                         // sizes of the two maps
+  float *light;                                             // w * h * 3: stops of light per colour (log2)
+  float *base;                                              // bw * bh * 2: a and b; a * L + b is how bright the surroundings are, with edges kept. L: log2 of the light through the film
+  float gain[3], grey[3];                                   // camera colour to light; how much each colour moves for one step of grey
+  float clarity, mask, middle, sharp, grain, even, radius;  // radius: pixels of the full-size file
+} NRFinish;
+#define NR_FLAT .12f                                        // log2 of light between neighbours: below this only grain, above the other a contour
+#define NR_CONTOUR .50f
+/* Even grain. Printed, the grain of these films is the same from 2.5 stops under to 3 stops over the right exposure, but twice as strong at 4.3 stops
+   under and five times near clear film, where the film hardly answers to light any more (measured on flat parts of 30 scans, 5565 patches). THIN is the
+   part of it that is too much: 0 where log2 of the light through the film is below DENSE, NR_THIN at clear film */
+#define NR_THIN .8f
+#define NR_THIN_DENSE -1.318f
+#define NR_THIN_CLEAR -.256f
+#define NR_CLUMP 6.f                                        // how far apart grains lie in a 26 megapixel scan of 35 mm film, in pixels
+void nr_finish_free(NRFinish *);
+void nr_finish_part(const NRFinish *, float *rgb, int w, int h, const float place[4]);  // camera colour of a small picture, without sharpness and grain. place: left, top, right, bottom
+typedef struct { float n[3], M[9], e; const float *curve, *main, *rgb[3]; int H, S, V, srgb; const float *hsv; int N, gamma, gamut; float amount, to[9], from[9]; const float *lut; float sat; /* 1: as is, below 0: black and white */ const NRFinish *fin; /* or NULL */ } NRPlan;
 void nr_half(const uint16_t *in, float *out, size_t n);
 void nr_spline(const double *pts, int count, float *out);   // O(N) natural cubic spline from [x0,y0,...] in 0..255 -> NR_T floats
 void nr_cut(const uint16_t *im, int w, int h, int x0, int y0, int cw, int ch, int W, int H, float *out);
@@ -63,7 +85,9 @@ void nr_render(const NRPlan *, const float *in, float *out, size_t n);          
 void nr_space(const float *in, size_t n, const float M[9], int curve, int bits, int stride, void *out);  // curve: 0 sRGB, 1 2.2, 2 1.8; bits 8 or 16
 #define NR_ICC 3072
 int nr_icc(const float M[9], int curve, const char *name, uint8_t out[NR_ICC]);   // the colour profile that goes with nr_space; returns its length
-typedef struct { const uint16_t *px; int w, h; float scale[3]; int crop[4], rot, W, H; float sharpen; float M[9]; int curve, bits, stride; } NRDevelop;   // W, H: size of the turned result
+typedef struct { const uint16_t *px; int w, h; float scale[3]; int crop[4], rot, W, H; float sharpen; float M[9]; int curve, bits, stride; int area[4]; } NRDevelop;   // W, H: size of the turned result. area: the whole picture inside px (left, top, width, height; all 0: px itself), which NRFinish measures from
+/* How many pixels have each brightness: 256 each for red, green, blue and brightness. im: half-float RGBA camera colour, uncropped. M, curve: as in nr_space. clip: how many of the pixels counted are pure black and pure white in each of the three colours */
+int nr_histogram(const NRPlan *, const uint16_t *im, int w, int h, const float crop[4], const float M[9], int curve, unsigned out[1024], unsigned clip[6]);
 int nr_develop(const NRDevelop *, const NRPlan *, void *out, volatile float *done);
 uint16_t *nr_full_half(const uint16_t *px, int w, const float scale[3], const int crop[4]);   // part of nr_raw_full's picture as half-float RGBA; free()
 /* ---- the plug-in's Lua ---- */
@@ -96,6 +120,7 @@ NRReply nr_net_post(const char *path, const char *b, size_t n);
 NRReply nr_net_ask(const char *method, const char *path, const char *b, size_t n, int ms);
 int nr_net_upload(const char *path, const char *file);        // http only: status code, 0 = did not arrive
 int nr_net_file(const char *path, const char *to);          // straight to a file; 1 = done
+int nr_net_file_until(const char *path, const char *to, const volatile int *stop); // the same; ends early, without a file, once *stop is not 0
 void nr_net_flush(void);
 #ifdef __cplusplus
 }

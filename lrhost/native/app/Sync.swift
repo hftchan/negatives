@@ -106,6 +106,7 @@ final class BackgroundTransfer: NSObject, URLSessionDownloadDelegate, @unchecked
     try fm.createDirectory(at: destURL.deletingLastPathComponent(), withIntermediateDirectories: true)
 
     var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 120)
+    req.allowsCellularAccess = !PhotoNetwork.restricted
     req.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
 
     try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, Error>) in
@@ -145,6 +146,15 @@ final class BackgroundTransfer: NSObject, URLSessionDownloadDelegate, @unchecked
 
   func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask, didWriteData bytesWritten: Int64, totalBytesWritten: Int64, totalBytesExpectedToWrite: Int64) {
     if totalBytesWritten > 0 { lock.use { $0.daemonVerified = true } }
+    guard totalBytesExpectedToWrite > 0, let key = downloadTask.taskDescription else { return }
+    let parts = key.components(separatedBy: "\t")
+    guard parts.count == 2 else { return }
+    let fraction = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
+    Task { @MainActor in
+      guard let r = Model.shared.rolls.first(where: { $0.id == parts[0] }), r.waiting.contains(parts[1]),
+            fraction >= (r.fractions[parts[1]] ?? 0) + 0.01 else { return }
+      r.fractions[parts[1]] = min(1, fraction)
+    }
   }
 
   func urlSession(_ session: URLSession, didBecomeInvalidWithError error: Error?) {
@@ -331,6 +341,7 @@ enum SyncClient {
       }
     }
     var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+    if path.hasPrefix("/sync/previews?") { req.allowsCellularAccess = !PhotoNetwork.restricted }
     req.httpMethod = method
     req.httpBody = body
     req.setValue(clientId, forHTTPHeaderField: "X-Client-Id")
@@ -378,11 +389,29 @@ enum SyncClient {
     _ = try? await syncSession.data(for: req)
   }
 
+  /// The photo may only travel over Wi-Fi and there is none. Not a failure: it goes back in the queue.
+  struct NeedsWiFi: Error {}
+  /// Tells a running socket transfer to end.
+  private final class Halt: @unchecked Sendable {
+    let flag = UnsafeMutablePointer<Int32>.allocate(capacity: 1)
+    init() { flag.pointee = 0 }
+    deinit { flag.deallocate() }
+  }
+
   static func downloadRaw(rollId: String, name: String, to destURL: URL) async throws {
     let path = "/sync/raw?roll=\(enc(rollId))&name=\(enc(name))"
     let (url, plain) = try address(path)
+    let progress: @Sendable (Int64) -> Void = { bytes in
+      Task { @MainActor in
+        guard let r = Model.shared.rolls.first(where: { $0.id == rollId }), r.waiting.contains(name),
+              let size = r.sizes[name], size > 0 else { return }
+        r.fractions[name] = min(1, Double(bytes) / Double(size))
+      }
+    }
     if plain {
-      try await download(path: path, to: destURL)
+      try await download(path: path, to: destURL, stopped: {
+        await MainActor.run { Model.shared.rolls.first { $0.id == rollId }.map { $0.gone || $0.paused } ?? true }
+      }, progress: progress)
       return
     }
     // Use real iOS background URLSession so transfers continue when switching views/apps or locking screen.
@@ -394,7 +423,7 @@ enum SyncClient {
         return
       } catch is BackgroundTransfer.DaemonUnavailable {
         // LiveContainer or simulator without nsurlsessiond XPC: fall back cleanly to transferSession + Keeper.
-        return try await download(path: path, to: destURL)
+        return try await download(path: path, to: destURL, progress: progress)
       } catch let e as Refused {
         throw e
       } catch let e as NSError where e.domain == NSURLErrorDomain && e.code == NSURLErrorCancelled {
@@ -407,12 +436,13 @@ enum SyncClient {
   }
 
   /// Fetches a file; tries three times, and only a complete file gets its final name.
-  static func download(path: String, to destURL: URL, sample: Bool = false, progress: (@Sendable (Int64) -> Void)? = nil) async throws {
+  static func download(path: String, to destURL: URL, sample: Bool = false, stopped: (@Sendable () async -> Bool)? = nil, progress: (@Sendable (Int64) -> Void)? = nil) async throws {
     var problem: Error = Fail(unreachable)
     for attempt in 0..<3 {
       if attempt > 0 { try await Task.sleep(nanoseconds: UInt64(attempt) * 1_500_000_000) }
-      do { return try await downloadOnce(path: path, to: destURL, sample: sample, progress: progress) }
+      do { return try await downloadOnce(path: path, to: destURL, sample: sample, stopped: stopped, progress: progress) }
       catch let e as Refused { throw Fail(e.text) }
+      catch let e where e is NeedsWiFi || e is CancellationError { throw e }
       catch { problem = error }
     }
     throw problem
@@ -422,26 +452,36 @@ enum SyncClient {
   }
   struct Refused: Error, LocalizedError { let text: String; var errorDescription: String? { text } }
 
-  private static func downloadOnce(path: String, to destURL: URL, sample: Bool, progress: (@Sendable (Int64) -> Void)?) async throws {
+  private static func downloadOnce(path: String, to destURL: URL, sample: Bool, stopped: (@Sendable () async -> Bool)?, progress: (@Sendable (Int64) -> Void)?) async throws {
     let (url, plain) = try address(path)
     let fm = FileManager.default, folder = destURL.deletingLastPathComponent()
     try fm.createDirectory(at: folder, withIntermediateDirectories: true)
     let part = folder.appendingPathComponent("." + UUID().uuidString)
     defer { try? fm.removeItem(at: part); try? fm.removeItem(atPath: part.path + ".part") }
     if plain {
-      let watch = progress.map { report in
-        Task.detached {
-          while !Task.isCancelled {
-            try? await Task.sleep(nanoseconds: 300_000_000)
-            var st = stat()
-            if stat(part.path + ".part", &st) == 0 { report(Int64(st.st_size)) }
-          }
+      if path.hasPrefix("/sync/raw?") && !PhotoNetwork.shared.allowed { throw NeedsWiFi() }
+      let halt = Halt(), photo = path.hasPrefix("/sync/raw?")
+      let watch = Task.detached {
+        while !Task.isCancelled {
+          try? await Task.sleep(nanoseconds: 300_000_000)
+          var st = stat()
+          if let progress, stat(part.path + ".part", &st) == 0 { progress(Int64(st.st_size)) }
+          // the system does not hold a plain socket to Wi-Fi, so leaving Wi-Fi ends it here
+          if photo && !PhotoNetwork.shared.allowed { halt.flag.pointee = 1; return }
+          if let stopped, await stopped() { halt.flag.pointee = 2; return }
         }
       }
-      defer { watch?.cancel() }
-      guard try await blocking({ nr_net_file(path, part.path) }) == 1 else { throw Fail(unreachable) }
+      defer { watch.cancel() }
+      guard try await blocking({ withExtendedLifetime(halt) { nr_net_file_until(path, part.path, halt.flag) } }) == 1 else {
+        switch halt.flag.pointee {
+        case 1: throw NeedsWiFi()
+        case 2: throw CancellationError()
+        default: throw Fail(unreachable)
+        }
+      }
     } else {
       var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 60)
+      if path.hasPrefix("/sync/raw?") { request.allowsCellularAccess = !PhotoNetwork.restricted }
       request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
       let code: Int = try await withCheckedThrowingContinuation { next in
         let watch = Locked(nil as NSKeyValueObservation?)
@@ -635,7 +675,7 @@ extension Model {
         if stopped() { return false }
         await fetchPreviews(r)
       }
-      for case .roll(let r) in path { fetchIfSmall(r) }
+
       var unsent = 0
       for r in rolls where !r.gone && syncable(r.id) {
         let there = remote[r.id], photos = there?["photos"].object
@@ -767,9 +807,13 @@ extension Model {
   private struct PreviewAnswer: Decodable { let photos: [String: Preview], more: Bool }
   /// The small pictures this device does not have yet, some at a time: the automatic print, or your own edit from another device.
   @MainActor func fetchPreviews(_ r: Roll) async {
-    guard canSync else { return }
+    guard canSync, !r.loadingPreviews else { return }
+    r.loadingPreviews = true
+    r.previewNotice = ""
+    defer { r.loadingPreviews = false }
     var got = false
     for _ in 0..<60 {
+      guard PhotoNetwork.shared.allowed else { r.previewNotice = "Waiting for Wi-Fi"; break }
       let body = try? JSONEncoder().encode(["have": r.previewTags])
       guard !r.gone, let (code, data) = try? await SyncClient.request(method: "POST", path: "/sync/previews?roll=" + enc(r.id) + "&invert=1", body: body ?? Data("{}".utf8), timeout: 120), code == 200 else { break }
       let answer = await Task.detached { () -> PreviewAnswer? in
@@ -780,6 +824,9 @@ extension Model {
       r.previewsTried = true
       if !answer.photos.isEmpty { r.take(answer.photos); got = true }
       if !answer.more { break }
+    }
+    if r.previewNotice.isEmpty && r.ghosts.contains(where: { r.previews[$0] == nil }) {
+      r.previewNotice = "Some previews are unavailable. Retry in the network menu."
     }
     guard got, !r.gone else { return }
     let file = previewFile(r), all = r.previews.reduce(into: [String: Preview]()) { $0[$1.key] = Preview(jpg: $1.value, tag: r.previewTags[$1.key], rot: r.previewRot[$1.key]) }
@@ -802,8 +849,7 @@ extension Model {
     let home = URL(fileURLWithPath: NSHomeDirectory())
     return (try? home.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey]).volumeAvailableCapacityForImportantUsage) ?? .max
   }
-  /// One film is fetched when you open it. Anything much larger waits until you ask for it.
-  func fetchIfSmall(_ r: Roll) { if !r.paused, missingBytes(r) < 1_600_000_000 { fetchOriginals(r) } }
+
 
   // MARK: persistent download queue & foreground recovery
   private static var queueFile: URL { URL(fileURLWithPath: Model.dir("d/downloads.json")) }
@@ -832,6 +878,7 @@ extension Model {
     for (id, names) in byRoll {
       guard let r = rolls.first(where: { $0.id == id && !$0.gone && !$0.paused }) else { continue }
       let local = Set(r.photos.map(\.name))
+      if r.download == nil && !r.queue.isEmpty { fetchSelected(r, names: r.queue); startedAny = true; continue }
       let needed = names.filter { !local.contains($0) && !r.waiting.contains($0) && (r.cloud.contains($0) || r.saved[$0] != nil) }
       if !needed.isEmpty {
         r.cloud.formUnion(needed)
@@ -858,6 +905,7 @@ extension Model {
     guard let r = rolls.first(where: { $0.id == rollId && !$0.gone }) else { return }
     r.waiting.remove(name)
     r.queue.removeAll { $0 == name }
+    r.fractions[name] = nil
     r.downloadBatchDone += 1
     let inBg = isBackground || UIApplication.shared.applicationState == .background
     if inBg {
@@ -873,12 +921,17 @@ extension Model {
   @discardableResult func fetchSelected(_ r: Roll, names: [String]) -> Task<Bool, Never>? {
     guard canSync, !r.gone, syncable(r.id) else { return nil }
     let local = Set(r.photos.map(\.name))
-    let wanted = names.filter { !local.contains($0) && r.cloud.contains($0) && !r.waiting.contains($0) }
+    let retry = r.download == nil ? r.queue : []
+    if r.download == nil { r.waiting = []; r.queue = [] }
+    var unique = Set<String>()
+    let wanted = (retry + names).filter { unique.insert($0).inserted }.filter { !local.contains($0) && r.cloud.contains($0) && !r.waiting.contains($0) }
+    // paused a moment ago and still winding down: what it was fetching has to come back too
+    if r.paused && r.download != nil { r.paused = false; r.heldDownloads = [] }
     guard !wanted.isEmpty else { return r.download }
     r.paused = false
-    if r.download == nil { r.downloadBatchTotal = 0; r.downloadBatchDone = 0 }
-    r.downloadBatchTotal += wanted.count
+    if r.download == nil { r.downloadBatchDone = 0; r.heldDownloads = [] }
     r.waiting.formUnion(wanted)
+    r.downloadBatchTotal = r.downloadBatchDone + r.waiting.count
     r.queue += wanted
     persistDownloadQueue()
     if let running = r.download { return running }
@@ -892,22 +945,22 @@ extension Model {
   @discardableResult func fetchOriginals(_ r: Roll, first: String? = nil) -> Task<Bool, Never>? {
     guard canSync, !r.gone, syncable(r.id) else { return nil }
     r.paused = false
-    if r.download == nil { r.downloadBatchTotal = 0; r.downloadBatchDone = 0 }
+    if r.download == nil { r.downloadBatchDone = 0 }
+    r.heldDownloads = []
     if let first {
       guard r.cloud.contains(first), r.ghosts.contains(first) else { return nil }
       if r.waiting.contains(first) {
         if let i = r.queue.firstIndex(of: first) { r.queue.remove(at: i); r.queue.insert(first, at: 0) }
       } else {
-        r.downloadBatchTotal += 1
         r.waiting.insert(first)
         r.queue.insert(first, at: 0)
       }
     } else {
       let more = missing(r).filter { !r.waiting.contains($0) }
-      r.downloadBatchTotal += more.count
       r.waiting.formUnion(more)
       r.queue += more
     }
+    r.downloadBatchTotal = r.downloadBatchDone + r.waiting.count
     persistDownloadQueue()
     if let running = r.download { return running }
     guard !r.queue.isEmpty else { return nil }
@@ -917,6 +970,7 @@ extension Model {
     return task
   }
   func pauseDownloads(_ r: Roll) {
+    r.heldDownloads = r.waiting.sorted()
     r.paused = true
     r.waiting.subtract(r.queue)
     r.queue = []
@@ -927,10 +981,11 @@ extension Model {
 
   @MainActor private func runDownloads(_ r: Roll) async -> Bool {
     let destination = server, folder = Model.dir("d/raw/" + r.id)
-    var failures = 0, trouble: String?, outOfSpace = false
+    var failures = 0, trouble: String?, outOfSpace = false, again = Set<String>()
     Keeper.shared.work("sync-" + r.id, true)
     BackgroundTransfer.shared.ensureReady()
-    await withTaskGroup(of: (String, Error?).self) { group in
+    // "repeat": photos can be asked for just as the last transfer ends
+    repeat { await withTaskGroup(of: (String, Error?).self) { group in
       func next() {
         guard !r.gone, !r.paused, canSync, server == destination, failures < 3, !r.queue.isEmpty else { return }
         guard Model.freeBytes() > 1_500_000_000 else {
@@ -940,7 +995,13 @@ extension Model {
           return
         }
         let name = r.queue.removeFirst(), id = r.id
+        r.waitingWiFi = !PhotoNetwork.shared.allowed
         group.addTask {
+          while !PhotoNetwork.shared.allowed {
+            if await MainActor.run(body: { r.gone || r.paused || !self.canSync }) { return (name, CancellationError()) }
+            try? await Task.sleep(nanoseconds: 900_000_000)
+          }
+          if await MainActor.run(body: { r.waitingWiFi = false; return r.gone || r.paused || !self.canSync }) { return (name, CancellationError()) }
           do { try await SyncClient.downloadRaw(rollId: id, name: name, to: URL(fileURLWithPath: folder + "/" + name)); return (name, nil) }
           catch { return (name, error) }
         }
@@ -948,14 +1009,19 @@ extension Model {
       next()
       next()
       for await (name, err) in group {
-        let cancelled = (err as NSError?)?.domain == NSURLErrorDomain && (err as NSError?)?.code == NSURLErrorCancelled
+        r.fractions[name] = nil
+        let cancelled = err is CancellationError || ((err as NSError?)?.domain == NSURLErrorDomain && (err as NSError?)?.code == NSURLErrorCancelled)
+        let noWiFi = err is SyncClient.NeedsWiFi || (err != nil && !(err is SyncClient.Refused) && !PhotoNetwork.shared.allowed)
         if r.gone {
           r.waiting.remove(name)
           try? FileManager.default.removeItem(atPath: folder)
           continue
         }
         if let err {
-          if r.paused || cancelled || err is SyncClient.Refused {
+          if !r.paused && canSync && (noWiFi || (cancelled && again.insert(name).inserted)) {
+            // Resumed before the cut-off transfer had ended, or Wi-Fi went away: it is still wanted.
+            if !r.queue.contains(name) { r.queue.insert(name, at: 0) }
+          } else if r.paused || cancelled || err is SyncClient.Refused {
             r.waiting.remove(name)
             if let ref = err as? SyncClient.Refused { trouble = ref.text }
           } else {
@@ -985,7 +1051,7 @@ extension Model {
         if fetchingAll { downloadStatus = "\(r.name) · \(r.photos.count) of \(r.totalCount)" }
         next()
       }
-    }
+    } } while !r.gone && !r.paused && canSync && server == destination && failures < 3 && !outOfSpace && !r.queue.isEmpty
     if r.paused || r.gone || outOfSpace || trouble == nil {
       r.queue = []
       r.waiting = []
@@ -997,6 +1063,8 @@ extension Model {
     }
     persistDownloadQueue()
     r.download = nil
+    r.fractions = [:]
+    r.waitingWiFi = false
     downloadingRolls.remove(r.id)
     Keeper.shared.work("sync-" + r.id, false)
     if let trouble, !r.gone, !r.paused {

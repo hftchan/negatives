@@ -41,6 +41,12 @@ import UniformTypeIdentifiers
   var waiting = Set<String>()
   var downloadBatchTotal = 0
   var downloadBatchDone = 0
+  var fractions: [String: Double] = [:]
+  var downloadProgress: Double { min(Double(max(1, downloadBatchTotal)), Double(downloadBatchDone) + fractions.values.reduce(0, +)) }
+  var loadingPreviews = false
+  var waitingWiFi = false
+  var previewNotice = ""
+  var heldDownloads: [String] = []
   @ObservationIgnored var needsScan = false
   @ObservationIgnored var sizes: [String: Int64] = [:]
   @ObservationIgnored var removed: [String: Int64] = [:]
@@ -58,6 +64,7 @@ enum Route: Hashable { case roll(Roll), editor(Roll) }
 final class FilmLabSession {
   let photos: [Photo]
   let backups: [String: (settings: Obj, recipe: FilmLab.Recipe?, done: Bool)]
+  var usedDrafts = Set<String>()
   init(photos: [Photo]) {
     self.photos = photos
     var b: [String: (Obj, FilmLab.Recipe?, Bool)] = [:]
@@ -66,7 +73,7 @@ final class FilmLabSession {
   }
 }
 @Observable final class Model { static let shared = Model(); enum Phase: Equatable { case starting, ready, address, failed(String) }
-  var phase = Phase.starting; var rolls: [Roll] = []; var path: [Route] = []; var windows: [PlugWindow] = []; var filmLabSession: FilmLabSession? { didSet { greyPick = false } }; /* the next tap on the photo names something grey */ var greyPick = false; var toast: String?; var plugBusy = false; var progress = ""; var managing = false; var convertSet: [Photo] = []; var exporting: ExportJob?; var showSettings = false; var choosing: [Photo]?; var current: Photo? {
+  var phase = Phase.starting; var rolls: [Roll] = []; var path: [Route] = []; var windows: [PlugWindow] = []; var filmLabSession: FilmLabSession? { didSet { greyPick = false; dustTool = nil; lightAt = nil; past = [:]; next = [:] } }; /* the next tap on the photo names something grey */ var greyPick = false; var toast: String?; var plugBusy = false; var progress = ""; var managing = false; var convertSet: [Photo] = []; var exporting: ExportJob?; var showSettings = false; var choosing: [Photo]?; var current: Photo? {
     didSet { if current == nil, oldValue != nil { GPU.shared?.trim() } }
   }; var online = false; var pluginReady = false
   var engineMode: ConversionEngine = {
@@ -165,7 +172,7 @@ final class FilmLabSession {
   static func converted(_ snap: String) -> Bool { guard let a = snap.range(of: "ToneCurvePV2012Red\"]={") else { return false }; return converted(snap[a.upperBound...].prefix { $0 != "}" }.split(separator: ",").compactMap { Double($0.split(separator: "=").last ?? "") }) }
   static func converted(_ c: [Double]) -> Bool { c.count > 4 || (c.first ?? 0) > 0 }
   // MARK: photos into the engine
-  func open(_ r: Roll) { guard phase == .ready else { return }; r.opened = true; fetchCalibration(r); fetchIfSmall(r); loadLocalPhotos(r) }
+  func open(_ r: Roll) { guard phase == .ready else { return }; r.opened = true; fetchCalibration(r); if r.ghosts.contains(where: { r.previews[$0] == nil }) { refreshPreviews(r) }; loadLocalPhotos(r) }
   func loadLocalPhotos(_ r: Roll) { let l = r.photos.filter { $0.shot == nil && $0.failed == nil }; for p in l { p.failed = nil; load(p) } }
   @ObservationIgnored private var inFlight = Set<String>(); @ObservationIgnored private var batch = (n: 0, t: 0.0)
   private func load(_ p: Photo) { guard inFlight.insert(p.id).inserted else { return }; if batch.n == 0 { batch.t = ms() }; batch.n += 1; Keeper.shared.work("load", true); p.roll.coming += 1; let fresh = p.snap == nil, before = p.snap, turned = p.rot; Task { @MainActor in do { let s = try await engine.add(p.src, rot: fresh && p.roll.seen[p.name]?.look == nil ? nil : p.rot, snap: p.snap); if p.roll.gone || !p.roll.photos.contains(p) /* deleted while it was read */ { engine.remove(s.id) } else {
@@ -195,7 +202,9 @@ final class FilmLabSession {
   func plan(_ p: Photo) -> Plan? {
     if !p.reference, let c = p.plan, c.ver == p.version { return c.plan }
     guard let h = p.shot else { return nil }; let u = lookId(p.s); if !u.isEmpty, looksCache[u] == nil { let s = p.s; looksCache[u] = .some(nil); Task { @MainActor in let l = await engine.look(for: s); looksCache[u] = .some(l); for q in byID.values where lookId(q.s) == u { q.plan = nil; q.version &+= 1; redraw(q) }; NotificationCenter.default.post(name: .redraw, object: nil) } }
-    let l = looksCache[u] ?? nil, q = Plan(h.profile, h.neutral, p.s, l); p.plan = (p.version, l, q); return q }
+    let l = looksCache[u] ?? nil, q = Plan(h.profile, h.neutral, p.s, l)
+    if q.photo != nil, let pic = h.thumb { q.finish = q.light(pic.p, pic.w, pic.h, box(p.s)); q.finish?.across = Double(h.w) }
+    p.plan = (p.version, l, q); return q }
   /// small pictures for the grids: debounced while live editing so CPU never fights 120 Hz Metal preview
   func redraw(_ p: Photo) { p.judge(); guard !isBackground, !p.dirty, p.shot?.thumb != nil else { return }; p.dirty = true; DispatchQueue.main.asyncAfter(deadline: .now() + (!editingFilm ? 0.02 : 0.35)) { [self] in p.dirty = false; guard !isBackground, let pic = p.shot?.thumb, let q = plan(p) else { return }; let b = box(p.s), rot = p.rot, framing = p.framing, live = editingFilm, file = p.src.cache + ".jpg", ver = p.version, own = p.own, print = p.roll.seen[p.name]?.print, h = p.shot!, eng: Engine = engine, cache = p.src.cache, shouldUpload = !live && own && canSync && syncable(p.roll.id) && p.thumbUploadedVersion != ver, rollId = p.roll.id, name = p.name; drawing.add { let im = UIImage(pixels: own ? render(pic, q, b, size: nil, space: .sRGB, stride: 4) : automatic(pic, q, h.profile, h.neutral, print: print, crop: b, edge: eng.filmEdge(cache)), rot: rot)?.framed(framing); let jpeg = !live ? im?.jpegData(compressionQuality: 0.82) : nil; if let jpeg { try? jpeg.write(to: URL(fileURLWithPath: file)) }; DispatchQueue.main.async { p.thumb = im; if shouldUpload, let jpeg, !p.roll.gone { p.thumbUploadedVersion = ver; p.roll.previews[name] = jpeg; p.roll.previewRot[name] = rot; p.roll.previewTags[name] = nil; Task { try? await SyncClient.uploadThumb(rollId: rollId, name: name, jpeg: im?.level.jpegData(compressionQuality: 0.82) ?? jpeg, rot: rot) } } } } } }
   // MARK: edits
@@ -254,15 +263,15 @@ final class FilmLabSession {
     let section = groups.keys.first ?? ""
     let use = roll.photos.filter { $0.eid != nil && (parts[$0.name] ?? "") == section }
       .sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-    var scans: [(NFScan, Int32)] = [], from: [Photo] = []
+    var scans: [(NFScan, Int32)] = [], times: [Double] = [], from: [Photo] = []
     for (k, p) in use.enumerated() {
       guard filmLabSession === session, let id = p.eid else { return }
       progress = "Learning the film, photo \(k + 1) of \(use.count)…"
-      do { scans.append(try await engine.scanFilm(id)); from.append(p) } catch { if want.contains(p.id) { say("\(p.name): \(error.localizedDescription)") } }
+      do { scans.append(try await engine.scanFilm(id)); times.append(await engine.scanTime(id)); from.append(p) } catch { if want.contains(p.id) { say("\(p.name): \(error.localizedDescription)") } }
     }
     guard !scans.isEmpty else { return }
-    let input = scans, library = scans.count <= 6 ? roll.films.first(where: { $0.id == section })?.names.compactMap { roll.seen[$0]?.print } ?? [] : []
-    let r = await Task.detached(priority: .userInitiated) { filmPrints(input, known: input.count <= 6 ? FilmPrint.films(library) : []) }.value
+    let input = scans, when = times, library = scans.count <= 6 ? roll.films.first(where: { $0.id == section })?.names.compactMap { roll.seen[$0]?.print } ?? [] : []
+    let r = await Task.detached(priority: .userInitiated) { filmPrints(input, times: when, known: input.count <= 6 ? FilmPrint.films(library) : []) }.value
     guard filmLabSession === session else { return }
     for (p, fresh) in zip(from, r.prints) where want.contains(p.id) {
       var q = fresh, recipe = p.filmLab ?? FilmLab.Recipe()
@@ -275,7 +284,25 @@ final class FilmLabSession {
   /// the user tapped something that should be grey
   func pickGrey(_ p: Photo, _ x: Double, _ y: Double) { guard let id = p.eid, var recipe = p.filmLab, var q = recipe.print.flatMap(FilmPrint.init(text:)) else { return }
     let session = filmLabSession, version = p.version; Task { @MainActor in do { let sample = try await engine.filmColour(id, x, y); guard filmLabSession === session, p.version == version else { return }; q.grey(at: sample); recipe.print = q.text; updateFilmLab(p, recipe: recipe); UIImpactFeedbackGenerator(style: .medium).impactOccurred() } catch { say(error.localizedDescription) } } }
-  func updateFilmLab(_ p: Photo, recipe: FilmLab.Recipe) {
+  // MARK: undo, while Film Lab is open
+  /// which dodge or burn has its dots on the photo
+  var lightAt: Int?
+  private(set) var past: [String: [FilmLab.Recipe]] = [:]
+  private(set) var next: [String: [FilmLab.Recipe]] = [:]
+  @ObservationIgnored private var lastChange: (id: String, at: TimeInterval) = ("", 0)
+  /// one step per movement of a slider: changes that follow each other quickly are one
+  private func remember(_ p: Photo, before: FilmLab.Recipe?, after: FilmLab.Recipe) {
+    guard filmLabSession != nil, let before, before != after, before.print != nil || after.print == nil else { return }
+    let now = ProcessInfo.processInfo.systemUptime, same = lastChange.id == p.id && now - lastChange.at < 0.6; lastChange = (p.id, now)
+    if same, past[p.id]?.isEmpty == false { return }
+    past[p.id, default: []].append(before); if past[p.id]!.count > 60 { past[p.id]!.removeFirst() }
+    if next[p.id] != nil { next[p.id] = nil }
+  }
+  func undoFilmLab(_ p: Photo) { guard let r = past[p.id]?.popLast(), let now = p.filmLab else { return }; next[p.id, default: []].append(now); show(p, r) }
+  func redoFilmLab(_ p: Photo) { guard let r = next[p.id]?.popLast(), let now = p.filmLab else { return }; past[p.id, default: []].append(now); show(p, r) }
+  private func show(_ p: Photo, _ r: FilmLab.Recipe) { let n = r.print.flatMap(FilmPrint.init(text:))?.tools.lights.count ?? 0; if let i = lightAt, i >= n { lightAt = nil }; lastChange = ("", 0); updateFilmLab(p, recipe: r, step: false); UISelectionFeedbackGenerator().selectionChanged() }
+  func updateFilmLab(_ p: Photo, recipe: FilmLab.Recipe, step: Bool = true) {
+    if step { remember(p, before: p.filmLab, after: recipe) }
     p.filmLab = recipe
     let dev = FilmLab.developSettings(for: recipe)
     guard !dev.keys.isEmpty else { return }
@@ -284,6 +311,36 @@ final class FilmLabSession {
     if let q = recipe.print.flatMap(FilmPrint.init(text:)) { q.write(to: &merged) } else if merged[FilmPrint.key] != nil { merged[FilmPrint.key] = "" }
     p.s = merged
     p.done = Model.converted(flat(merged["ToneCurvePV2012Red"] ?? .null))
+    redraw(p)
+    if current === p { NotificationCenter.default.post(name: .redraw, object: p) }
+    sendSoon(p)
+  }
+  // MARK: dust and hairs, tapped away
+  enum DustTool { case dot, hair }
+  /// what a tap on the photo does while the Repair tab's tool is on
+  var dustTool: DustTool? { didSet { hairFrom = nil; if dustTool != nil { greyPick = false } } }
+  /// radius on the screen, so zooming in makes it finer
+  var dustSize = 14.0
+  /// the first end of a hair
+  var hairFrom: CGPoint?
+  func tapDust(_ p: Photo, _ at: CGPoint, perPoint: Double) {
+    guard let tool = dustTool, let h = p.shot, h.w > 0, perPoint > 0 else { return }
+    var marks = DustMarks(p.s)
+    let x = min(1, max(0, at.x)), y = min(1, max(0, at.y))
+    if hairFrom == nil, let i = marks.hit(x, y, tall: Double(h.h) / Double(h.w)) {
+      marks.list.remove(at: i)
+    } else if tool == .hair, hairFrom == nil {
+      hairFrom = CGPoint(x: x, y: y); UISelectionFeedbackGenerator().selectionChanged(); return
+    } else {
+      let from = hairFrom ?? CGPoint(x: x, y: y); hairFrom = nil
+      guard marks.list.count < DustMarks.most else { say("One photo can have \(DustMarks.most) marks"); return }
+      marks.list.append(.init(x: from.x, y: from.y, x2: x, y2: y, r: min(DustMarks.widest, dustSize * perPoint)))
+    }
+    UIImpactFeedbackGenerator(style: .light).impactOccurred()
+    setDust(p, marks)
+  }
+  func setDust(_ p: Photo, _ marks: DustMarks) {
+    var s = p.s; marks.write(to: &s); p.s = s
     redraw(p)
     if current === p { NotificationCenter.default.post(name: .redraw, object: p) }
     sendSoon(p)
@@ -373,6 +430,7 @@ final class FilmLabSession {
   }
   func commitFilmLab() {
     guard let session = filmLabSession else { return }
+    session.usedDrafts.forEach(ThumbnailDraft.forget) // it is part of the edit now, and must not be added twice
     midEditTask?.cancel(); unsent.removeAll(); original.removeAll()
     filmLabSession = nil
     for p in session.photos {

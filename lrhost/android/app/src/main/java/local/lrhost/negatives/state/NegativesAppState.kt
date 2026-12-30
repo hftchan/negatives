@@ -122,6 +122,12 @@ class RollModel(val id: String, name: String) {
     var previewsTried = false
     var downloadBatchTotal by mutableIntStateOf(0)
     var downloadBatchDone by mutableIntStateOf(0)
+    val fractions = mutableStateMapOf<String, Float>()
+    val progress get() = ((downloadBatchDone + fractions.values.sum()) / downloadBatchTotal.coerceAtLeast(1)).coerceIn(0f, 1f)
+    var loadingPreviews by mutableStateOf(false)
+    var waitingWifi by mutableStateOf(false)
+    var previewNotice by mutableStateOf("")
+    var heldDownloads by mutableStateOf(emptyList<String>())
     var openNext: String? = null
     val queue = ArrayDeque<String>()
     var downloadJob: Job? = null
@@ -153,6 +159,8 @@ class FilmLabSession(val photos: List<PhotoModel>) {
     val backups: Map<String, Triple<String, FilmLab.Recipe?, Boolean>> = photos.associate {
         it.id to Triple(it.settings.toString(), it.filmLab, it.done)
     }
+    /** Preview drafts taken over in this session; once applied they are part of the edit. */
+    val usedDrafts = HashSet<String>()
 }
 
 class PlugNode(j: JSONObject, val window: PlugWindow) {
@@ -327,6 +335,17 @@ class NegativesAppState(val context: Context) {
     var filmLabSession by mutableStateOf<FilmLabSession?>(null)
     /** Film Lab 2: the next tap on the photo names something grey. */
     var greyPick by mutableStateOf(false)
+    enum class DustTool { DOT, HAIR }
+    /** What a tap on the photo does while the Repair tab's tool is on. */
+    var dustTool by mutableStateOf<DustTool?>(null)
+    /** Radius on the screen in dp, so zooming in makes it finer. */
+    var dustSize by mutableStateOf(14.0)
+    /** The first end of a hair. */
+    var hairFrom by mutableStateOf<Pair<Double, Double>?>(null)
+    /** Which dodge or burn has its dots on the photo. */
+    var lightAt by mutableStateOf<Int?>(null)
+    /** Show in colour what is pure black or white. */
+    var showClipping by mutableStateOf(false)
     val plugWindows = mutableStateListOf<PlugWindow>()
     var toast by mutableStateOf<String?>(null)
     var plugBusy by mutableStateOf(false)
@@ -387,7 +406,7 @@ class NegativesAppState(val context: Context) {
     private var convertSet: List<PhotoModel> = emptyList()
 
     // Callback wired by EditorScreen to push GPU texture uploads / drops
-    var onGpuUpload: ((String, Pic, Int) -> Unit)? = null
+    var onGpuUpload: ((String, Pic, Int, String) -> Unit)? = null
     var onGpuDrop: ((String) -> Unit)? = null
 
     init {
@@ -633,9 +652,6 @@ class NegativesAppState(val context: Context) {
         if (phase != AppPhase.Ready) return
         r.opened = true
         fetchCalibration(r)
-        if (!r.paused && missingBytes(r) < 1_600_000_000L && missingCloudNames(r).isNotEmpty()) {
-            fetchOriginals(r)
-        }
         loadLocalPhotos(r)
         if (r.ghosts.any { !r.previews.containsKey(it) }) scope.launch { fetchPreviews(r) }
     }
@@ -705,8 +721,9 @@ class NegativesAppState(val context: Context) {
             for (q in targets) {
                 if (q.shot == null || q.roll.gone) continue
                 runCatching {
-                    val pic = eng.pixelsBig(q.src)
-                    withContext(Dispatchers.Main) { onGpuUpload?.invoke(q.id, pic, 2) }
+                    val marks = DustMarks.text(q.settings)
+                    val pic = eng.pixelsBig(q.src, marks)
+                    withContext(Dispatchers.Main) { if (marks == DustMarks.text(q.settings)) onGpuUpload?.invoke(q.id, pic, 2, marks) else pic.close() }
                 }
             }
         }
@@ -727,6 +744,7 @@ class NegativesAppState(val context: Context) {
             }
         }
         val pl = DevelopPlan(h.profile, h.neutral, p.settings, looksCache[u])
+        h.thumb?.let { pl.finish = pl.film?.finish(it, cropBox(p.settings), h.w) }
         p.cachedPlan = Pair(p.version, pl)
         return pl
     }
@@ -840,6 +858,7 @@ class NegativesAppState(val context: Context) {
         convertSet = ready
         val session = FilmLabSession(ready)
         filmLabSession = session
+        forgetSteps()
         plugBusy = true
         plugProgress = if (ready.size > 1) "Reading ${ready.size} negatives…" else "Reading the negative…"
         scope.launch {
@@ -881,19 +900,19 @@ class NegativesAppState(val context: Context) {
         val section = groups.keys.first()
         val want = list.mapTo(HashSet()) { it.id }
         val use = roll.photos.filter { it.eid != null && parts[it.name] == section }.sortedWith { a, b -> compareNames(a.name, b.name) }
-        val scans = ArrayList<ByteArray>(); val cameras = ArrayList<Int>(); val from = ArrayList<PhotoModel>()
+        val scans = ArrayList<ByteArray>(); val cameras = ArrayList<Int>(); val times = ArrayList<Double>(); val from = ArrayList<PhotoModel>()
         for ((k, p) in use.withIndex()) {
             if (filmLabSession !== session) return
             val id = p.eid ?: continue
             plugProgress = "Learning the film, photo ${k + 1} of ${use.size}…"
-            runCatching { engine!!.scanFilm(id) }
-                .onSuccess { scans.add(it.first); cameras.add(it.second); from.add(p) }
+            runCatching { Pair(engine!!.scanFilm(id), engine!!.scanTime(id)) }
+                .onSuccess { (s, t) -> scans.add(s.first); cameras.add(s.second); times.add(t); from.add(p) }
                 .onFailure { if (it is kotlinx.coroutines.CancellationException) throw it; if (p.id in want) say("${p.name}: ${it.message}") }
         }
         if (scans.isEmpty()) return
         // a few photos alone say little about the film: remember the films learned before
         val library = if (scans.size <= 6) roll.films.find { it.id == section }?.names?.mapNotNull { roll.seen[it]?.print }.orEmpty() else emptyList()
-        val prints = runCatching { withContext(Dispatchers.Default) { FilmPrint.learn(scans, cameras, FilmPrint.films(library)) } }
+        val prints = runCatching { withContext(Dispatchers.Default) { FilmPrint.learn(scans, cameras, FilmPrint.films(library), times) } }
             .onFailure { say(it.message ?: "The film could not be measured") }.getOrNull() ?: return
         if (filmLabSession !== session) return
         for ((p, fresh) in from.zip(prints)) {
@@ -920,7 +939,74 @@ class NegativesAppState(val context: Context) {
         }
     }
 
-    fun updateFilmLab(p: PhotoModel, recipe: FilmLab.Recipe) {
+    /** A tap with the dust tool. perDp: how much of the picture's width one dp of the screen covers. */
+    fun tapDust(p: PhotoModel, atX: Double, atY: Double, perDp: Double) {
+        val tool = dustTool ?: return
+        val shot = p.shot ?: return
+        if (shot.w <= 0 || perDp <= 0) return
+        val marks = DustMarks.of(p.settings)
+        val x = atX.coerceIn(0.0, 1.0); val y = atY.coerceIn(0.0, 1.0)
+        val from = hairFrom
+        val hit = if (from == null) marks.hit(x, y, shot.h.toDouble() / shot.w) else -1
+        if (hit >= 0) { setDust(p, DustMarks(marks.list.filterIndexed { i, _ -> i != hit })); return }
+        if (tool == DustTool.HAIR && from == null) { hairFrom = Pair(x, y); return }
+        hairFrom = null
+        if (marks.list.size >= DustMarks.MOST) { say("One photo can have ${DustMarks.MOST} marks"); return }
+        val (x0, y0) = from ?: Pair(x, y)
+        setDust(p, DustMarks(marks.list + DustMarks.Mark(x0, y0, x, y, minOf(DustMarks.WIDEST, dustSize * perDp))))
+    }
+
+    fun setDust(p: PhotoModel, marks: DustMarks) {
+        val next = JSONObject(p.settings.toString())
+        marks.write(next)
+        p.settings = next
+        p.version++
+        p.cachedPlan = null
+        redrawThumb(p)
+        if (currentPhoto === p) gpuRedrawTick++
+        sendSoon(p)
+    }
+
+    // ---- Undo, while Film Lab is open ----
+    private val past = mutableStateMapOf<String, List<FilmLab.Recipe>>()
+    private val next = mutableStateMapOf<String, List<FilmLab.Recipe>>()
+    private var lastChange = Pair("", 0L)
+    fun canUndo(p: PhotoModel) = !past[p.id].isNullOrEmpty()
+    fun canRedo(p: PhotoModel) = !next[p.id].isNullOrEmpty()
+    private fun forgetSteps() { past.clear(); next.clear(); lastChange = Pair("", 0L); lightAt = null; showClipping = false }
+
+    /** One step per movement of a slider: changes that follow each other quickly are one. */
+    private fun remember(p: PhotoModel, before: FilmLab.Recipe?, after: FilmLab.Recipe) {
+        if (filmLabSession == null || before == null || before == after || (before.print == null && after.print != null)) return
+        val now = android.os.SystemClock.uptimeMillis()
+        val same = lastChange.first == p.id && now - lastChange.second < 600
+        lastChange = Pair(p.id, now)
+        if (same && canUndo(p)) return
+        past[p.id] = (past[p.id].orEmpty() + before).takeLast(60)
+        next.remove(p.id)
+    }
+
+    fun undoFilmLab(p: PhotoModel) {
+        val r = past[p.id]?.lastOrNull() ?: return; val now = p.filmLab ?: return
+        past[p.id] = past[p.id].orEmpty().dropLast(1); next[p.id] = next[p.id].orEmpty() + now
+        show(p, r)
+    }
+
+    fun redoFilmLab(p: PhotoModel) {
+        val r = next[p.id]?.lastOrNull() ?: return; val now = p.filmLab ?: return
+        next[p.id] = next[p.id].orEmpty().dropLast(1); past[p.id] = past[p.id].orEmpty() + now
+        show(p, r)
+    }
+
+    private fun show(p: PhotoModel, r: FilmLab.Recipe) {
+        val n = FilmPrint.parse(r.print)?.tools?.lights?.size ?: 0
+        lightAt?.let { if (it >= n) lightAt = null }
+        lastChange = Pair("", 0L)
+        updateFilmLab(p, r, step = false)
+    }
+
+    fun updateFilmLab(p: PhotoModel, recipe: FilmLab.Recipe, step: Boolean = true) {
+        if (step) remember(p, p.filmLab, recipe)
         p.filmLab = recipe
         val dev = FilmLab.developSettings(recipe)
         if (dev.length() == 0) return
@@ -1045,9 +1131,12 @@ class NegativesAppState(val context: Context) {
 
     fun commitFilmLab() {
         val session = filmLabSession ?: return
+        if (session.usedDrafts.isNotEmpty()) context.getSharedPreferences("preview-drafts", Context.MODE_PRIVATE).edit().apply {
+            session.usedDrafts.forEach { remove(it) }
+        }.apply()
         midEditJob?.cancel(); unsent.clear(); original.clear()
         filmLabSession = null
-        greyPick = false
+        greyPick = false; dustTool = null; hairFrom = null; forgetSteps()
         for (p in session.photos) {
             p.eid?.let { engine?.prepare(listOf(it), p.settings) }
             redrawThumb(p)
@@ -1060,7 +1149,7 @@ class NegativesAppState(val context: Context) {
         midEditJob?.cancel(); unsent.clear()
         val sent = HashMap(original); original.clear()
         filmLabSession = null
-        greyPick = false
+        greyPick = false; dustTool = null; hairFrom = null; forgetSteps()
         for (p in session.photos) {
             session.backups[p.id]?.let { (sJson, rec, wasDone) ->
                 p.settings = JSONObject(sJson)
@@ -1694,10 +1783,38 @@ class NegativesAppState(val context: Context) {
     }
 
     /** The small pictures this device does not have yet, some at a time: the automatic print, or your own edit from another device. */
+    private val connectivity = context.getSystemService(android.net.ConnectivityManager::class.java)
+    var wifiOnly by mutableStateOf(prefs.getBoolean("downloads.wifiOnly", false))
+        private set
+    fun networkChoice(onlyWifi: Boolean, roll: RollModel) {
+        prefs.edit().putBoolean("downloads.wifiOnly", onlyWifi).apply()
+        wifiOnly = onlyWifi
+        requestThumbnails(roll)
+    }
+    private fun photoNetworkAllowed(): Boolean {
+        if (!wifiOnly) return true
+        val manager = connectivity ?: return false
+        val caps = manager.getNetworkCapabilities(manager.activeNetwork) ?: return false
+        return caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) &&
+            !caps.hasTransport(android.net.NetworkCapabilities.TRANSPORT_CELLULAR)
+    }
+    fun requestThumbnails(r: RollModel) { scope.launch { fetchPreviews(r) } }
+
     suspend fun fetchPreviews(r: RollModel) {
-        if (!canSync || r.gone) return
+        if (!canSync || r.gone || r.loadingPreviews) return
+        r.loadingPreviews = true
+        r.previewNotice = ""
+        try { loadThumbnails(r) } finally {
+            r.loadingPreviews = false
+            if (r.ghosts.any { r.previews[it] == null }) {
+                r.previewNotice = if (photoNetworkAllowed()) "Some previews unavailable. Retry from the network menu." else "Waiting for Wi-Fi"
+            }
+        }
+    }
+    private suspend fun loadThumbnails(r: RollModel) {
         var got = false
         for (round in 0 until 60) {
+            if (!photoNetworkAllowed() || !canSync) break
             val have = r.previews.mapNotNull { (k, p) -> p.tag?.let { Pair(k, it) } }.toMap()
             val (list, more) = SyncClient.fetchPreviews(r.id, have) ?: break
             if (r.gone) return
@@ -1736,10 +1853,10 @@ class NegativesAppState(val context: Context) {
     fun fetchSelected(r: RollModel, names: List<String>) {
         if (!canSync || r.gone) return
         val local = r.photos.mapTo(HashSet()) { it.name }
-        val wanted = names.filter { !local.contains(it) && r.cloud[it] == true && r.waiting[it] != true }
-        if (wanted.isEmpty()) return
+        val wanted = names.distinct().filter { !local.contains(it) && r.cloud[it] == true && r.waiting[it] != true }
+        if (wanted.isEmpty() && r.queue.isEmpty()) return
         r.paused = false
-        if (r.downloadJob?.isActive != true) { r.downloadBatchTotal = 0; r.downloadBatchDone = 0 }
+        if (r.downloadJob?.isActive != true) { r.downloadBatchTotal = r.waiting.size; r.downloadBatchDone = 0; r.heldDownloads = emptyList() }
         r.downloadBatchTotal += wanted.size
         for (n in wanted) { r.waiting[n] = true; r.queue.addLast(n) }
         persistDownloadQueue()
@@ -1749,11 +1866,11 @@ class NegativesAppState(val context: Context) {
     fun fetchOriginals(r: RollModel, first: String? = null) {
         if (!canSync || r.gone) return
         r.paused = false
-        if (r.downloadJob?.isActive != true) { r.downloadBatchTotal = 0; r.downloadBatchDone = 0 }
+        if (r.downloadJob?.isActive != true) { r.downloadBatchTotal = r.waiting.size; r.downloadBatchDone = 0; r.heldDownloads = emptyList() }
         if (first != null) {
             if (r.cloud[first] != true || !r.ghosts.contains(first)) return
             if (r.waiting[first] == true) {
-                r.queue.remove(first); r.queue.addFirst(first)
+                if (r.queue.remove(first)) r.queue.addFirst(first)
             } else {
                 r.downloadBatchTotal++
                 r.waiting[first] = true
@@ -1769,7 +1886,10 @@ class NegativesAppState(val context: Context) {
     }
 
     fun pauseDownloads(r: RollModel) {
+        r.heldDownloads = r.waiting.keys.sorted()
         r.paused = true
+        r.fractions.clear()
+        r.waitingWifi = false
         r.queue.clear()
         r.waiting.clear()
         r.downloadJob?.cancel()
@@ -1789,23 +1909,45 @@ class NegativesAppState(val context: Context) {
         downloadingRolls[r.id] = true
         refreshForegroundNotification()
         val folder = File("$dataDir/d/raw/${r.id}")
-        r.downloadJob = scope.launch {
+        r.downloadJob = scope.launch(start = kotlinx.coroutines.CoroutineStart.LAZY) {
             var failures = 0
             val sem = Semaphore(2)
             try {
                 while (!r.gone && !r.paused && canSync && failures < 3 && r.queue.isNotEmpty()) {
+                    if (!photoNetworkAllowed()) {
+                        r.waitingWifi = true
+                        delay(1000)
+                        continue
+                    }
+                    r.waitingWifi = false
                     val batch = ArrayList<String>()
                     repeat(2) { if (r.queue.isNotEmpty()) batch.add(r.queue.removeFirst()) }
                     batch.map { name ->
                         async(Dispatchers.IO) {
                             sem.withPermit {
-                                runCatching { SyncClient.downloadRaw(r.id, name, File(folder, name)) }
+                                val job = coroutineContext[Job]
+                                var last = 0L
+                                runCatching {
+                                    SyncClient.downloadRaw(r.id, name, File(folder, name), ::photoNetworkAllowed) { bytes, size ->
+                                        val now = android.os.SystemClock.elapsedRealtime()
+                                        if (now - last >= 150 && size > 0L) {
+                                            last = now
+                                            scope.launch {
+                                                if (job?.isActive == true && r.waiting[name] == true)
+                                                    r.fractions[name] = bytes.toFloat() / size
+                                            }
+                                        }
+                                    }
+                                }
                                     .let { Pair(name, it.exceptionOrNull()) }
                             }
                         }
                     }.awaitAll().forEach { (name, err) ->
                         if (r.gone) return@forEach
-                        if (err != null) {
+                        r.fractions.remove(name)
+                        if (err is SyncClient.NeedsWifi) {
+                            r.queue.addFirst(name)
+                        } else if (err != null) {
                             if (!r.paused && err !is IllegalStateException) {
                                 failures++
                                 syncIssue = err.message
@@ -1828,7 +1970,11 @@ class NegativesAppState(val context: Context) {
                     }
                 }
             } finally {
-                if (r.paused || r.gone || failures == 0) {
+                // A cancelled transfer may finish after the user has resumed a new one.
+                if (r.downloadJob !== coroutineContext[Job]) return@launch
+                r.fractions.clear()
+                r.waitingWifi = false
+                if (r.paused || r.gone || r.queue.isEmpty()) {
                     r.queue.clear(); r.waiting.clear(); r.downloadBatchTotal = 0; r.downloadBatchDone = 0
                 }
                 r.downloadJob = null
@@ -1837,6 +1983,7 @@ class NegativesAppState(val context: Context) {
                 refreshForegroundNotification()
             }
         }
+        r.downloadJob?.start()
     }
 
     private fun persistDownloadQueue() {

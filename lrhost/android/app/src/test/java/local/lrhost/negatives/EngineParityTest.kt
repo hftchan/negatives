@@ -218,6 +218,36 @@ class EngineParityTest {
         val repaired = FilmPrint.parse(fx)!!
         assertEquals(fx, repaired.text)
         assertEquals(72 + 512 + 4096 + 60 * 32768 + 15 * 4194304, FilmPrint.fileQuality(JSONObject(s.toString()).also { repaired.write(it) }, true, true))
+        // dust and hairs: the same text as Film.swift
+        val dust = "1 0.25000 0.50000 0.25000 0.50000 0.002500 0.10000 0.20000 0.30000 0.40000 0.001000"
+        val spotty = JSONObject(s.toString()).also { DustMarks().write(it); assertFalse(it.has(DustMarks.KEY)) }.put(DustMarks.KEY, dust)
+        val pointed = DustMarks.of(spotty)
+        assertEquals(dust, pointed.text)
+        assertEquals(1, pointed.hit(0.2, 0.3, 2 / 3.0)); assertEquals(0, pointed.hit(0.251, 0.5, 2 / 3.0)); assertEquals(-1, pointed.hit(0.2, 0.31, 2 / 3.0))
+        assertFalse(buildXmp(spotty, null).contains(DustMarks.KEY))
+        DustMarks().write(spotty)
+        assertTrue(spotty.has(DustMarks.KEY)); assertEquals("", DustMarks.text(spotty))
+        assertEquals(1, DustMarks.of(JSONObject().put(DustMarks.KEY, "1 0.5 0.5 0.5 0.5 0.01 2 0 0 0 0.1 1 1")).list.size)
+        // curves, mixer, light and detail: the same text as Film.swift, kept apart from the numbers so older versions still open the photo
+        val tools = "1;tone=2;curve=0.0000,0.0700,0.2500,0.1900,1.0000,1.0000;blue=0.0000,0.0000,0.5000,0.4600,1.0000,1.0000;mix=0,0,0,0.12,-0.3,0,0,0,0,0,0,0,0,0,0,-0.25,0.4,-0.1,0,0,0,0,0,0;vibrance=0.35;middle=0.62;clarity=-0.2;radius=5;even=1;light=1,0.4123,0.5,0.2,0.3,0.6,0.75,0,-0.1;light=2,0.5,0,0.5,1.02,0.6,-0.5,0,0"
+        val darkroom = FilmPrint.parse("4" + sharedPrint.drop(1) + "|" + tools)!!
+        assertEquals(tools, darkroom.tools.text)
+        assertEquals("4" + sharedPrint.drop(1) + "|" + tools, darkroom.text)
+        val stored = JSONObject(s.toString()).also { darkroom.write(it) }
+        assertEquals(tools, stored.getString(PrintTools.KEY)); assertFalse(stored.getString(FilmPrint.KEY).contains('|'))
+        assertEquals(darkroom.text, FilmPrint.of(stored)!!.text)
+        assertFalse(buildXmp(stored, null).contains(PrintTools.KEY))
+        darkroom.with(PrintTools()).write(stored); assertEquals("", stored.getString(PrintTools.KEY))
+        assertEquals(PrintTools(), PrintTools.parse("1;curve=0,x")); assertEquals(0.5, PrintTools.parse("1;later=3,4;sharp=0.5").sharp, 0.0)
+        assertTrue(darkroom.tools.spatial); assertFalse(darkroom.tools.colourOnly.spatial)
+        // another photo's look comes without its dodges and burns
+        assertEquals(emptyList<PrintTools.Light>(), FilmPrint.parse("4" + sharedPrint.drop(1))!!.withLookOf(darkroom).tools.lights)
+        for (rot in 0..3) for (f in listOf(Framing(), Framing(4.0, 10.0))) {
+            val req = local.lrhost.negatives.gpu.DevelopRenderer.DrawRequest("x", null, 0.1f, 0.05f, 0.9f, 0.8f, rot, f, 1.4, 3f, 40f, -25f)
+            val at = local.lrhost.negatives.gpu.DevelopRenderer.viewPoint(req, 6000, 4000, 1000, 1400, 0.43, 0.52)!!
+            val back = local.lrhost.negatives.gpu.DevelopRenderer.photoPoint(req, 6000, 4000, 1000, 1400, at.first, at.second)!!
+            assertEquals(0.43, back.first, 1e-4); assertEquals(0.52, back.second, 1e-4)
+        }
         // the newest sliders, and rows of the first version
         val newer = "$sharedPrint 0.4 -0.5 0.1 -0.2 0.25"
         assertEquals(newer, FilmPrint.parse(newer)!!.text)

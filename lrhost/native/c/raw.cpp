@@ -21,7 +21,8 @@ struct NRRaw {
   uint16_t *full = nullptr;
   int full_best = -1;
   struct Original { int x, y; uint16_t value; };
-  std::vector<Original> originals;
+  std::vector<Original> originals; // the sensor map's first, then those under the user's marks
+  std::string marks; size_t before_marks = 0; int marked = 0;
   ~NRRaw() { free(full); }
 };
 static std::string js(const char *s) { std::string o; for (; *s; s++) { unsigned char c = *s; if (c == '"' || c == '\\') { o += '\\'; o += c; } else if (c >= 32 && c < 127) o += c; } return o; }
@@ -31,24 +32,43 @@ static void inset_crop(Raw &R, int in[4]) { auto &s = R.imgdata.sizes; auto &p =
 static std::mutex cal_lock; static std::string cal_dir;
 void nr_cal_dir(const char *dir) { std::lock_guard<std::mutex> l(cal_lock); cal_dir = dir ? dir : ""; }
 static std::string slurp(const std::string &f) { std::string t; if (FILE *i = fopen(f.c_str(), "rb")) { char b[8192]; size_t n; while (t.size() < (1u << 20) && (n = fread(b, 1, sizeof b, i)) > 0) t.append(b, n); fclose(i); } return t; }
+static int remember(void *ctx, int x, int y, uint16_t original) {
+  auto &samples = static_cast<NRRaw *>(ctx)->originals;
+  try { samples.push_back({x, y, original}); }
+  catch (const std::bad_alloc &) { return 0; }
+  return 1;
+}
+static void put_back(NRRaw *H, const NRSensor &s, size_t keep) {
+  auto *raw = const_cast<uint16_t *>(s.raw);
+  while (H->originals.size() > keep) {
+    const auto &v = H->originals.back();
+    raw[(size_t)v.y * s.pitch + v.x] = v.value;
+    H->originals.pop_back();
+  }
+}
+int nr_raw_marks(NRRaw *H, const char *text) {
+  NRSensor s;
+  if (!text) text = "";
+  if (!H || H->marks == text) return H ? H->marked : 0;
+  if (!nr_raw_sensor(H, &s)) return 0;
+  if (H->marks.empty()) H->before_marks = H->originals.size();
+  const size_t had = H->originals.size();
+  put_back(H, s, H->before_marks);
+  H->marks = text;
+  H->marked = *text ? nr_heal(&s, const_cast<uint16_t *>(s.raw), text, remember, H) : 0;
+  if (H->marked < 0) { put_back(H, s, H->before_marks); H->marks.clear(); H->marked = 0; }
+  if (had != H->before_marks || H->originals.size() != H->before_marks) H->full_best = -1;
+  return H->marked;
+}
 int nr_raw_calibrate(NRRaw *H, const char *text, int *spots, int *pixels) {
   NRSensor s;
   if (!nr_raw_sensor(H, &s)) return 0;
+  nr_raw_marks(H, ""); // the map comes first
   auto *raw = const_cast<uint16_t *>(s.raw);
-  auto remember = [](void *ctx, int x, int y, uint16_t original) -> int {
-    auto &samples = static_cast<NRRaw *>(ctx)->originals;
-    try { samples.push_back({x, y, original}); }
-    catch (const std::bad_alloc &) { return 0; }
-    return 1;
-  };
   size_t first = H->originals.size();
   int ns = 0, np = 0;
   if (!nr_cal_record(&s, raw, text, &ns, &np, remember, H)) {
-    while (H->originals.size() > first) {
-      const auto &v = H->originals.back();
-      raw[(size_t)v.y * s.pitch + v.x] = v.value;
-      H->originals.pop_back();
-    }
+    put_back(H, s, first);
     return 0;
   }
   if (spots) *spots = ns;

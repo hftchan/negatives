@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.isActive
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.MediaType.Companion.toMediaType
@@ -129,15 +130,19 @@ object SyncClient {
         return JSONObject().put("photos", photos).toString()
     }
 
-    suspend fun downloadRaw(rollId: String, name: String, dest: File, onProgress: ((Long, Long) -> Unit)? = null) =
+    class NeedsWifi : java.io.IOException("Waiting for Wi-Fi")
+
+    suspend fun downloadRaw(rollId: String, name: String, dest: File, allowed: () -> Boolean = { true }, onProgress: ((Long, Long) -> Unit)? = null) =
         withContext(Dispatchers.IO) {
             val url = baseUrl() + "/sync/raw?roll=${urlEnc(rollId)}&name=${urlEnc(name)}"
             dest.parentFile?.mkdirs()
-            val part = File(dest.parentFile, ".${dest.name}.part")
+            val part = File(dest.parentFile, ".${UUID.randomUUID()}.part")
             var lastErr: Throwable = Exception("Download failed")
             for (attempt in 0..2) {
                 if (attempt > 0) kotlinx.coroutines.delay(attempt * 1500L)
                 try {
+                    coroutineContext.ensureActive()
+                    if (!allowed()) throw NeedsWifi()
                     val req = Request.Builder().url(url).header("Accept-Encoding", "identity").get().build()
                     NativeBridge.transferClient.newCall(req).execute().use { resp ->
                         if (resp.code == 404) throw IllegalStateException("Mini PC does not have $name")
@@ -148,6 +153,8 @@ object SyncClient {
                         FileOutputStream(part).use { out ->
                             val buf = ByteArray(128 * 1024)
                             while (true) {
+                                coroutineContext.ensureActive()
+                                if (!allowed()) throw NeedsWifi()
                                 val r = input.read(buf)
                                 if (r <= 0) break
                                 out.write(buf, 0, r)
@@ -156,10 +163,13 @@ object SyncClient {
                             }
                         }
                         if (got <= 0 || (expected > 0 && got != expected)) error("Download was cut short")
-                        if (dest.exists()) dest.delete()
+                        coroutineContext.ensureActive()
                         if (!part.renameTo(dest)) error("Could not finalize ${dest.name}")
                         return@withContext
                     }
+                } catch (e: NeedsWifi) {
+                    part.delete()
+                    throw e
                 } catch (e: IllegalStateException) {
                     part.delete()
                     throw e

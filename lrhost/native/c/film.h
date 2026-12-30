@@ -16,6 +16,20 @@ enum { NF_MODEL_GENERAL = 0, NF_MODEL_KODAK = 1, NF_MODELS = 2 };
 typedef struct { float rim[3], rect[4]; int sides; float side[4][3]; int has[4]; float top, bright[3]; } NFEdge; // top, bright: green level and colour of the brightest part
 /* What a roll of film taught us. axis: red then blue, three numbers each. model: which film family fits */
 typedef struct { float rim[3], axis[6]; int model, frames, rejected; } NFRoll;                    // model in: 3 * camera (0 any, 1 Fujifilm X-T4). out: + film family (0 unsure, 1 Kodak, 2 Japanese Fujifilm)
+/* Tools added in 4.0. They are stored apart from the recipe (as text, see nf_tools), so older versions of the app still open the photo, without them.
+   on: 0 = none of this. tone: 2 = Shadows, Whites and Blacks work on the finished print (4.0), 0 = as before */
+#define NF_POINTS 16
+#define NF_LIGHTS 12
+typedef struct { int kind; float x, y, x2, y2, feather, exposure, warmth, tint; } NFLight;   // kind 1: ellipse (x2, y2: its half width and height), 2: gradient from x, y (all) to x2, y2 (nothing), 3: everything outside an ellipse
+typedef struct {
+  int on, tone, n[4], lights;
+  float x[4][NF_POINTS], y[4][NF_POINTS], slope[4][NF_POINTS];  // curves: all, red, green, blue; on the screen's own scale, 0..1
+  float mix[8][3], vibrance;                                // red, orange, yellow, green, aqua, blue, purple, magenta: hue, saturation, brightness; -1..1
+  float vignette, middle, clarity, mask, sharp, radius, grain, even;
+  // the word "real" (1: grain as sharp as the picture, not as soft as the scanning lens left it) is for the apps: it chooses how the sensor is read (NR_TEXTURE off)
+  NFLight light[NF_LIGHTS];
+} NFTools;
+int nf_tools(NFTools *t, const char *text);                 // NULL or "": none. 0: not readable, then there are none
 /* Everything one photo needs. All sliders are 0 when untouched */
 typedef struct {
   float rim[3], axis[6], light[2];                          // light: this photo's own light colour, red and blue
@@ -31,6 +45,7 @@ typedef struct {
   float detail;                                             // -1..: how much lens blur is taken out of a full-size picture, 0.7 * (1 + detail). Not colour: used by raw.cpp
   float dust, fringe, chroma, grain;                         // dust/fringe: -1 off, 0 follow export, 1 on. Noise controls: 0..1
   int legacy;                                              // 0: this renderer. 1, 2 or 3: a recipe made with that version keeps its look
+  NFTools tools;
 } NFPhoto;
 /* im: half-float RGBA camera colour, uncropped */
 int nf_edge(const uint16_t *im, int w, int h, NFEdge *out);
@@ -54,9 +69,13 @@ int nf_scan(const uint16_t *im, int w, int h, const float *crop, NFScan *out);
 int nf_film(const NFScan *s, const int *camera, int n, NFPhoto *out, int *film);
 /* the same, remembering: known holds one photo of every film learned before from eight photos or more */
 int nf_film_known(const NFScan *s, const int *camera, int n, const NFPhoto *known, int nk, NFPhoto *out, int *film);
+/* the same, also using when each photo was scanned: see nf_rolls_timed */
+int nf_film_timed(const NFScan *s, const int *camera, const double *when, int n, const NFPhoto *known, int nk, NFPhoto *out, int *film);
 /* Which roll each photo is on, in the order they were taken. Used internally before fitting curves: two rolls of the same make usually differ a little in the colour of
    the clear film edge. film: from nf_film, may be null. Gives the number of rolls. Rolls developed together can look the same; those stay together */
 int nf_rolls(const NFScan *s, const int *film, int n, int *roll);
+/* the same, also using when each photo was scanned (seconds, 0 where not known; may be null): changing the roll takes longer than moving to the next photo */
+int nf_rolls_timed(const NFScan *s, const int *film, const double *when, int n, int *roll);
 /* The same thing as a row of numbers, which is how it is stored and synced: [0] is the renderer version, then the fields through grain */
 #define NF_VERSION 4
 #define NF_VALUES 40
@@ -76,6 +95,14 @@ int nf_match(NFPhoto *p, const NFPhoto *from);
 void nf_bake(const NFPhoto *p, int N, float gain[3], float *curve, float *lut);
 /* one colour through the whole recipe: density over the film edge to linear sRGB (reference for tests) */
 void nf_colour(const NFPhoto *p, const float d[3], float out[3]);
+/* what the light and detail tools need, or NULL without any. im: the whole picture, half-float RGBA camera colour; crop: 0..1, for the vignette. nr_finish_free() */
+NRFinish *nf_finish(const NFPhoto *p, const uint16_t *im, int w, int h, const float crop[4]);
+/* the colour tools on one finished colour, linear sRGB. Used by nf_colour */
+void nf_print_tone(const NFPhoto *p, float o[3]);
+void nf_print_colour(const NFTools *t, int bw, float o[3]);
+float nf_curve(const NFTools *t, int which, float x);         // one curve, to draw it. 0 all, 1 red, 2 green, 3 blue
+/* density a print needs less or more: stops of the print to density over the film edge, around this photo's middle; grey: per colour, for a neutral change */
+float nf_stop(const NFPhoto *p, float grey[3]);
 #ifdef __cplusplus
 }
 #endif

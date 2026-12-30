@@ -279,6 +279,82 @@ import SwiftUI
         throw error
       }
     }),
+    ("Download an album, pause, resume, Wi-Fi only, preview drafts", { [self] in
+      let file = try need().src.file, names = (1...4).map { "DSCF000\($0).raf" }, folder = Model.dir("d/raw/synctest"), fm = FileManager.default
+      let setting = UserDefaults.standard.object(forKey: "downloads.wifiOnly")
+      m.syncTesting = true
+      defer {
+        PhotoNetwork.shared.pretend(nil)
+        UserDefaults.standard.set(setting, forKey: "downloads.wifiOnly")
+        m.syncTesting = false; m.path = []
+      }
+      @MainActor func wipe() async {
+        if let r = m.rolls.first(where: { $0.id == "synctest" }) { m.delete(r) }
+        _ = try? await SyncClient.request(method: "POST", path: "/sync/delete?id=synctest", body: Data())
+      }
+      await wipe()
+      do {
+        try fm.createDirectory(atPath: folder, withIntermediateDirectories: true)
+        for n in names { try fm.copyItem(atPath: file, toPath: folder + "/" + n) }
+        let a = Roll("synctest", "Download check")
+        a.updatedAt = Model.stamp
+        m.rolls.insert(a, at: 0)
+        m.arrived(a, last: true)
+        await until(300) { a.upload == nil && a.coming == 0 && a.photos.count == 4 && a.photos.allSatisfy { $0.shot != nil } }
+        guard names.allSatisfy(a.cloud.contains) else { throw Fail("The photos did not reach the mini PC") }
+        m.delete(a)
+        guard await m.syncAll(), let b = m.rolls.first(where: { $0.id == "synctest" }) else { throw Fail(m.syncIssue ?? "The roll did not come back") }
+        // opening an album brings thumbnails, never the originals by itself
+        m.path = [.roll(b)]
+        m.open(b)
+        await until(60) { !b.loadingPreviews && b.previews.count == 4 }
+        await pause(1.5)
+        let thumbsOnly = b.previews.count == 4 && b.photos.isEmpty && !m.downloadingRolls.contains(b.id)
+        await shot("11-album")
+        // a draft on a thumbnail: kept, added once, limited
+        let key = b.id + "/" + names[0]
+        UserDefaults.standard.set(try JSONEncoder().encode(ThumbnailDraft(exposure: 1, contrast: 0.2, warmth: -0.1, saturation: 0.5)), forKey: ThumbnailDraft.key(key))
+        var drafted = false
+        if let d = ThumbnailDraft.read(key), var q = FilmPrint(text: "") ?? m.current?.filmLab?.print.flatMap(FilmPrint.init(text:)) ?? roll?.photos.lazy.compactMap({ $0.filmLab?.print }).compactMap(FilmPrint.init(text:)).first {
+          q[.exposure] = 1.5; q[.contrast] = 0; d.apply(&q)
+          drafted = q[.exposure] == 2 && abs(q[.contrast] - 0.2) < 1e-6
+        } else { drafted = ThumbnailDraft.read(key)?.contrast == 0.2 }
+        ThumbnailDraft.forget(key)
+        drafted = drafted && ThumbnailDraft.read(key) == nil
+        // Download All, pause while the first are on their way, and resume at once: none may get lost
+        var over = false
+        let first = m.fetchOriginals(b)
+        await until(20) { !b.fractions.isEmpty || !b.photos.isEmpty }
+        let total = b.downloadBatchTotal
+        m.pauseDownloads(b)
+        let held = b.heldDownloads
+        let second = m.fetchSelected(b, names: held)
+        await until(120) { if b.downloadProgress > Double(max(1, b.downloadBatchTotal)) + 0.001 { over = true }; return !m.downloadingRolls.contains(b.id) }
+        _ = await first?.value; _ = await second?.value
+        let want = try fm.attributesOfItem(atPath: file)[.size] as? Int
+        let whole = try names.allSatisfy { try fm.fileExists(atPath: folder + "/" + $0) && fm.attributesOfItem(atPath: folder + "/" + $0)[.size] as? Int == want }
+        let resumed = whole && b.ghosts.isEmpty && total == 4 && !over
+        await until(120) { b.photos.count == 4 && b.photos.allSatisfy { $0.shot != nil } }
+        // Wi-Fi only without Wi-Fi: wait, do not fail. When Wi-Fi is back it goes on by itself
+        // a photo whose edit is still being saved stays, so ask until all are gone
+        await until(60) { m.removeDownloads(b); return b.photos.isEmpty }
+        UserDefaults.standard.set(true, forKey: "downloads.wifiOnly")
+        PhotoNetwork.shared.pretend(false)
+        let third = m.fetchSelected(b, names: [names[0], names[1]])
+        await pause(2.5)
+        let waited = b.waitingWiFi && b.photos.isEmpty && m.downloadingRolls.contains(b.id)
+        await shot("11-waiting")
+        PhotoNetwork.shared.pretend(true)
+        let arrived = await third?.value ?? false
+        let chosen = Set(b.photos.map(\.name)) == Set(names.prefix(2)) && b.ghosts.count == 2
+        await until(60) { b.photos.allSatisfy { $0.shot != nil } }
+        await wipe()
+        return (thumbsOnly && drafted && resumed && waited && arrived && chosen, ["thumbnailsOnly": .bool(thumbsOnly), "draft": .bool(drafted), "resumed": .bool(resumed), "heldAtPause": J(held.count), "waitedForWiFi": .bool(waited), "onlyChosen": .bool(arrived && chosen)])
+      } catch {
+        await wipe()
+        throw error
+      }
+    }),
     ("A whole roll of 36", { [self] in guard let r = roll else { throw Fail("no roll") }; let d = Model.dir("d/raw/selftest"), src = r.photos.map(\.src.file); guard !src.isEmpty, src.count <= 36 else { throw Fail("No usable sample roll") }; for k in r.photos.count..<36 { try FileManager.default.copyItem(atPath: src[k % src.count], toPath: d + String(format: "/DSCF1%02d.raf", k)) }; let t = ms(); m.arrived(r, last: true); await until(300) { r.coming == 0 && r.photos.allSatisfy { $0.shot != nil || $0.failed != nil } }; let e = ms() - t; for (k, p) in r.photos.enumerated() where k % 5 == 3 && p.shot != nil { m.rotate([p]) }; m.path = [.roll(r)]; m.current = nil; await until(10) { r.photos.allSatisfy { $0.thumb != nil } }; let bad = r.photos.filter { $0.failed != nil }.count; await shot("2-roll"); NotificationCenter.default.post(name: .tool, object: "select"); await shot("2-select"); NotificationCenter.default.post(name: .tool, object: ""); m.path = []; await pause(0.5); await shot("1-rolls"); return (r.photos.count == 36 && bad == 0, ["ms": J(Int(e)), "perPhoto": J(Int(e / 34)), "failed": J(bad)]) }),
     ("Exporting ten", { [self] in guard let r = roll else { throw Fail("no roll") }; let l = Array(r.photos.filter { $0.shot != nil }.prefix(10)); var x = ExportOptions(); x.long = 2048; let j = ExportJob(l, x, .files), t = ms(); await m.produce(j); let elapsed = ms() - t
       let ordered = j.files.map { $0.deletingPathExtension().lastPathComponent } == l.map(\.title)
@@ -597,6 +673,96 @@ import SwiftUI
       let back = changed.isEmpty && p.done == wasDone && p.filmLab == nil && m.filmLabSession == nil
       return (moved && used && back, ["ms": J(Int(e)), "grey": .bool(moved), "used": .bool(used), "cancelRestores": .bool(back), "changed": .str(changed.joined(separator: " ")), "film": .str(q.film)])
     }),
+    ("Darkroom tools: on the screen as in the file, handles, undo", { [self] in
+      let p = try need(); guard let g = GPU.shared, let id = p.eid else { throw Fail("no Metal") }
+      let port = Viewport.shared, s0 = p.s, rot0 = p.rot, framing0 = p.framing
+      defer { m.cancelFilmLab(); p.s = s0; p.rot = rot0; p.framing = framing0; m.engine.prepare([id], s0); port.reset(); m.path = [.roll(p.roll)] }
+      m.path = [.roll(p.roll)]; await pause(0.8); m.edit(p); await until(30) { g.size(p.id) > 0 }
+      m.startFilmLab([p], active: p); await until(60) { !m.plugBusy && p.filmLab?.print != nil }
+      guard let r0 = p.filmLab, var q = r0.print.flatMap(FilmPrint.init(text:)) else { throw Fail("no film print; " + m.lastError) }
+      let pic = try await m.engine.small(id)
+      let light = UnsafeBufferPointer(start: UnsafeRawPointer(pic.p).assumingMemoryBound(to: Float16.self), count: pic.w * pic.h * 4), step = Float(light.max() ?? 1) / 65535
+      let whole = UnsafeMutableBufferPointer<UInt16>.allocate(capacity: light.count); defer { whole.deallocate() }
+      for i in 0..<light.count { whole[i] = UInt16(min(65535, max(0, Float(light[i]) / step + 0.5))) }
+      /// the small picture through the same C code that writes files, sharpness and grain included
+      func file(_ plan: Plan) -> [UInt8] {
+        // nr_develop takes the whole numbers of nr_raw_full
+        var d = NRDevelop(); d.px = UnsafePointer(whole.baseAddress!); d.w = Int32(pic.w); d.h = Int32(pic.h); d.scale = (step, step, step); d.crop = (0, 0, d.w, d.h); d.W = d.w; d.H = d.h
+        let k = Space.sRGB.matrix.map(Float.init); d.curve = Space.sRGB.curve; d.M = (k[0], k[1], k[2], k[3], k[4], k[5], k[6], k[7], k[8]); d.bits = 8; d.stride = 4
+        var o = [UInt8](repeating: 0, count: pic.w * pic.h * 4); _ = plan.with { w in o.withUnsafeMutableBytes { nr_develop(&d, w, $0.baseAddress!, nil) } }; return o
+      }
+      let tests: [(String, String)] = [("curve", "1;curve=0,0,0.25,0.18,0.75,0.84,1,1;red=0,0.02,1,1"), ("mixer", "1;mix=0.4,0.3,0,0,0.5,-0.2,0,0,0,-0.4,0.5,0.2,0,0,0,0.3,0.6,-0.4,0,0,0,0,0,0;vibrance=0.5"), ("lights", "1;vignette=-0.6;light=1,0.4,0.5,0.2,0.3,0.6,1,0.3,0;light=2,0.5,0,0.5,0.6,0.5,-0.8,0,0"), ("mask", "1;clarity=0.7;mask=0.6"), ("detail", "1;sharp=0.8;radius=3;grain=-0.5"), ("even", "1;even=1")]
+      var out = Obj(), good = true
+      for (name, text) in tests {
+        q.tools = PrintTools(text: text); var s = p.s; q.write(to: &s)
+        guard let h = p.shot else { throw Fail("no photo") }
+        let plan = Plan(h.profile, h.neutral, s, nil); plan.finish = plan.light(pic.p, pic.w, pic.h, [0, 0, 1, 1]); plan.finish?.across = Double(pic.w)
+        let d = diff(g.read(pic, plan, pic.w, pic.h), file(plan)), ok = d.0 < 1.0 && q.tools.text == PrintTools(text: q.tools.text).text
+        good = good && ok; out[name] = .num((Double(d.0) * 100).rounded() / 100)
+      }
+      // the tabs, a light with its dots on a turned photo, and one step back for each change
+      let first = p.filmLab?.print
+      for tab in ["Tone", "Color", "Curve", "Detail", "Local"] { NotificationCenter.default.post(name: .tool, object: tab); await shot("12-" + tab.lowercased()) }
+      let model = m
+      @MainActor func set(_ text: String) { guard var r = p.filmLab, var x = r.print.flatMap(FilmPrint.init(text:)) else { return }; x.tools = PrintTools(text: text); r.print = x.text; model.updateFilmLab(p, recipe: r) }
+      set(tests[2].1); m.lightAt = 0; await shot("12-light"); await pause(0.7)
+      set(tests[0].1); NotificationCenter.default.post(name: .tool, object: "Curve"); await shot("12-curve-set"); await pause(0.7)
+      let steps = m.past[p.id]?.count ?? 0
+      m.undoFilmLab(p); let one = p.filmLab?.print.flatMap(FilmPrint.init(text:))?.tools.lights.count == 2
+      m.undoFilmLab(p); let zero = p.filmLab?.print == first
+      m.redoFilmLab(p); let again = p.filmLab?.print.flatMap(FilmPrint.init(text:))?.tools.lights.count == 2
+      var worst = 0.0
+      for r in 0...3 { p.rot = r; p.framing = Framing(angle: 4, stretch: 6); let a = port.place(p), b = port.toPhoto(p, port.toView(p, 0.3, 0.6, a)); let ex: Double = abs(b.x - 0.3), ey: Double = abs(b.y - 0.6); worst = max(worst, max(ex, ey)) }
+      GPU.shared?.clipping = true; NotificationCenter.default.post(name: .redraw, object: nil); await shot("12-clipping"); GPU.shared?.clipping = false
+      out["steps"] = J(steps); out["undo"] = .bool(one && zero && again); out["handles"] = .num((worst * 1e6).rounded() / 1e6)
+      return (good && one && zero && again && worst < 1e-6, out)
+    }),
+    ("Dust and hairs tapped away, in the preview and the file", { [self] in
+      let p = try need(); guard let g = GPU.shared, let id = p.eid, let h = p.shot else { throw Fail("no Metal") }
+      let port = Viewport.shared, s0 = p.s, framing0 = p.framing, rot0 = p.rot
+      defer { m.cancelFilmLab(); p.s = s0; p.framing = framing0; p.rot = rot0; m.engine.prepare([id], s0); port.reset(); m.path = [.roll(p.roll)] }
+      m.path = [.roll(p.roll)]; await pause(0.8); m.edit(p); await until(30) { g.size(p.id) >= 1900 }
+      m.startFilmLab([p], active: p); await until(60) { !m.plugBusy && p.filmLab?.print != nil }
+      NotificationCenter.default.post(name: .tool, object: "Repair"); await pause(0.8); m.dustTool = .dot; await pause(0.3) // another tab puts the tool away
+      // a place on the sensor, on the screen, and back; also turned and straightened
+      var worst = 0.0
+      for r in 0...3 { for f in [Framing(), Framing(angle: 5, stretch: 8)] {
+        p.rot = r; p.framing = f; let a = port.place(p), at = port.toView(p, 0.4, 0.55, a)
+        let q = f.mapping(aspect: a.at.width / a.at.height).sample((at.x - a.at.minX) / a.at.width, (at.y - a.at.minY) / a.at.height), t = Viewport.toSensor(q.0, q.1, r)
+        worst = max(worst, abs(a.src.minX + t.x * a.src.width - 0.4), abs(a.src.minY + t.y * a.src.height - 0.55))
+      } }
+      p.rot = rot0; p.framing = framing0
+      /// green of every third pixel, both ways
+      @MainActor func file() async throws -> [UInt16] {
+        m.engine.prepare([id], p.s); let st = try await m.engine.photoState(id), marks = DustMarks.text(st.settings), eng: Engine = m.engine
+        let q = fileQuality(st.settings, best: true, clean: false, period: st.info.period)
+        return try await eng.raw.run { try eng.withRaw(st.src.file, marks: marks) { r, _ in
+          var w: Int32 = 0, k: Int32 = 0, sc: [Float] = [0, 0, 0]; guard let px = nr_raw_full(r.h, q, &w, &k, &sc) else { throw Fail("full picture") }
+          var o: [UInt16] = []; o.reserveCapacity((Int(w) / 3 + 1) * (Int(k) / 3 + 1))
+          for y in stride(from: 0, to: Int(k), by: 3) { for x in stride(from: 0, to: Int(w), by: 3) { o.append(px[(y * Int(w) + x) * 4 + 1]) } }
+          return o } }
+      }
+      let plain = try await file()
+      m.tapDust(p, CGPoint(x: 0.4, y: 0.55), perPoint: 1.0 / 6000); m.dustTool = .hair
+      m.tapDust(p, CGPoint(x: 0.6, y: 0.4), perPoint: 1.0 / 6000); let half = m.hairFrom != nil && DustMarks(p.s).list.count == 1
+      m.tapDust(p, CGPoint(x: 0.63, y: 0.43), perPoint: 1.0 / 6000)
+      let two = DustMarks.text(p.s), n = DustMarks(p.s).list.count
+      let shown = await until(20) { g.marks(p.id) == two }; await shot("11-dust")
+      let healed = try await file(), w = h.info.w, c = h.info.crop
+      var changed = 0, outside = 0, i = 0
+      for y in stride(from: 0, to: h.info.h, by: 3) { for x in stride(from: 0, to: w, by: 3) {
+        i += 1; if abs(Int(plain[i - 1]) - Int(healed[i - 1])) < 24 { continue } // evening out the sensor looks at the whole picture, so the last digits move
+        let fx = (Double(x) - Double(c[0])) / Double(c[2]), fy = (Double(y) - Double(c[1])) / Double(c[3])
+        changed += 1; if !(abs(fx - 0.4) < 0.01 && abs(fy - 0.55) < 0.015) && !(fx > 0.59 && fx < 0.64 && fy > 0.385 && fy < 0.445) { outside += 1 }
+      } }
+      // zoomed in, the full-size picture has them too; a tap on a ring brings the scan back
+      port.zoom(p, CGPoint(x: port.size.width / 2, y: port.size.height / 2), 6); NotificationCenter.default.post(name: .redraw, object: nil)
+      let full = await until(30) { g.level(p.id) == 3 && g.marks(p.id) == two }
+      m.tapDust(p, CGPoint(x: 0.4, y: 0.55), perPoint: 1.0 / 6000); m.tapDust(p, CGPoint(x: 0.615, y: 0.415), perPoint: 1.0 / 6000)
+      let gone = DustMarks(p.s).list.isEmpty, fresh = await until(30) { g.marks(p.id).isEmpty }, same = try await file() == plain
+      return (worst < 1e-6 && half && n == 2 && shown && changed > 100 && outside == 0 && full && gone && fresh && same,
+        ["place": .num(worst), "marks": J(n), "preview": .bool(shown), "changed": J(changed), "outside": J(outside), "fullSize": .bool(full), "ringBringsBack": .bool(gone && fresh), "scanBackExactly": .bool(same)])
+    }),
     ("Settings and other screens", { [self] in m.showSettings = true; await shot("9-settings"); await pause(0.5); m.showSettings = false; await pause(0.8); return (true, [:]) }),
     ("Work goes on behind other apps", { [self] in m.say("Go to the Home Screen for half a minute, then come back"); Keeper.shared.work("test", true); defer { Keeper.shared.work("test", false) }; let box = Locked((last: ms(), gap: 0.0, stop: false)); Thread.detachNewThread { while true { let s = box.use { b -> Bool in let n = ms(); b.gap = max(b.gap, n - b.last); b.last = n; return b.stop }; if s { return }; usleep(200_000) } }; var left = 0.0, back = 0.0; let N = NotificationCenter.default, a = N.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: nil) { _ in left = ms() }, c = N.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: nil) { _ in back = ms() }; defer { N.removeObserver(a); N.removeObserver(c) }; state["wait"] = "background"; save(); defer { box.use { $0.stop = true }; state["wait"] = nil }; guard await until(75, { left > 0 }) else { return (nil, ["note": "the app was not left"]) }; await until(180) { back > left }; let away = (back - left) / 1000, gap = box.use { $0.gap } / 1000; return (gap >= 5 ? false : away > 15 ? true : nil, ["secondsAway": round1(away), "longestPause": round1(gap)]) }),
     ("Which way is up, sub-rolls and edit marks", { [self] in
@@ -607,7 +773,7 @@ import SwiftUI
       var q = one, best = [Int](), t = ms(), sure = [Double](); for _ in 0..<4 { guard let l = Upright.shared.look(q), let i = l.indices.max(by: { l[$0] < l[$1] }) else { throw Fail("no answer") }; best.append(i); sure.append(Double(exp(l[i]))); q = turned(q) }; t = (ms() - t) / 4
       let turns = (0..<4).allSatisfy { best[$0] == (best[0] + 4 - $0) % 4 }
       // two rolls that differ only a little in the colour of the film edge, with one bad edge
-      var scans = [NFScan](repeating: NFScan(), count: 48); for i in 0..<48 { let r = Float(pow(10, 0.05 + (i < 26 ? 0 : 0.012) + (i % 3 == 0 ? 0.001 : 0) + (i == 9 ? 0.05 : 0))); scans[i].edge.has.0 = 1; scans[i].edge.side.0 = (r, 1, 0.33) }
+      var scans = [NFScan](repeating: NFScan(), count: 48); for i in 0..<48 { let film: Double = i < 26 ? 0.05 : 0.062, wobble: Double = i % 3 == 0 ? 0.001 : 0, bad: Double = i == 9 ? 0.05 : 0; let r = Float(pow(10.0, film + wobble + bad)); scans[i].edge.has.0 = 1; scans[i].edge.side.0 = (r, 1, 0.33) }
       var roll = [Int32](repeating: 0, count: 48); let rolls = nf_rolls(scans, nil, 48, &roll), cut = roll.firstIndex(of: 1) ?? -1
       var s = FULL; let plain = no_touched(J.obj(s).lua, 0, 0); s["Exposure2012"] = .num(0.5); let bright = no_touched(J.obj(s).lua, 0, 0)
       return (turns && rolls == 2 && cut == 26 && plain == 0 && bright & 1 == 1, ["turns": .str("\(best)"), "sure": .str(sure.map { String(format: "%.2f", $0) }.joined(separator: " ")), "msEach": .num(t), "rolls": .num(Double(rolls)), "secondStarts": .num(Double(cut)), "marks": .str("\(plain) \(bright)")]) }),

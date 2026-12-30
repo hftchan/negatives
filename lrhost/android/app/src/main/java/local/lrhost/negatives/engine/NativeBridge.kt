@@ -142,6 +142,8 @@ object NativeBridge {
     @JvmStatic external fun nativeCalDir(dir: String)
     @JvmStatic external fun nativeRawOpen(path: String): Array<Any?>
     @JvmStatic external fun nativeScanReport(handle: Long, quality: Int): IntArray?
+    /** From now on this open photo is without the dust and hairs in the text; "" gives the scan back. */
+    @JvmStatic external fun nativeRawMarks(handle: Long, text: String): Int
     @JvmStatic external fun nativeRawClose(handle: Long)
     @JvmStatic external fun nativeRawShrink(handle: Long, crop: IntArray, maxLong: Int): LongArray?
     @JvmStatic external fun nativePicShrink(ptr: Long, w: Int, h: Int, maxLong: Int): LongArray?
@@ -158,7 +160,7 @@ object NativeBridge {
         scalars: FloatArray, ints: IntArray,
         curve: FloatArray?, main: FloatArray?, r: FloatArray, g: FloatArray, b: FloatArray,
         hsv: FloatArray?, lut: FloatArray?,
-        spaceM: FloatArray?, spaceCurve: Int, bits: Int, stride: Int
+        spaceM: FloatArray?, spaceCurve: Int, bits: Int, stride: Int, finish: Long
     ): ByteArray?
 
     @JvmStatic external fun nativeAnalyzeFilmLab(
@@ -174,7 +176,8 @@ object NativeBridge {
         sharpen: Float, spaceM: FloatArray, spaceCurve: Int, bits: Int, stride: Int,
         scalars: FloatArray, ints: IntArray,
         curve: FloatArray?, main: FloatArray?, r: FloatArray, g: FloatArray, b: FloatArray,
-        hsv: FloatArray?, lut: FloatArray?
+        hsv: FloatArray?, lut: FloatArray?,
+        film: DoubleArray?, tools: String?, area: IntArray, box: FloatArray
     ): ByteArray?
 
     @JvmStatic external fun nativeDevelopUltraHdr(
@@ -182,7 +185,8 @@ object NativeBridge {
         sharpen: Float, spaceM: FloatArray, spaceCurve: Int,
         scalars: FloatArray, ints: IntArray,
         curve: FloatArray?, main: FloatArray?, r: FloatArray, g: FloatArray, b: FloatArray,
-        hsv: FloatArray?, lut: FloatArray?
+        hsv: FloatArray?, lut: FloatArray?,
+        film: DoubleArray?, tools: String?, area: IntArray, box: FloatArray
     ): Array<Any?>?
 
     @JvmStatic external fun nativeIcc(matrix: FloatArray, curve: Int, name: String): ByteArray?
@@ -200,14 +204,28 @@ object NativeBridge {
     // Film Lab 2 (native/c/film.c, used through Film.kt)
     @JvmStatic external fun nativeFilmScan(ptr: Long, w: Int, h: Int, crop: FloatArray?): ByteArray?
     @JvmStatic external fun nativeFilmScanSize(): Int
-    @JvmStatic external fun nativeFilmLearn(scans: Array<ByteArray>, cameras: IntArray, known: DoubleArray?, rolls: IntArray?): DoubleArray?
-    @JvmStatic external fun nativeFilmBake(values: DoubleArray, n: Int, gain: FloatArray): FloatArray?
+    @JvmStatic external fun nativeFilmLearn(scans: Array<ByteArray>, cameras: IntArray, known: DoubleArray?, rolls: IntArray?, times: DoubleArray?): DoubleArray?
+    @JvmStatic external fun nativeFilmBake(values: DoubleArray, tools: String, n: Int, gain: FloatArray): FloatArray?
     @JvmStatic external fun nativeFilmCurve(): FloatArray
     @JvmStatic external fun nativeFilmGrey(values: DoubleArray, density: FloatArray): DoubleArray?
     @JvmStatic external fun nativeFilmStyles(bw: Boolean): Array<String>?
     @JvmStatic external fun nativeFilmStyle(values: DoubleArray, i: Int): DoubleArray?
     @JvmStatic external fun nativeFilmRenew(values: DoubleArray): DoubleArray?
     @JvmStatic external fun nativeFilmMatch(values: DoubleArray, from: DoubleArray): DoubleArray?
+
+    // Curves, mixer, light and detail (native/c/tools.c)
+    @JvmStatic external fun nativeToolsCurve(tools: String, which: Int, n: Int): FloatArray?
+    @JvmStatic external fun nativeFinishConstants(): FloatArray
+    @JvmStatic external fun nativeFinish(values: DoubleArray, tools: String, picPtr: Long, w: Int, h: Int, crop: FloatArray): Long
+    @JvmStatic external fun nativeFinishFree(finish: Long)
+    @JvmStatic external fun nativeFinishInfo(finish: Long): FloatArray?
+    @JvmStatic external fun nativeGlUploadFinish(finish: Long, lightTex: Int, baseTex: Int)
+    @JvmStatic external fun nativeHistogram(
+        picPtr: Long, w: Int, h: Int, crop: FloatArray, spaceM: FloatArray, spaceCurve: Int, finish: Long,
+        scalars: FloatArray, ints: IntArray,
+        curve: FloatArray?, main: FloatArray?, r: FloatArray, g: FloatArray, b: FloatArray,
+        hsv: FloatArray?, lut: FloatArray?
+    ): FloatArray?
 
     // Which way is up, what you changed, where a film ends (native/c/orient.c, used through state/Smart.kt)
     @JvmStatic external fun nativeOrientOpen(assets: android.content.res.AssetManager): Long
