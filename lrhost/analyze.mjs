@@ -47,6 +47,22 @@ export function analysis({ cfg, rollPaths, broadcast }) {
     }
     return JSON.parse(fs.readFileSync(calFile(id), 'utf8'));
   }
+  /** The rolls in this album as our own code told them apart (orient.mjs, film.c), and how each was scanned. '' when they are not known yet */
+  function rolls(id, c) {
+    let seen; try { seen = JSON.parse(fs.readFileSync(path.join(rollPaths(id).dir, 'orient.json'), 'utf8')).photos || {}; } catch { return ''; }
+    const groups = new Map(), short = n => n.replace(/\.[^.]+$/, '');
+    for (const f of c.frames || []) { const k = seen[f.name]?.film; if (k === undefined || !(f.base?.[1] > 0) || !(f.mid?.[1] > 0)) continue; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(f); }
+    if (!groups.size) return '';
+    const lines = [...groups.values()].map((l, i) => {
+      // clear film of nearly all scans, a third of a stop below full
+      const peak = l.filter(f => !(f.clip > .5)).map(f => Math.max(...f.base)).sort((a, b) => a - b), top = peak[Math.floor((peak.length - 1) * .9)];
+      const room = top > 0 ? -Math.log2(top) - .33 : 0, thin = l.filter(f => !(f.clip > .5) && Math.log10(f.base[1] / f.mid[1]) < .15).map(f => short(f.name));
+      return `Roll ${i + 1}: ${short(l[0].name)} to ${short(l.at(-1).name)}, ${l.length} photo${l.length > 1 ? 's' : ''}.` + (room >= .5 ? ` Scan with about ${room.toFixed(1)} stops more light.` : room < 0 ? ' Scan with a little less light.' : ' Scan exposure is right.')
+        // when it is a large part of the roll, it says more about the film or a hidden edge than about the photos
+        + (thin.length && thin.length <= l.length / 4 ? ` Thin or blank, please check: ${thin.slice(0, 4).join(', ')}${thin.length > 4 ? ` and ${thin.length - 4} more` : ''}.` : '');
+    });
+    return `${groups.size === 1 ? 'One roll.' : groups.size + ' rolls, told apart by the film edge, contrast, scan times and roll length.'}\n\n${lines.join('\n')}`;
+  }
   function question(c) {
     const rows = (c.frames || []).slice(0, 80).map((f, i) => [i + 1, f.clip, ...f.base, ...f.mid].join(' ')).join('\n');
     return `You advise a photographer who scans colour negative film with a Fujifilm X-T4 and a macro lens. All you have are these measurements; there are no files to open and no tools to use. Do not guess at anything the numbers do not show.
@@ -74,7 +90,7 @@ In at most 5 short bullets, in plain English: which scans stand out and why, whe
       let empty;
       try {
         const cal = await native(id);
-        job.summary = cal.summary;
+        job.summary = [rolls(id, cal), cal.summary].filter(Boolean).join('\n\n');
         if (engine !== 'native') {
           empty = fs.mkdtempSync(path.join(os.tmpdir(), 'negatives-review-'));
           const cmd = cmds[engine], text = question(cal);
