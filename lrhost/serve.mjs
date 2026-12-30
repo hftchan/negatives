@@ -626,7 +626,7 @@ async function handle(q, s, isPublic) {
         return send(200, JSON.stringify({ ok: true, size: bytes }), TY.json);
       }
       if (!fs.existsSync(dest)) return send(404, 'no raw');
-      const quicker = isPublic && q.method === 'GET' && !q.headers['cf-ray'] && fast?.offer(id, name, [q.headers['x-forwarded-for'], q.headers['user-agent']].join(' '));
+      const quicker = isPublic && q.method === 'GET' && !q.headers['cf-ray'] && fast?.offer(id, name, [q.headers['x-forwarded-for'], q.headers['user-agent']].join(' '), /^bytes=[1-9]\d*-$/.test(q.headers.range || ''));
       if (quicker) {
         s.writeHead(307, { location: quicker, 'content-length': 0, 'cache-control': 'no-store' });
         return s.end();

@@ -412,6 +412,16 @@ test('originals take the fast route and never depend on it', { timeout: 30000 },
   mode = 'cut';
   await assert.rejects(get(at(home, names[3])));
   assert.deepEqual(await get(at(home, names[3]), { redirect: 'manual' }), { status: 200, to: null, body: raw });
+  // with a part of the photo in hand the device may take the fast route again, but not for ever
+  mode = 'works';
+  const half = { redirect: 'manual', headers: { 'user-agent': 'half', range: 'bytes=4-' } };
+  assert.equal((await get(at(home, names[3]), { headers: { 'user-agent': 'half' } })).status, 200);
+  for (let i = 0; i < 2; i++) {
+    const r = await get(at(home, names[3]), half);
+    assert.equal(r.status, 307);
+    assert.deepEqual((await get(r.to, { headers: { range: 'bytes=4-' } })).body, raw.subarray(4));
+  }
+  assert.deepEqual(await get(at(home, names[3]), half), { status: 206, to: null, body: raw.subarray(4) });
   // it dies without a word: the first try fails, the second does not, and soon nobody is sent there at all
   mode = 'dead';
   const first = await get(at(home, names[4]));

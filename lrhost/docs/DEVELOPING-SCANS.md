@@ -1,4 +1,4 @@
-# Developing camera scans in Negatives 4.0
+# Developing camera scans in Negatives 4.1
 
 ## Start with the roll
 
@@ -7,6 +7,23 @@ Keep the scans in capture order in one album. Include some clear film edge when 
 Each **Roll** heading has its own colour fit. The film family is an estimate. Similar emulsions, different developers, a changed light source and missing borders can all confuse it. The camera model identifies the scanner. The RAF does not tell the app which film went through the original camera.
 
 On iPhone, press and hold a photo and choose **A New Film Starts Here** to split the album at that frame. The heading menu lets you name the film or join it with the preceding one. Download the section before using **Learn Film Again** for the most complete local measurement. The mini PC can also supply the automatic curves from a larger set of scans.
+
+## Read the roll report
+
+**Roll Report** in the menu of an album says how good the scans are. The mini PC measures every raw file with our own code; no AI and no outside service is asked. It needs about a second per photo the first time and keeps what it measured.
+
+- **Photos**: which scans moved, are out of focus, were not flat or lost the clear film to overexposure, and which negatives you scanned more than once, with the better scan named. Tap a photo to open it.
+- **Your Scanning Set-up**: what shows in the whole album, such as a camera that is not parallel to the film, uneven light, a high ISO, or room for more light.
+- **Sharpness Across the Camera Picture** and **Dust on the Camera Sensor** show where.
+- **Rolls**: sharp scans, light and grain of each roll.
+
+Focus is judged by the film grain, against the rest of the same roll. A report cannot see a photo that was already blurred in the film camera, and "better" means sharper and not clipped, not a nicer picture. `test/report.py` checks the measurements on made-up film.
+
+## Downloads and the address of the mini PC
+
+A download that is cut off goes on where it stopped, also after you pause it, and starts again by itself when the connection is back. Photos take a faster route when there is one (`fast.mjs`) and come straight from the mini PC when there is not.
+
+When the mini PC cannot be reached, the album says so and why. The app remembers the permanent address the mini PC gives it. It uses that one when a temporary address stops working.
 
 ## Adjust light and colour
 

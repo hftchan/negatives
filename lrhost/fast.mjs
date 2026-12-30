@@ -31,14 +31,16 @@ export function fastRoute(cfg, secret, { every = 60e3, patience = 20e3, rest = 1
   setTimeout(check, 200).unref();
   setInterval(check, every).unref();
   return {
-    /** where to send this device for this photo, or null: serve it here */
-    offer(roll, name, device = '') {
+    /** where to send this device for this photo, or null: serve it here. goesOn: it asks for the rest of a photo it has a part of */
+    offer(roll, name, device = '', goesOn = false) {
       const k = device + '\n' + key(roll, name), now = Date.now(), before = given.get(k);
       // The same device asks again, so the photo did not arrive. Nobody else can tell: the tunnel takes a whole photo from here
       // long before the device has it. From now on this one comes from here.
-      if (before && now - before.at < rest) { before.at = now; return null; }
+      // With a part of it in hand the tunnel did work and was only cut off, so it may go that way twice more.
+      const again = before && now - before.at < rest ? before.again + 1 : 0;
+      if (again && !(goesOn && before.came && again <= 2)) { before.at = now; return null; }
       if (!base || now < off) return null;
-      const { sig, url } = link(roll, name), g = { at: now, came: false, sig };
+      const { sig, url } = link(roll, name), g = { at: now, came: false, sig, again };
       given.set(k, g);
       // nobody came for three in a row: this device or network cannot reach the tunnel
       setTimeout(() => { if (!g.came && ++missed >= 3) { missed = 0; off = Date.now() + rest; } }, patience).unref();
