@@ -220,6 +220,10 @@ struct FilmLabPanel: View {
       Text("Sharpen follows contours and leaves the grain between them alone. Scan Detail takes out the blur of the scanning lens. Zoom in to judge both.").font(.caption).foregroundStyle(.secondary)
       Divider().opacity(0.4)
       Text("Grain").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+      if photo.shot?.info.period == 6 {
+        Toggle("True Grain", isOn: Binding(get: { q.tools.real > 0 }, set: { v in change { $0.tools.real = v ? 1 : 0 } })).font(.subheadline).accessibilityIdentifier("true-grain")
+        Text("The film holds finer grain than the scan shows: the scanning lens blurs it. True Grain sharpens the grain together with the picture, closer to what is on the film. Off, grain stays as soft as it was scanned.").font(.caption).foregroundStyle(.secondary)
+      }
       tool("Even Grain", \.even, 0...100, unit: "%", left: "As scanned", right: "Even")
       tool("Grain", \.grain, left: "Smoother", right: "Stronger")
       Text("Thin, underexposed parts of a negative print up to five times grainier than the rest. Even Grain brings them back to what the film shows at a normal exposure. It adds nothing that is not in the scan.").font(.caption).foregroundStyle(.secondary)
@@ -231,7 +235,7 @@ struct FilmLabPanel: View {
       Divider().opacity(0.4)
       tool("Vignette", \.vignette, left: "Darker", right: "Brighter")
       if q.tools.vignette != 0 { tool("Vignette Middle", \.middle, 0...100, normal: 0.5, unit: "%", left: "Small", right: "Large") }
-      Button("Reset Detail") { change { let n = PrintTools(); $0.tools.sharp = 0; $0.tools.radius = n.radius; $0.tools.grain = 0; $0.tools.even = 0; $0.tools.clarity = 0; $0.tools.mask = 0; $0.tools.vignette = 0; $0.tools.middle = n.middle; $0.detail = FilmPrint.usualDetail } }.buttonStyle(.bordered).font(.subheadline)
+      Button("Reset Detail") { change { let n = PrintTools(); $0.tools.sharp = 0; $0.tools.radius = n.radius; $0.tools.grain = 0; $0.tools.even = 0; $0.tools.real = 0; $0.tools.clarity = 0; $0.tools.mask = 0; $0.tools.vignette = 0; $0.tools.middle = n.middle; $0.detail = FilmPrint.usualDetail } }.buttonStyle(.bordered).font(.subheadline)
     }
   }
   @State private var report = ""

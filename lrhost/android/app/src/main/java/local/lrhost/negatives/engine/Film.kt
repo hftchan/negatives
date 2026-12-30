@@ -137,7 +137,7 @@ class FilmPrint private constructor(private val v: DoubleArray, /** Curves, mixe
             fun enabled(k: Slider) = if (f[k] == 0.0) clean && f.v[0] >= 2 && period == 6 else f[k] > 0
             if (enabled(Slider.DUST)) q += 4096 + if (f.bw) 2048 else 0
             if (enabled(Slider.FRINGE)) q += 8192
-            if (!f.old) q += if (period == 2) 16384 else 512
+            if (!f.old) q += if (period == 2) 16384 else if (f.tools.real > 0) 0 else 512
             return q + 32768 * Math.round(f[Slider.CHROMA]*100).toInt() + 4194304 * Math.round(f[Slider.GRAIN]*100).toInt()
         }
         fun rawQuality(s: JSONObject, best: Boolean) = fileQuality(s, best, false)
@@ -218,6 +218,8 @@ data class PrintTools(
     val mix: List<List<Double>> = List(8) { listOf(0.0, 0.0, 0.0) },
     val vibrance: Double = 0.0, val vignette: Double = 0.0, val middle: Double = 0.5, val clarity: Double = 0.0, val mask: Double = 0.0,
     val sharp: Double = 0.0, val radius: Double = 3.0, val grain: Double = 0.0, val even: Double = 0.0,
+    /** 1: grain is sharpened like the picture, as it is on the film (X-Trans). 0: as soft as the scanning lens left it. */
+    val real: Double = 0.0,
     val lights: List<Light> = emptyList()
 ) {
     data class Point(val x: Double, val y: Double)
@@ -233,7 +235,7 @@ data class PrintTools(
         for (c in Curve.entries) if (curves[c.ordinal] != STRAIGHT) t.append(";${c.word}=" + curves[c.ordinal].joinToString(",") { String.format(Locale.ROOT, "%.4f,%.4f", it.x, it.y) })
         if (mix.any { m -> m.any { it != 0.0 } }) t.append(";mix=" + f(mix.flatten()))
         for ((name, value, normal) in listOf(Triple("vibrance", vibrance, 0.0), Triple("vignette", vignette, 0.0), Triple("middle", middle, 0.5), Triple("clarity", clarity, 0.0), Triple("mask", mask, 0.0),
-            Triple("sharp", sharp, 0.0), Triple("radius", radius, 3.0), Triple("grain", grain, 0.0), Triple("even", even, 0.0))) if (value != normal) t.append(";$name=${short(value)}")
+            Triple("sharp", sharp, 0.0), Triple("radius", radius, 3.0), Triple("grain", grain, 0.0), Triple("even", even, 0.0), Triple("real", real, 0.0))) if (value != normal) t.append(";$name=${short(value)}")
         for (l in lights) t.append(";light=${l.kind.number}," + f(listOf(l.x, l.y, l.x2, l.y2, l.feather, l.exposure, l.warmth, l.tint)))
         return if (t.isEmpty()) "" else "1$t"
     }
@@ -280,6 +282,7 @@ data class PrintTools(
                     "radius" -> t = t.copy(radius = x)
                     "grain" -> t = t.copy(grain = x)
                     "even" -> t = t.copy(even = x)
+                    "real" -> t = t.copy(real = x)
                     else -> Curve.entries.firstOrNull { it.word == k }?.let { c -> if (v.size >= 4 && v.size % 2 == 0) t = t.with(c, v.chunked(2).map { Point(it[0], it[1]) }) }
                 }
             }

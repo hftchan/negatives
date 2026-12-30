@@ -26,6 +26,7 @@ typedef struct {
   float x[4][NF_POINTS], y[4][NF_POINTS], slope[4][NF_POINTS];  // curves: all, red, green, blue; on the screen's own scale, 0..1
   float mix[8][3], vibrance;                                // red, orange, yellow, green, aqua, blue, purple, magenta: hue, saturation, brightness; -1..1
   float vignette, middle, clarity, mask, sharp, radius, grain, even;
+  // the word "real" (1: grain as sharp as the picture, not as soft as the scanning lens left it) is for the apps: it chooses how the sensor is read (NR_TEXTURE off)
   NFLight light[NF_LIGHTS];
 } NFTools;
 int nf_tools(NFTools *t, const char *text);                 // NULL or "": none. 0: not readable, then there are none

@@ -13,6 +13,8 @@ import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.selectable
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.*
@@ -32,6 +34,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.IntOffset
@@ -127,11 +130,27 @@ internal fun CurveEditor(photo: PhotoModel, state: NegativesAppState, tools: Pri
     val send by rememberUpdatedState(change)
     val line = remember(tools.curves, which) { tools.line(which, 97) }
     val ink = listOf(Color.White, Color.Red, Color.Green, Color(0xFF4D7DFF))[which.ordinal]
-    if (!bw) SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
-        PrintTools.Curve.entries.forEachIndexed { i, c -> SegmentedButton(selected = which == c, onClick = { which = c }, shape = SegmentedButtonDefaults.itemShape(i, 4)) { Text(c.title) } }
+    // one row, so that the whole curve stays in view on a phone
+    Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+        if (!bw) PrintTools.Curve.entries.forEachIndexed { i, c ->
+            Box(Modifier.size(40.dp, 44.dp).selectable(which == c, role = Role.RadioButton) { which = c }.semantics { contentDescription = c.title }, contentAlignment = Alignment.Center) {
+                Box(Modifier.size(28.dp).border(2.dp, if (which == c) Color.White else Color.Transparent, CircleShape).padding(5.dp).background(listOf(Color(0xFFC8C8C8), Color.Red, Color.Green, Color(0xFF4D7DFF))[i], CircleShape))
+            }
+        }
+        Spacer(Modifier.weight(1f))
+        Box {
+            TextButton(onClick = { menu = true }) { Text("Start From") }
+            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
+                for ((name, l) in listOf(
+                    "More contrast" to listOf(0.0 to 0.0, 0.25 to 0.19, 0.75 to 0.81, 1.0 to 1.0), "Softer contrast" to listOf(0.0 to 0.0, 0.25 to 0.30, 0.75 to 0.70, 1.0 to 1.0),
+                    "Faded blacks" to listOf(0.0 to 0.07, 0.2 to 0.21, 0.6 to 0.61, 1.0 to 1.0), "Slide film" to listOf(0.0 to 0.0, 0.18 to 0.10, 0.5 to 0.52, 0.8 to 0.90, 1.0 to 1.0)
+                )) DropdownMenuItem(text = { Text(name) }, onClick = { menu = false; change { t -> t.with(which, l.map { PrintTools.Point(it.first, it.second) }) } })
+            }
+        }
+        TextButton(onClick = { change { it.with(which, PrintTools.STRAIGHT) } }, enabled = points != PrintTools.STRAIGHT) { Text("Reset") }
     }
     Canvas(
-        Modifier.fillMaxWidth().widthIn(max = 420.dp).aspectRatio(1.25f).clip(RoundedCornerShape(10.dp)).background(Color.White.copy(alpha = 0.04f))
+        Modifier.fillMaxWidth().widthIn(max = 420.dp).height(172.dp).clip(RoundedCornerShape(10.dp)).background(Color.White.copy(alpha = 0.04f))
             .semantics { contentDescription = "${which.title} curve, ${points.size} points" }
             .pointerInput(which) {
                 val near = 26.dp.toPx(); val out = 24.dp.toPx()
@@ -187,18 +206,6 @@ internal fun CurveEditor(photo: PhotoModel, state: NegativesAppState, tools: Pri
             drawCircle(Color.Black.copy(alpha = 0.6f * a), r + 1.dp.toPx(), at); drawCircle((if (held == i) FilmAmber else ink).copy(alpha = a), r, at)
         }
     }
-    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
-        Box {
-            OutlinedButton(onClick = { menu = true }) { Text("Start From") }
-            DropdownMenu(expanded = menu, onDismissRequest = { menu = false }) {
-                for ((name, l) in listOf(
-                    "More contrast" to listOf(0.0 to 0.0, 0.25 to 0.19, 0.75 to 0.81, 1.0 to 1.0), "Softer contrast" to listOf(0.0 to 0.0, 0.25 to 0.30, 0.75 to 0.70, 1.0 to 1.0),
-                    "Faded blacks" to listOf(0.0 to 0.07, 0.2 to 0.21, 0.6 to 0.61, 1.0 to 1.0), "Slide film" to listOf(0.0 to 0.0, 0.18 to 0.10, 0.5 to 0.52, 0.8 to 0.90, 1.0 to 1.0)
-                )) DropdownMenuItem(text = { Text(name) }, onClick = { menu = false; change { t -> t.with(which, l.map { PrintTools.Point(it.first, it.second) }) } })
-            }
-        }
-        OutlinedButton(onClick = { change { it.with(which, PrintTools.STRAIGHT) } }, enabled = points != PrintTools.STRAIGHT) { Text("Reset Curve") }
-    }
     Note("Tap to add a point. Drag a point out of the frame to remove it. The All curve keeps the colours as they are.")
 }
 
@@ -243,6 +250,13 @@ internal fun DetailTab(print: FilmPrint, xtrans: Boolean, change: ((FilmPrint) -
     Note("Sharpen follows contours and leaves the grain between them alone. Scan Detail takes out the blur of the scanning lens. Zoom in to judge both.")
     HorizontalDivider(color = Color.White.copy(alpha = 0.1f))
     Heading("Grain")
+    if (xtrans) {
+        Row(Modifier.fillMaxWidth().toggleable(t.real > 0, role = Role.Switch) { on -> set { it.copy(real = if (on) 1.0 else 0.0) } }, verticalAlignment = Alignment.CenterVertically) {
+            Text("True Grain", Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium)
+            Switch(checked = t.real > 0, onCheckedChange = null)
+        }
+        Note("The film holds finer grain than the scan shows: the scanning lens blurs it. True Grain sharpens the grain together with the picture, closer to what is on the film. Off, grain stays as soft as it was scanned.")
+    }
     LabSlider("Even Grain", t.even * 100, 0.0..100.0, 0.0, "%", "As scanned", "Even") { v -> set { it.copy(even = v / 100) } }
     LabSlider("Grain", t.grain * 100, -100.0..100.0, 0.0, "", "Smoother", "Stronger") { v -> set { it.copy(grain = v / 100) } }
     Note("Thin, underexposed parts of a negative print up to five times grainier than the rest. Even Grain brings them back to what the film shows at a normal exposure. It adds nothing that is not in the scan.")
@@ -254,7 +268,7 @@ internal fun DetailTab(print: FilmPrint, xtrans: Boolean, change: ((FilmPrint) -
     HorizontalDivider(color = Color.White.copy(alpha = 0.1f))
     LabSlider("Vignette", t.vignette * 100, -100.0..100.0, 0.0, "", "Darker", "Brighter") { v -> set { it.copy(vignette = v / 100) } }
     if (t.vignette != 0.0) LabSlider("Vignette Middle", t.middle * 100, 0.0..100.0, 50.0, "%", "Small", "Large") { v -> set { it.copy(middle = v / 100) } }
-    OutlinedButton(onClick = { change { it.withDetail(FilmPrint.USUAL_DETAIL).let { q -> q.with(q.tools.copy(sharp = 0.0, radius = 3.0, grain = 0.0, even = 0.0, clarity = 0.0, mask = 0.0, vignette = 0.0, middle = 0.5)) } } }) { Text("Reset Detail") }
+    OutlinedButton(onClick = { change { it.withDetail(FilmPrint.USUAL_DETAIL).let { q -> q.with(q.tools.copy(sharp = 0.0, radius = 3.0, grain = 0.0, even = 0.0, real = 0.0, clarity = 0.0, mask = 0.0, vignette = 0.0, middle = 0.5)) } } }) { Text("Reset Detail") }
 }
 
 /** Dodge and burn: more or less light on a part of the print. */

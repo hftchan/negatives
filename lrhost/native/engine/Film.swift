@@ -100,9 +100,11 @@ struct PrintTools: Equatable {
   /// per colour: hue, saturation, brightness
   var mix = [[Double]](repeating: [0, 0, 0], count: 8)
   var vibrance = 0.0, vignette = 0.0, middle = 0.5, clarity = 0.0, mask = 0.0, sharp = 0.0, radius = 3.0, grain = 0.0, even = 0.0
+  /// 1: grain is sharpened like the picture, as it is on the film (X-Trans). 0: as soft as the scanning lens left it
+  var real = 0.0
   var lights: [Light] = []
   init() {}
-  private static let numbers: [(String, WritableKeyPath<PrintTools, Double>, Double)] = [("vibrance", \.vibrance, 0), ("vignette", \.vignette, 0), ("middle", \.middle, 0.5), ("clarity", \.clarity, 0), ("mask", \.mask, 0), ("sharp", \.sharp, 0), ("radius", \.radius, 3), ("grain", \.grain, 0), ("even", \.even, 0)]
+  private static let numbers: [(String, WritableKeyPath<PrintTools, Double>, Double)] = [("vibrance", \.vibrance, 0), ("vignette", \.vignette, 0), ("middle", \.middle, 0.5), ("clarity", \.clarity, 0), ("mask", \.mask, 0), ("sharp", \.sharp, 0), ("radius", \.radius, 3), ("grain", \.grain, 0), ("even", \.even, 0), ("real", \.real, 0)]
   init(text: String) {
     var t = NFTools(); guard !text.isEmpty, nf_tools(&t, text) != 0 else { return }
     for part in text.split(separator: ";").dropFirst() {
@@ -182,7 +184,7 @@ func fileQuality(_ s: Obj, best: Bool, clean: Bool, period: Int = 6) -> Int32 {
   func enabled(_ slider: FilmPrint.Slider) -> Bool { f[slider] == 0 ? automatic : f[slider] > 0 }
   if enabled(.dust) { q |= NR_DUST; if f.bw { q |= NR_GREY } }
   if enabled(.fringe) { q |= NR_FRINGE }
-  if !f.old { q |= period == 2 ? NR_BAYER_FIX : NR_TEXTURE }
+  if !f.old { q |= period == 2 ? NR_BAYER_FIX : f.tools.real > 0 ? 0 : NR_TEXTURE }
   q |= Int32((100 * f[.chroma]).rounded()) * NR_CHROMA_STEP
   q |= Int32((100 * f[.grain]).rounded()) * NR_GRAIN_STEP
   return q

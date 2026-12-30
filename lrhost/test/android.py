@@ -214,12 +214,19 @@ def _():
             if at: adb('shell', 'input', 'swipe', str(at[0] + 250), str(at[1]), str(max(5, at[0] - 350)), str(at[1]), '300')
             time.sleep(1)
         tap(name)
+    def tapdown(name):
+        # further down in the panel
+        for _ in range(5):
+            if find(name): break
+            adb('shell', 'input', 'swipe', str(w // 2), str(h * 86 // 100), str(w // 2), str(h * 72 // 100), '400'); time.sleep(1)
+        tap(name)
+    w, h = map(int, re.findall(r'(\d+)x(\d+)', adb('shell', 'wm', 'size'))[-1])
     tap('E1, converted'); tap('Edit', 60); wait(lambda: find('Histogram. [0-9].*'), 'the histogram', 60)
     before = find('Histogram. [0-9].*'); assert before
     tab('Curve'); tap('Start From'); tap('Faded blacks'); wait(lambda: find('All curve, 4 points'), 'the curve', 30); drawn('curve')
     tap('Undo'); wait(lambda: find('All curve, 2 points'), 'undo', 30)
     tap('Redo'); wait(lambda: find('All curve, 4 points'), 'redo', 30)
-    tab('Detail'); wait(lambda: find('Even Grain'), 'the detail tools', 30); drawn('detail')
+    tab('Detail'); tapdown('True Grain'); drawn('detail')
     tab('Dodge/Burn'); tap('Circle'); at = wait(lambda: find('Middle'), 'the dots on the photo', 30); wait(lambda: find('Exposure'), 'its sliders', 30); drawn('burn')
     adb('shell', 'input', 'swipe', str(at[0]), str(at[1]), str(at[0] + 90), str(at[1] + 40), '600'); time.sleep(1)
     to = wait(lambda: find('Middle'), 'the dot after the drag', 30)
@@ -227,7 +234,7 @@ def _():
     tap('Apply|Done')
     v = wait(lambda: (lambda v: 'NegativesPrint' in (v.get('snap') or '') and v)(cloud()['photos']['E1.RAF']), 'the tools on the mini PC', 60)
     m = re.search(r'NegativesPrint"?\]?\s*=\s*"([^"]*)"', v['snap'])
-    assert m and 'curve=0.0000,0.0700' in m[1] and ';light=1,' in m[1], v['snap'][:400]
+    assert m and 'curve=0.0000,0.0700' in m[1] and ';light=1,' in m[1] and ';real=1' in m[1], v['snap'][:400]
     assert m[1] in v['filmLab'].replace('\\/', '/'), 'the recipe and the settings must say the same'
     adb('shell', 'input', 'keyevent', 'BACK'); time.sleep(1)
     wait(lambda: find('E1, converted'), 'the grid')
