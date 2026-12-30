@@ -108,7 +108,34 @@ static void mixed_boundaries(void) {
   assert(nf_rolls(s,NULL,N,r)==2);
   assert(r[35]==0 && r[36]==1 && r[107]==1);
 }
+// A short roll that starts with photos under street lamps, next to a longer roll of the same film. The lamps must stay in the light of those
+// photos: the film curve of the short roll has to come out like that of its neighbour, or all its daylight photos turn teal.
+static void lamps_are_not_film(void) {
+  enum { N=80, SHORT=20, LAMPS=7 };
+  static NFScan s[N];
+  static NFPhoto p[N]; int roll[N];
+  for (int i=0;i<N;i++) {
+    NFEdge *e=&s[i].edge; e->has[0]=e->sides=1;
+    float edge[3]={i<SHORT?.40f:.415f,.3f,.12f};
+    for (int c=0;c<3;c++) e->side[0][c]=e->rim[c]=edge[c];
+    for (int j=0;j<NF_GRID;j++) {
+      // the same film everywhere: red and blue follow green along fixed curves
+      float g=.12f+.85f*(float)((j*37+i*11)%NF_GRID)/NF_GRID, tone=.05f*sinf(j*.31f+i), blue=.05f*cosf(j*.17f+2*i);
+      float d[3]={(g+tone)*.86f,g,(g+blue)*1.12f};
+      if (i<LAMPS) { d[0]+=.10f; d[2]-=.16f; }
+      for (int c=0;c<3;c++) s[i].grid[3*j+c]=d[c]-log10f(edge[c]);
+    }
+  }
+  assert(nf_film(s,NULL,N,p,roll)==2 && roll[SHORT-1]==0 && roll[SHORT]==1);
+  assert(p[0].model==p[N-1].model);
+  for (float d=.2f;d<1.f;d+=.2f) for (int c=0;c<2;c++) {
+    const float *a=p[0].axis+3*c, *b=p[N-1].axis+3*c;
+    float x=a[0]+a[1]*d+a[2]*d*d, y=b[0]+b[1]*d+b[2]*d*d;
+    assert(fabsf(x-y)<.03f);
+  }
+  assert(p[0].light[0]*p[0].light[1]<0 && fabsf(p[0].light[0]-p[SHORT-1].light[0])>.04f);
+}
 int main(void) {
-  highlights(); noise(); bayer(); rolls(); mixed_boundaries();
-  puts("PASS Highlights, colour noise, grain, Bayer defects, roll boundaries and independent curves");
+  highlights(); noise(); bayer(); rolls(); mixed_boundaries(); lamps_are_not_film();
+  puts("PASS Highlights, colour noise, grain, Bayer defects, roll boundaries, independent curves and street lamps");
 }

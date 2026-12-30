@@ -91,8 +91,8 @@ export function orientation({ cfg, stateDir, rollsDir, rollPaths, broadcast }) {
           if (current) p.auto4 = recipe;
           news(n);
         }
-        // learned from few photos before, and many more now: print it again
-        if ((p.auto || (current && p.of)) && !(p.of < 12 && all.length >= 2 * p.of)) continue;
+        // learned from few photos before, and many more now: print it again. Also when the small picture no longer looks like what the photo opens with
+        if ((p.auto || (current && p.of)) && !(p.of < 12 && all.length >= 2 * p.of) && !(current && differs(p.shown, recipe))) continue;
         try {
           const raw = path.join(rawDir, n);
           if (!(await film.ask(`scan ${raw}\t${out}\t${pic}`)).startsWith('ok')) continue;
@@ -103,6 +103,7 @@ export function orientation({ cfg, stateDir, rollsDir, rollPaths, broadcast }) {
           for (let y = 0; y < ch; y++) rgb.copy(cut, y * cw * 3, ((y + y0) * w + x0) * 3, ((y + y0) * w + x0 + cw) * 3);
           if (!await saveJpeg({ w: cw, h: ch, rgb: cut }, thumbsDir, n)) continue;
           if (!current) p.auto = recipe;
+          else p.shown = recipe;
           p.of = all.length;
           news(n);
         } catch (e) { console.log('film', id, n, e.message); if (!fs.existsSync(rollPaths(id).dir)) return; }
@@ -179,6 +180,14 @@ export function orientation({ cfg, stateDir, rollsDir, rollPaths, broadcast }) {
     forget(id) { known.delete(id); },
     stop() { stopped = true; looker.stop(); film.stop(); for (const t of later.values()) clearTimeout(t); },
   };
+}
+
+/** Would these two prints look different? A photo more on the roll moves every number a little, and that is not worth printing the whole roll again */
+function differs(a, b) {
+  if (!a) return true;
+  const x = a.split(' ').map(Number), y = b.split(' ').map(Number);
+  for (let i = 0; i < 40; i++) if (Math.abs((x[i] || 0) - (y[i] || 0)) > (i > 3 && i < 12 ? .012 : .03)) return true;
+  return false;
 }
 
 /** what of the picture to show: inside the box that was found by looking and inside the film edge that was measured */
